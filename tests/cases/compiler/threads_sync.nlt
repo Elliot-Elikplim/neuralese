@@ -1,0 +1,761 @@
+# Moved from tests/compiler/test_threads_sync.py. Format: tests/runner/README.md.
+=== test_producers_and_a_consumer_over_a_bounded_channel
+--- src
+struct Job {
+    id: int
+    name: str
+    tags: [str]
+}
+
+fn main() {
+    let c: Channel<Job> = channel(4)
+    var ps: [Thread<void>] = []
+    for k in 0..4 {
+        ps.push(spawn(fn() {
+            for i in 0..250 {
+                c.send(Job { id: k * 1000 + i, name: "job" + str(i), tags: ["a", str(k)] })
+            }
+        }))
+    }
+    let done = spawn(fn() -> int {
+        var total = 0
+        var n = 0
+        for j in c {
+            total += j.id + len(j.tags) + len(j.name)
+            n += 1
+        }
+        return total * 1000 + n
+    })
+    for p in ps {
+        p.join()
+    }
+    c.close()
+    print(done.join())
+    print(c.recv(), c.try_recv(), c.is_closed(), c.len())
+}
+--- out
+1632061000
+None None true 0
+--- src tsan
+struct Job {
+    id: int
+    name: str
+    tags: [str]
+}
+
+fn main() {
+    let c: Channel<Job> = channel(4)
+    var ps: [Thread<void>] = []
+    for k in 0..4 {
+        ps.push(spawn(fn() {
+            for i in 0..250 {
+                c.send(Job { id: k * 1000 + i, name: "job" + str(i), tags: ["a", str(k)] })
+            }
+        }))
+    }
+    let done = spawn(fn() -> int {
+        var total = 0
+        var n = 0
+        for j in c {
+            total += j.id + len(j.tags) + len(j.name)
+            n += 1
+        }
+        return total * 1000 + n
+    })
+    for p in ps {
+        p.join()
+    }
+    c.close()
+    print(done.join())
+    print(c.recv(), c.try_recv(), c.is_closed(), c.len())
+}
+--- out
+1632061000
+None None true 0
+=== test_many_senders_and_receivers_never_lose_or_repeat_a_value_or_pass_the_capacity
+--- src
+fn main() {
+    for cap in [1, 2, 3, 7] {
+        let c: Channel<[int]> = channel(cap)
+        let out: Channel<int> = channel()
+        var ps: [Thread<void>] = []
+        for k in 0..4 {
+            ps.push(spawn(fn() {
+                for i in 0..3000 {
+                    c.send([k, i])
+                    if c.len() > cap {
+                        panic("over capacity")
+                    }
+                }
+            }))
+        }
+        var cs: [Thread<void>] = []
+        for k in 0..3 {
+            cs.push(spawn(fn() {
+                var s = 0
+                for v in c {
+                    s += v[0] * 100000 + v[1]
+                }
+                out.send(s)
+            }))
+        }
+        for p in ps {
+            p.join()
+        }
+        c.close()
+        for q in cs {
+            q.join()
+        }
+        out.close()
+        var total = 0
+        for s in out {
+            total += s
+        }
+        print(cap, total)
+    }
+}
+--- out
+1 1817994000
+2 1817994000
+3 1817994000
+7 1817994000
+--- src tsan
+fn main() {
+    for cap in [1, 2, 3, 7] {
+        let c: Channel<[int]> = channel(cap)
+        let out: Channel<int> = channel()
+        var ps: [Thread<void>] = []
+        for k in 0..4 {
+            ps.push(spawn(fn() {
+                for i in 0..3000 {
+                    c.send([k, i])
+                    if c.len() > cap {
+                        panic("over capacity")
+                    }
+                }
+            }))
+        }
+        var cs: [Thread<void>] = []
+        for k in 0..3 {
+            cs.push(spawn(fn() {
+                var s = 0
+                for v in c {
+                    s += v[0] * 100000 + v[1]
+                }
+                out.send(s)
+            }))
+        }
+        for p in ps {
+            p.join()
+        }
+        c.close()
+        for q in cs {
+            q.join()
+        }
+        out.close()
+        var total = 0
+        for s in out {
+            total += s
+        }
+        print(cap, total)
+    }
+}
+--- out
+1 1817994000
+2 1817994000
+3 1817994000
+7 1817994000
+=== test_unbounded_channel_grows_and_keeps_order
+--- src
+
+fn main() {
+    let c: Channel<str> = channel()
+    let t = spawn(fn() {
+        for i in 0..5000 {
+            c.send(str(i))
+        }
+        c.close()
+    })
+    t.join()
+    print(c.len())
+    var n = 0
+    var ordered = true
+    for s in c {
+        if int(s) != n {
+            ordered = false
+        }
+        n += 1
+    }
+    print(n, ordered, c.recv())
+}
+--- out
+5000
+5000 true None
+--- src tsan
+
+fn main() {
+    let c: Channel<str> = channel()
+    let t = spawn(fn() {
+        for i in 0..5000 {
+            c.send(str(i))
+        }
+        c.close()
+    })
+    t.join()
+    print(c.len())
+    var n = 0
+    var ordered = true
+    for s in c {
+        if int(s) != n {
+            ordered = false
+        }
+        n += 1
+    }
+    print(n, ordered, c.recv())
+}
+--- out
+5000
+5000 true None
+=== test_values_left_in_a_channel_are_freed
+--- src
+
+fn main() {
+    let c: Channel<[str]> = channel(8)
+    let u: Channel<{str: [int]}> = channel()
+    for i in 0..5 {
+        c.send(["x" + str(i), "y"])
+        u.send({"k" + str(i): [i]})
+    }
+    print(c.recv().unwrap(), c.len(), u.len())
+}
+--- out
+["x0", "y"] 4 5
+--- src tsan
+
+fn main() {
+    let c: Channel<[str]> = channel(8)
+    let u: Channel<{str: [int]}> = channel()
+    for i in 0..5 {
+        c.send(["x" + str(i), "y"])
+        u.send({"k" + str(i): [i]})
+    }
+    print(c.recv().unwrap(), c.len(), u.len())
+}
+--- out
+["x0", "y"] 4 5
+=== test_a_sent_value_is_a_copy
+--- src
+
+fn main() {
+    let c: Channel<[int]> = channel()
+    let xs = [1, 2]
+    c.send(xs)
+    xs.push(3)
+    let got = c.recv().unwrap()
+    got.push(9)
+    print(xs, got)
+}
+--- out
+[1, 2, 3] [1, 2, 9]
+--- src tsan
+
+fn main() {
+    let c: Channel<[int]> = channel()
+    let xs = [1, 2]
+    c.send(xs)
+    xs.push(3)
+    let got = c.recv().unwrap()
+    got.push(9)
+    print(xs, got)
+}
+--- out
+[1, 2, 3] [1, 2, 9]
+=== test_channels_carry_functions_and_handles
+--- src
+
+fn main() {
+    let fs: Channel<fn(int) -> int> = channel()
+    let k = 10
+    fs.send(fn(x) => x + k)
+    let t = spawn(fn() => fs.recv().unwrap()(5))
+    print(t.join())
+    let ms: Channel<Mutex<int>> = channel(1)
+    let m = mutex(1)
+    ms.send(m)
+    spawn(fn() {
+        let mm = ms.recv().unwrap()
+        mm.update(fn(v) => v + 41)
+    }).join()
+    print(m.get())
+}
+--- out
+15
+42
+--- src tsan
+
+fn main() {
+    let fs: Channel<fn(int) -> int> = channel()
+    let k = 10
+    fs.send(fn(x) => x + k)
+    let t = spawn(fn() => fs.recv().unwrap()(5))
+    print(t.join())
+    let ms: Channel<Mutex<int>> = channel(1)
+    let m = mutex(1)
+    ms.send(m)
+    spawn(fn() {
+        let mm = ms.recv().unwrap()
+        mm.update(fn(v) => v + 41)
+    }).join()
+    print(m.get())
+}
+--- out
+15
+42
+=== test_mutex_with_update_get_and_set_from_many_threads
+--- src
+struct Stats {
+    count: int
+    names: [str]
+}
+
+fn main() {
+    let m = mutex([1, 2, 3])
+    var ts: [Thread<void>] = []
+    for k in 0..4 {
+        ts.push(spawn(fn() {
+            for i in 0..1000 {
+                m.with(fn(v) { v.push(i) })
+            }
+        }))
+    }
+    for t in ts {
+        t.join()
+    }
+    print(m.with(fn(v) => len(v)))
+    let got = m.get()
+    print(len(got), got[0], got[1], got[2])
+
+    let counter = mutex(0)
+    let stats = mutex(Stats { count: 0, names: [] })
+    var us: [Thread<void>] = []
+    for k in 0..4 {
+        let label = "w" + str(k)
+        us.push(spawn(fn() {
+            for i in 0..500 {
+                counter.update(fn(n) => n + 1)
+            }
+            stats.update(fn(s) {
+                s.names.push(label)
+                return Stats { count: s.count + 1, names: s.names }
+            })
+        }))
+    }
+    for u in us {
+        u.join()
+    }
+    print(counter.get(), stats.with(fn(s) => s.count), stats.with(fn(s) => len(s.names)))
+    counter.set(7)
+    print(counter.get(), m)
+}
+--- out
+4003
+4003 1 2 3
+2000 4 4
+7 <Mutex<[int]>>
+--- src tsan
+struct Stats {
+    count: int
+    names: [str]
+}
+
+fn main() {
+    let m = mutex([1, 2, 3])
+    var ts: [Thread<void>] = []
+    for k in 0..4 {
+        ts.push(spawn(fn() {
+            for i in 0..1000 {
+                m.with(fn(v) { v.push(i) })
+            }
+        }))
+    }
+    for t in ts {
+        t.join()
+    }
+    print(m.with(fn(v) => len(v)))
+    let got = m.get()
+    print(len(got), got[0], got[1], got[2])
+
+    let counter = mutex(0)
+    let stats = mutex(Stats { count: 0, names: [] })
+    var us: [Thread<void>] = []
+    for k in 0..4 {
+        let label = "w" + str(k)
+        us.push(spawn(fn() {
+            for i in 0..500 {
+                counter.update(fn(n) => n + 1)
+            }
+            stats.update(fn(s) {
+                s.names.push(label)
+                return Stats { count: s.count + 1, names: s.names }
+            })
+        }))
+    }
+    for u in us {
+        u.join()
+    }
+    print(counter.get(), stats.with(fn(s) => s.count), stats.with(fn(s) => len(s.names)))
+    counter.set(7)
+    print(counter.get(), m)
+}
+--- out
+4003
+4003 1 2 3
+2000 4 4
+7 <Mutex<[int]>>
+=== test_what_leaves_a_mutex_is_a_copy
+--- src
+
+fn main() {
+    let m = mutex([1, 2])
+    let l = m.with(fn(v) => v)
+    l.push(9)
+    m.update(fn(v) {
+        v.push(3)
+        return v
+    })
+    let g = m.get()
+    g.push(4)
+    let src = [5]
+    m.set(src)
+    src.push(6)
+    print(l, g, m.get(), src)
+}
+--- out
+[1, 2, 9] [1, 2, 3, 4] [5] [5, 6]
+--- src tsan
+
+fn main() {
+    let m = mutex([1, 2])
+    let l = m.with(fn(v) => v)
+    l.push(9)
+    m.update(fn(v) {
+        v.push(3)
+        return v
+    })
+    let g = m.get()
+    g.push(4)
+    let src = [5]
+    m.set(src)
+    src.push(6)
+    print(l, g, m.get(), src)
+}
+--- out
+[1, 2, 9] [1, 2, 3, 4] [5] [5, 6]
+=== test_mutex_copies_keep_shared_parts_shared
+--- src
+struct N {
+    v: int
+    next: [N]
+}
+
+fn main() {
+    let a = N { v: 1, next: [] }
+    let m = mutex([a, a])
+    let g = m.get()
+    g[0].next.push(N { v: 2, next: [] })
+    print(len(g[1].next))
+}
+--- out
+1
+--- src tsan
+struct N {
+    v: int
+    next: [N]
+}
+
+fn main() {
+    let a = N { v: 1, next: [] }
+    let m = mutex([a, a])
+    let g = m.get()
+    g[0].next.push(N { v: 2, next: [] })
+    print(len(g[1].next))
+}
+--- out
+1
+=== test_named_function_and_captured_strings
+--- src
+fn inc(v: int) -> int {
+    return v + 1
+}
+
+fn main() {
+    let m = mutex(1)
+    m.update(inc)
+    let words = mutex(["a"])
+    let w = "b" + str(m.get())
+    words.with(fn(ws) { ws.push(w) })
+    print(m.get(), words.get(), w)
+}
+--- out
+2 ["a", "b2"] b2
+--- src tsan
+fn inc(v: int) -> int {
+    return v + 1
+}
+
+fn main() {
+    let m = mutex(1)
+    m.update(inc)
+    let words = mutex(["a"])
+    let w = "b" + str(m.get())
+    words.with(fn(ws) { ws.push(w) })
+    print(m.get(), words.get(), w)
+}
+--- out
+2 ["a", "b2"] b2
+=== test_atomic
+--- src
+
+fn main() {
+    let a = atomic(0)
+    var bs: [Thread<void>] = []
+    for k in 0..8 {
+        bs.push(spawn(fn() {
+            for i in 0..10000 {
+                a.add(1)
+            }
+        }))
+    }
+    for b in bs {
+        b.join()
+    }
+    print(a.get())
+    print(a.swap(5), a.get(), a.compare_and_set(5, 9), a.compare_and_set(5, 1), a.get())
+    a.set(-3)
+    print(a.add(-2), a)
+}
+--- out
+80000
+80000 5 true false 9
+-5 <Atomic>
+--- src tsan
+
+fn main() {
+    let a = atomic(0)
+    var bs: [Thread<void>] = []
+    for k in 0..8 {
+        bs.push(spawn(fn() {
+            for i in 0..10000 {
+                a.add(1)
+            }
+        }))
+    }
+    for b in bs {
+        b.join()
+    }
+    print(a.get())
+    print(a.swap(5), a.get(), a.compare_and_set(5, 9), a.compare_and_set(5, 1), a.get())
+    a.set(-3)
+    print(a.add(-2), a)
+}
+--- out
+80000
+80000 5 true false 9
+-5 <Atomic>
+=== test_runtime_errors[let m = mutex(0)\n m.update(fn(v) => m.with(fn(w) => w) + v)-this thread already holds this Mutex]
+--- src run
+
+fn main() {
+let m = mutex(0)
+ m.update(fn(v) => m.with(fn(w) => w) + v)
+}
+--- code
+101
+--- err-has
+this thread already holds this Mutex
+--- src asan
+
+fn main() {
+let m = mutex(0)
+ m.update(fn(v) => m.with(fn(w) => w) + v)
+}
+--- code
+101
+--- err-has
+this thread already holds this Mutex
+=== test_runtime_errors[let c: Channel<int> = channel()\n c.close()\n c.send(1)-send on a closed channel]
+--- src run
+
+fn main() {
+let c: Channel<int> = channel()
+ c.close()
+ c.send(1)
+}
+--- code
+101
+--- err-has
+send on a closed channel
+--- src asan
+
+fn main() {
+let c: Channel<int> = channel()
+ c.close()
+ c.send(1)
+}
+--- code
+101
+--- err-has
+send on a closed channel
+=== test_runtime_errors[let c: Channel<int> = channel(0)-a channel's capacity must be at least 1]
+--- src run
+
+fn main() {
+let c: Channel<int> = channel(0)
+}
+--- code
+101
+--- err-has
+a channel's capacity must be at least 1
+--- src asan
+
+fn main() {
+let c: Channel<int> = channel(0)
+}
+--- code
+101
+--- err-has
+a channel's capacity must be at least 1
+=== test_runtime_errors[let a = atomic(9223372036854775807)\n a.add(1)-integer overflow in Atomic.add]
+--- src run
+
+fn main() {
+let a = atomic(9223372036854775807)
+ a.add(1)
+}
+--- code
+101
+--- err-has
+integer overflow in Atomic.add
+--- src asan
+
+fn main() {
+let a = atomic(9223372036854775807)
+ a.add(1)
+}
+--- code
+101
+--- err-has
+integer overflow in Atomic.add
+=== test_type_errors[\nfn main() {\nlet m = mutex(0)\n let xs = [1]\n m.with(fn(v) { xs.push(v) })\n}\n-the function given to .with() cannot use xs (a [int]) from outside]
+--- src error
+
+fn main() {
+let m = mutex(0)
+ let xs = [1]
+ m.with(fn(v) { xs.push(v) })
+}
+--- error type
+the function given to .with() cannot use xs (a [int]) from outside
+=== test_type_errors[struct B { xs: [int] }\n\nfn main() {\nlet m = mutex(0)\n let b = B { xs: [] }\n m.update(fn(v) => v + len(b.xs))\n}\n-the function given to .update() cannot use b (a B) from outside]
+--- src error
+struct B { xs: [int] }
+
+fn main() {
+let m = mutex(0)
+ let b = B { xs: [] }
+ m.update(fn(v) => v + len(b.xs))
+}
+--- error type
+the function given to .update() cannot use b (a B) from outside
+=== test_type_errors[\nfn main() {\nlet m = mutex(0)\n let f = fn(v: int) => v + 1\n m.update(f)\n}\n-.update() needs the function written here, like m.update(fn(v) => ...), or a named function]
+--- src error
+
+fn main() {
+let m = mutex(0)
+ let f = fn(v: int) => v + 1
+ m.update(f)
+}
+--- error type
+.update() needs the function written here, like m.update(fn(v) => ...), or a named function
+=== test_type_errors[\nfn main() {\nlet m = mutex(0)\n m.update(fn(v) => "s")\n}\n-expected an int, found a str]
+--- src error
+
+fn main() {
+let m = mutex(0)
+ m.update(fn(v) => "s")
+}
+--- error type
+expected an int, found a str
+=== test_type_errors[\nfn main() {\nlet c = channel()\n}\n-channel() needs to know what it carries: let c: Channel<int> = channel()]
+--- src error
+
+fn main() {
+let c = channel()
+}
+--- error type
+channel() needs to know what it carries: let c: Channel<int> = channel()
+=== test_type_errors[\nfn main() {\nlet a: Atomic<int> = atomic(0)\n}\n-Atomic takes no type arguments: it holds one int]
+--- src error
+
+fn main() {
+let a: Atomic<int> = atomic(0)
+}
+--- error type
+Atomic takes no type arguments: it holds one int
+=== test_type_errors[fn f() {}\n\nfn main() {\nlet m = mutex(f())\n}\n-a Mutex needs a value to guard]
+--- src error
+fn f() {}
+
+fn main() {
+let m = mutex(f())
+}
+--- error type
+a Mutex needs a value to guard
+=== test_type_errors[\nfn main() {\nlet c: Channel<int> = channel()\n c.push(1)\n}\n-Channel<int> has no method 'push']
+--- src error
+
+fn main() {
+let c: Channel<int> = channel()
+ c.push(1)
+}
+--- error type
+Channel<int> has no method 'push'
+=== test_type_errors[\nfn main() {\nlet c: Channel<int> = channel()\n c.send("x")\n}\n-expected an int, found a str]
+--- src error
+
+fn main() {
+let c: Channel<int> = channel()
+ c.send("x")
+}
+--- error type
+expected an int, found a str
+=== test_type_errors[\nfn main() {\nlet a = atomic(1)\n for x in a { print(x) }\n}\n-for ... in needs a list, a map, bytes, a Channel]
+--- src error
+
+fn main() {
+let a = atomic(1)
+ for x in a { print(x) }
+}
+--- error type
+for ... in needs a list, a map, bytes, a Channel
+=== test_type_errors[\nfn main() {\nlet m = mutex(1)\n print(m.get(1))\n}\n-.get() takes 0 arguments, got 1]
+--- src error
+
+fn main() {
+let m = mutex(1)
+ print(m.get(1))
+}
+--- error type
+.get() takes 0 arguments, got 1
+=== test_type_errors[struct Mutex { x: int }\nfn main() {}-Mutex is a built-in type]
+--- src error nonl
+struct Mutex { x: int }
+fn main() {}
+--- error type
+Mutex is a built-in type
+=== test_type_errors[fn channel() {}\nfn main() {}-'channel' is a built-in function]
+--- src error nonl
+fn channel() {}
+fn main() {}
+--- error type
+'channel' is a built-in function

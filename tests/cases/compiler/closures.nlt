@@ -1,0 +1,152 @@
+# Moved from tests/compiler/test_closures.py. Format: tests/runner/README.md.
+=== test_closures_capture_compose_and_store
+--- src
+struct Button { label: str, on_click: fn(str) -> str }
+
+fn apply(f: fn(int) -> int, x: int) -> int { return f(x) }
+fn double(x: int) -> int { return x * 2 }
+fn make_adder(n: int) -> fn(int) -> int { return fn(x) => x + n }
+fn compose(f: fn(int) -> int, g: fn(int) -> int) -> fn(int) -> int { return fn(x) => g(f(x)) }
+fn map<T, U>(xs: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+fn filter<T>(xs: [T], keep: fn(T) -> bool) -> [T] {
+    var out: [T] = []
+    for x in xs { if keep(x) { out.push(x) } }
+    return out
+}
+fn fold<T, A>(xs: [T], start: A, f: fn(A, T) -> A) -> A {
+    var acc = start
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+
+fn main() {
+    print(apply(double, 5), apply(fn(x) => x * x, 7), make_adder(10)(5))
+    let inc_then_double = compose(make_adder(1), double)
+    print(inc_then_double(4))
+    let words = ["apple", "fig", "banana", "kiwi"]
+    let prefix = "fruit:"
+    print(map(words, fn(w) => prefix + w.upper()))
+    print(map(words, fn(w) => w.len()), filter(words, fn(w) => w.len() > 3))
+    print(fold([1, 2, 3, 4], 0, fn(a, x) => a + x), fold(words, "", fn(a, w) => a + w.slice(0, 1)))
+    var handlers: [fn(int) -> int] = []
+    for i in 0..3 { handlers.push(fn(x) => x * 10 + i) }
+    for h in handlers { print(h(1)) }
+    print(handlers[2](5))
+    let b = Button { label: "ok", on_click: fn(who: str) -> str { return "clicked by " + who } }
+    print(b.on_click("ama"), b)
+    var table: {str: fn(float, float) -> float} = {}
+    table["add"] = fn(a, b) => a + b
+    table["mul"] = fn(a, b) => a * b
+    for k in table { print(k, table[k](3.0, 4.0)) }
+    let counter = [0]
+    let bump = fn() { counter[0] += 1 }
+    bump()
+    bump()
+    print(counter[0])
+    let nested = fn(a: int) -> fn(int) -> fn(int) -> int { return fn(b) => fn(c) => a * 100 + b * 10 + c }
+    print(nested(1)(2)(3))
+    let tags = ["x", "y"]
+    let show_all = fn(sep: str) -> str {
+        var out = ""
+        for t in tags { out += t + sep }
+        return out
+    }
+    print(show_all("|"), map([1, 2], fn(n) => map(tags, fn(t) => t + str(n))))
+    let maybe = fn(s: str) -> Option<int> {
+        if s == "" { return None }
+        return Some(s.len())
+    }
+    print(maybe("abc"), maybe(""), make_adder)
+}
+--- out
+10 49 15
+10
+["fruit:APPLE", "fruit:FIG", "fruit:BANANA", "fruit:KIWI"]
+[5, 3, 6, 4] ["apple", "banana", "kiwi"]
+10 afbk
+10
+11
+12
+52
+clicked by ama Button { label: "ok", on_click: <fn(str) -> str> }
+add 7.0
+mul 12.0
+2
+123
+x|y| [["x1", "y1"], ["x2", "y2"]]
+Some(3) None <fn(int) -> fn(int) -> int>
+=== test_closures_capture_self_question_mark_generics
+--- src at=examples/x.nls
+import std.lists
+struct Shop { name: str, prices: [int] }
+impl Shop {
+    fn labeler(self) -> fn(int) -> str { return fn(p) => self.name + ":" + str(p) }
+    fn grow(var self, by: int) -> fn() -> int {
+        self.prices.push(by)
+        return fn() => self.prices.len() * 100
+    }
+}
+fn parse_all(xs: [str]) -> Result<[int], str> {
+    let one = fn(s: str) -> Result<int, str> {
+        if s == "" { return Err("empty") }
+        return Ok(s.len())
+    }
+    var out: [int] = []
+    for x in xs { out.push(one(x)?) }
+    return Ok(out)
+}
+fn twice<T>(f: fn(T) -> T, x: T) -> T { return f(f(x)) }
+fn main() {
+    var s = Shop { name: "corner", prices: [3] }
+    let lab = s.labeler()
+    let g = s.grow(9)
+    s.name = "renamed"
+    print(lab(5), g(), s.prices)
+    print(parse_all(["ab", "c"]), parse_all(["a", ""]))
+    print(twice(fn(x) => x + "!", "hi"), twice(fn(n) => n * 3, 2))
+    let f: fn(int) -> int = twice_int
+    print(f(4))
+}
+fn twice_int(x: int) -> int { return x * 2 }
+--- out
+corner:5 200 [3, 9]
+Ok([2, 1]) Err("empty")
+hi!! 18
+8
+=== test_closure_without_captures_allocates_nothing
+--- file a.nls
+
+fn main() {
+let f = fn(x: int) => x + 1
+print(f(2))
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let a = c_of("a.nls")
+    print("allocates an env:", a.contains("nls_alloc(sizeof(env_"))
+    print("static env:", a.contains("static env_"))
+}
+--- out
+allocates an env: false
+static env: true

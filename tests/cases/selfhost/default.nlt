@@ -1,0 +1,267 @@
+# Moved from tests/selfhost/test_default.py. The neuralese command (bin/neuralese, decision 0038) runs every program
+# through nlsc. Each step runs commands in the case's folder and prints, for each, the exit code, the first line of
+# standard output and all of standard error. The messages are the ones the Python compiler gave when this was
+# written, so the two agreed. The cases: check, c and run on programs that use std.os, tensors and tasks, and check
+# on a component; a type error and a syntax error stop check, c, build and run with one message; neuralese js, and
+# what has no JavaScript version; neuralese web, and what a web program needs. Format: tests/runner/README.md.
+=== commands_run_programs
+--- file hello.nls
+import std.os
+
+fn main() -> int {
+    print("hi", os.args().len())
+    return 4
+}
+--- file tensor.nls
+fn main() {
+    let t = Tensor.ones([2, 3])
+    print((t * 2.0).sum())
+}
+--- file task.nls
+fn main() {
+    let t = task(fn() -> int { return 6 * 7 })
+    print(t.await)
+}
+--- file page.nls
+component Page(n: int) {
+    view { <p>{n}</p> }
+}
+--- src asan
+import std.os
+
+fn main() {
+    let here = os.env("NLTEST_WORK").unwrap_or("")
+    for cmd in ["check hello.nls", "c hello.nls", "run hello.nls x", "check tensor.nls", "c tensor.nls",
+            "run tensor.nls x", "check task.nls", "c task.nls", "run task.nls x", "check page.nls"] {
+        let r = os.run("cd " + here + " && " + os.cwd() + "/bin/neuralese " + cmd + " >out.txt 2>err.txt; echo $?; " +
+            "head -n 1 out.txt; cat err.txt").unwrap()
+        print("$ " + cmd)
+        print(r.out.trim())
+    }
+}
+--- env
+NEURALESE_NLSC=$NLSC
+--- out
+$ check hello.nls
+0
+ok
+$ c hello.nls
+0
+static const char *nls_files[] = {"hello.nls", "std/os.nls"};
+$ run hello.nls x
+4
+hi 2
+$ check tensor.nls
+0
+ok
+$ c tensor.nls
+0
+static const char *nls_files[] = {"tensor.nls"};
+$ run tensor.nls x
+0
+12.0
+$ check task.nls
+0
+ok
+$ c task.nls
+0
+#define NLS_TASKS 1
+$ run task.nls x
+0
+42
+$ check page.nls
+0
+ok
+=== errors_stop_every_command
+--- file t.nls
+fn main() {
+    let x: int = true
+}
+--- file s.nls
+fn main() {
+    let x = 1 +
+}
+--- file s2.nls
+fn main( {
+}
+--- file comp.nls
+component Page() {
+    view { <p>hi</p> }
+}
+--- file bad.nls
+component Page(n: int) {
+    view { <p>{true}</p> }
+}
+--- src asan
+import std.os
+
+fn main() {
+    let here = os.env("NLTEST_WORK").unwrap_or("")
+    for cmd in ["check t.nls", "c t.nls", "build t.nls", "run t.nls", "check s.nls", "c s.nls", "build s.nls",
+            "run s.nls", "c s2.nls", "c comp.nls", "check bad.nls"] {
+        let r = os.run("cd " + here + " && " + os.cwd() + "/bin/neuralese " + cmd + " >out.txt 2>err.txt; echo $?; " +
+            "head -n 1 out.txt; cat err.txt").unwrap()
+        print("$ " + cmd)
+        print(r.out.trim())
+    }
+}
+--- env
+NEURALESE_NLSC=$NLSC
+--- out
+$ check t.nls
+1
+t.nls: line 2: expected an int, found a bool
+$ c t.nls
+1
+t.nls: line 2: expected an int, found a bool
+$ build t.nls
+1
+t.nls: line 2: expected an int, found a bool
+$ run t.nls
+1
+t.nls: line 2: expected an int, found a bool
+$ check s.nls
+1
+s.nls: line 2: expected a value, found the end of the line
+$ c s.nls
+1
+s.nls: line 2: expected a value, found the end of the line
+$ build s.nls
+1
+s.nls: line 2: expected a value, found the end of the line
+$ run s.nls
+1
+s.nls: line 2: expected a value, found the end of the line
+$ c s2.nls
+1
+s2.nls: line 1: expected a name, found '{'
+$ c comp.nls
+1
+comp.nls: line 1: component Page runs in the browser and has no native version; build it for the web with `neuralese build --web` (docs/reference/web.md)
+$ check bad.nls
+1
+bad.nls: line 2: markup can show str, int, float or View values, not a bool (use if to choose what to show)
+=== js_command
+--- file p.nls
+fn main() {
+    let xs = [3, 1]
+    print(xs, len(xs))
+}
+--- file hello.nls
+import std.os
+
+fn main() -> int {
+    print("hi", os.args().len())
+    return 4
+}
+--- file tensor.nls
+fn main() {
+    let t = Tensor.ones([2, 3])
+    print((t * 2.0).sum())
+}
+--- file task.nls
+fn main() {
+    let t = task(fn() -> int { return 6 * 7 })
+    print(t.await)
+}
+--- src asan
+import std.os
+
+fn main() {
+    let here = os.env("NLTEST_WORK").unwrap_or("")
+    for cmd in ["js p.nls", "js hello.nls", "js tensor.nls", "js task.nls"] {
+        let r = os.run("cd " + here + " && " + os.cwd() + "/bin/neuralese " + cmd + " >out.txt 2>err.txt; echo $?; " +
+            "head -n 1 out.txt; cat err.txt").unwrap()
+        print("$ " + cmd)
+        print(r.out.trim())
+    }
+}
+--- env
+NEURALESE_NLSC=$NLSC
+--- out
+$ js p.nls
+0
+"use strict";
+$ js hello.nls
+1
+std/os.nls line 24: std.os needs the operating system and has no JavaScript version (it calls nls_os_args)
+$ js tensor.nls
+1
+tensor.nls: line 2: tensors have no JavaScript version yet
+$ js task.nls
+1
+task.nls: line 2: tasks have no JavaScript version yet (decision 0009, stage 4)
+=== web_command
+--- file web.nls
+component App(title: str = "Count") {
+    state n = 0
+    view {
+        <h1>{title}</h1>
+        <button on:click={fn() => n = n + 1}>{n} clicks, café 😀</button>
+    }
+}
+--- file web_nodefault.nls
+component App(title: str) {
+    state n = 0
+    view {
+        <h1>{title}</h1>
+        <button on:click={fn() => n = n + 1}>{n} clicks, café 😀</button>
+    }
+}
+--- file web_counter.nls
+component Counter(title: str = "Count") {
+    state n = 0
+    view {
+        <h1>{title}</h1>
+        <button on:click={fn() => n = n + 1}>{n} clicks, café 😀</button>
+    }
+}
+--- file web_main.nls
+component App(title: str = "Count") {
+    state n = 0
+    view {
+        <h1>{title}</h1>
+        <button on:click={fn() => n = n + 1}>{n} clicks, café 😀</button>
+    }
+}
+
+fn main() {}
+--- file web_bad.nls
+component App(title: str = "Count") {
+    state n = 0
+    view {
+        <h1>{title}</h1>
+        <button on:click={fn() => n = n + true}>{n} clicks, café 😀</button>
+    }
+}
+--- src asan
+import std.os
+
+fn main() {
+    let here = os.env("NLTEST_WORK").unwrap_or("")
+    for cmd in ["web web.nls", "web web_nodefault.nls", "web web_counter.nls", "web web_main.nls",
+            "web web_bad.nls"] {
+        let r = os.run("cd " + here + " && " + os.cwd() + "/bin/neuralese " + cmd + " >out.txt 2>err.txt; echo $?; " +
+            "head -n 1 out.txt; cat err.txt").unwrap()
+        print("$ " + cmd)
+        print(r.out.trim())
+    }
+}
+--- env
+NEURALESE_NLSC=$NLSC
+--- out
+$ web web.nls
+0
+import React from "react";
+$ web web_nodefault.nls
+1
+web_nodefault.nls: line 1: App is the page, so each of its props needs a default
+$ web web_counter.nls
+1
+web_counter.nls: line 1: a web program needs a component named App: it is the page
+$ web web_main.nls
+1
+web_main.nls: line 9: a web program starts at its App component, so it has no fn main
+$ web web_bad.nls
+1
+web_bad.nls: line 5: cannot apply + to int and bool

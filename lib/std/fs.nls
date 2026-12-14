@@ -1,0 +1,77 @@
+# std.fs: files and directories.
+#   import std.fs
+#   let text = fs.read("notes.txt")?
+#   fs.write("out.txt", text.upper())?
+
+extern fn nls_sys_error() -> str
+extern fn nls_fs_read(path: str) -> str
+extern fn nls_fs_read_lines(path: str) -> [str]
+extern fn nls_fs_write(path: str, data: str, append: bool) -> int
+extern fn nls_fs_exists(path: str) -> bool
+extern fn nls_fs_is_dir(path: str) -> bool
+extern fn nls_fs_is_file(path: str) -> bool
+extern fn nls_fs_size(path: str) -> int
+extern fn nls_fs_list(path: str) -> [str]
+extern fn nls_fs_mkdir(path: str) -> int
+extern fn nls_fs_touch(path: str) -> int
+extern fn nls_fs_remove(path: str) -> int
+extern fn nls_fs_rename(from: str, to: str) -> int
+
+fn done(n: int) -> Result<int, str> {
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(n)
+}
+
+# The whole file as text.
+pub fn read(path: str) -> Result<str, str> {
+    let s = nls_fs_read(path)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(s)
+}
+
+# The file's lines, without their line endings.
+# Every "\r" in a line is removed, as before; std.io's read_line removes only the "\r" of a "\r\n".
+pub fn read_lines(path: str) -> Result<[str], str> {
+    let lines = nls_fs_read_lines(path)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(lines)
+}
+
+# Replace the file's contents (creating it); the number of bytes written.
+pub fn write(path: str, data: str) -> Result<int, str> { return done(nls_fs_write(path, data, false)) }
+
+# Add to the end of the file (creating it).
+pub fn append(path: str, data: str) -> Result<int, str> { return done(nls_fs_write(path, data, true)) }
+
+pub fn exists(path: str) -> bool { return nls_fs_exists(path) }
+pub fn is_dir(path: str) -> bool { return nls_fs_is_dir(path) }
+pub fn is_file(path: str) -> bool { return nls_fs_is_file(path) }  # a regular file (following links)
+pub fn size(path: str) -> Result<int, str> { return done(nls_fs_size(path)) }
+
+# The names in a directory, sorted.
+pub fn list(path: str) -> Result<[str], str> {
+    let names = nls_fs_list(path)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(names)
+}
+
+# Make a directory and any missing parents (an existing one is fine).
+pub fn mkdir(path: str) -> Result<int, str> { return done(nls_fs_mkdir(path)) }
+
+# Remove a file or an empty directory.
+pub fn remove(path: str) -> Result<int, str> { return done(nls_fs_remove(path)) }
+
+pub fn rename(from: str, to: str) -> Result<int, str> { return done(nls_fs_rename(from, to)) }
+
+# Set an existing file's access and modification times to now.
+pub fn touch(path: str) -> Result<int, str> { return done(nls_fs_touch(path)) }
+
+# a/b joined as a path
+pub fn join(a: str, b: str) -> str {
+    if a == "" || a.ends_with("/") { return a + b }
+    return a + "/" + b
+}

@@ -1,0 +1,620 @@
+# Elementwise tensor work on the GPU (docs/decisions/0017-gpu-elementwise.md). cgen.nls finds each expression made of
+# elementwise operations on f32, f64, i32 or i64 tensors, like (x - m) * s + b or (a * b).exp(), and asks this module
+# for one kernel that computes the whole expression: each thread reads its operands' elements, does every operation in
+# registers and writes one element of the result. No tensor is made for the parts in between.
+#
+# The kernel takes the result, the tensor operands, the numbers in the expression (as the tensors' element type, as
+# the CPU converts them), the element count n, the result's shape merged to at most four axes (d0 .. d3, outermost
+# first, padded with 1), and for each tensor operand whether it is read in order (mode 0) or through strides (mode 1,
+# a broadcast) and its four strides. When every operand is read in order (vec = 1), each thread handles four
+# elements with one vector load per operand and one vector store, and the last n % 4 elements one at a time.
+# Blocks loop over the elements by the grid's size, so any grid covers all of them. runtime/nls_gpu.h works out the
+# shape, the modes and the strides and launches it.
+#
+# Every operation rounds once, as on the CPU, so + - * / sqrt abs, maximum, minimum, relu and clamp give the same
+# bits as the CPU. exp, log, sigmoid, tanh, sin, cos and pow use std.gpu's functions (exp and log within 1.1 ulp,
+# decision 0014; tanh, sin, cos and pow within 1.3 ulp, decision 0021), not the C library's.
+#
+# On i32 and i64 tensors (decision 0024) the kernel does + - * /, unary -, abs, relu, maximum, minimum and clamp with
+# the CPU's checks: overflow and division by zero stop the program with the CPU's messages, at the operation's line.
+
+import kir
+
+# One node of an expression. kind: "t" a tensor operand (arg: its number among the tensor operands), "s" a number
+# (arg: its number among the numbers), "b" a binary operation (op + - * / max min, or pow with a number for the
+# right, kids [left, right]), "u" a unary one (op neg abs relu sqrt exp log sigmoid tanh sin cos, kids [x]), "c"
+# clamp (kids [x, lo, hi]; lo and hi are numbers). line: where the operation is, for the integer checks' messages.
+pub struct Node { kind: str, op: str, kids: [int], arg: int, line: int }
+
+# An expression of elements of type dtype (f32, f64, i32 or i64); root is the node of the whole expression.
+pub struct Group { dtype: str, nodes: [Node], root: int, ntensors: int, nscalars: int }
+
+# The unary methods a group can hold, by the names cgen gives them.
+pub fn unary_ops() -> [str] { return ["neg", "abs", "relu", "sqrt", "exp", "log", "sigmoid", "tanh", "sin", "cos"] }
+
+pub fn is_int(dtype: str) -> bool { return dtype == "i32" || dtype == "i64" }
+
+# How many tensor operands and numbers one kernel takes (a launch has 160 slots: runtime/nls_gpu.h).
+pub fn max_tensors() -> int { return 16 }
+pub fn max_scalars() -> int { return 16 }
+
+# The constant 0 or 1 of type t, as PTX writes it (0f.. or 0d.. with the bits in hex for floats).
+fn flit(t: str, v: str) -> kir.K {
+    if is_int(t) { return kir.K.KLit(v, t, 0) }
+    if t == "f32" {
+        if v == "0" { return kir.K.KLit("0f00000000", t, 0) }
+        return kir.K.KLit("0f3F800000", t, 0)
+    }
+    if v == "0" { return kir.K.KLit("0d0000000000000000", t, 0) }
+    return kir.K.KLit("0d3FF0000000000000", t, 0)
+}
+
+fn ilit(v: int) -> kir.K { return kir.K.KLit(str(v), "i64", 0) }
+fn var_(u: str, t: str) -> kir.K { return kir.K.KVar(u, t, 0) }
+fn bin(op: str, a: kir.K, b: kir.K, t: str) -> kir.K { return kir.K.KBinary(op, [a, b], t, 0) }
+fn cmp(op: str, a: kir.K, b: kir.K, t: str) -> kir.K { return kir.K.KCmp(op, [a, b], t, 0) }
+fn or_(a: kir.K, b: kir.K) -> kir.K { return kir.K.KLogic("||", [a, b], 0) }
+
+pub fn tensor_param(j: int) -> str { return "x" + str(j) }
+pub fn scalar_param(j: int) -> str { return "s" + str(j) }
+
+# Builds statements with fresh local names.
+struct B { ss: [kir.KS], n: int, t: str }
+
+impl B {
+    fn fresh(var self, p: str) -> str {
+        self.n += 1
+        return "f" + str(self.n) + "_" + p
+    }
+
+    fn let_(var self, p: str, t: str, x: kir.K) -> str {
+        let u = self.fresh(p)
+        self.ss.push(kir.KS.KLet(u, t, x, 0))
+        return u
+    }
+
+    # r = a; if cond(a, b) is false, r = b. Used for maximum, minimum and relu, which keep a NaN.
+    fn pick(var self, keep_a: kir.K, a: kir.K, b: kir.K) -> kir.K {
+        let r = self.let_("pick", self.t, b)
+        self.ss.push(kir.KS.KIf(keep_a, [kir.KS.KSet(r, a, 0)], [], 0))
+        return var_(r, self.t)
+    }
+
+    # cmp(op, a, b), or a is NaN (which maximum, minimum and relu keep); integers have no NaN.
+    fn keep(self, op: str, a: kir.K, b: kir.K) -> kir.K {
+        if is_int(self.t) { return cmp(op, a, b, self.t) }
+        return or_(cmp(op, a, b, self.t), cmp("!=", a, a, self.t))
+    }
+
+    # The value of node i, with the tensor operands' elements in vals and the numbers as parameters.
+    fn node(var self, g: Group, i: int, vals: [str]) -> kir.K {
+        let nd = g.nodes[i]
+        let t = self.t
+        if nd.kind == "t" { return var_(vals[nd.arg], t) }
+        if nd.kind == "s" { return var_(scalar_param(nd.arg), t) }
+        if nd.kind == "b" {
+            let a = var_(self.let_("a", t, self.node(g, nd.kids[0], vals)), t)
+            let b = var_(self.let_("b", t, self.node(g, nd.kids[1], vals)), t)
+            if nd.op == "max" { return self.pick(self.keep(">", a, b), a, b) }
+            if nd.op == "min" { return self.pick(self.keep("<", a, b), a, b) }
+            if nd.op == "pow" { return kir.K.KCall(kir.cname("nlsd_", "std.gpu.pow_" + t), [a, b], t, 0) }
+            return kir.K.KBinary(nd.op, [a, b], t, nd.line)
+        }
+        if nd.kind == "c" {
+            # x != x ? x : x < lo ? lo : x > hi ? hi : x
+            let x = var_(self.let_("x", t, self.node(g, nd.kids[0], vals)), t)
+            let lo = self.node(g, nd.kids[1], vals)
+            let hi = self.node(g, nd.kids[2], vals)
+            let r = self.let_("clamp", t, x)
+            self.ss.push(kir.KS.KIf(cmp("<", x, lo, t), [kir.KS.KSet(r, lo, 0)], [], 0))
+            self.ss.push(kir.KS.KIf(cmp(">", x, hi, t), [kir.KS.KSet(r, hi, 0)], [], 0))
+            return var_(r, t)
+        }
+        let x = var_(self.let_("x", t, self.node(g, nd.kids[0], vals)), t)
+        if nd.op == "neg" { return kir.K.KUnary("-", [x], t, nd.line) }
+        if nd.op == "abs" || nd.op == "sqrt" { return kir.K.KMath(nd.op, [x], t, nd.line) }
+        if nd.op == "relu" { return self.pick(self.keep(">", x, flit(t, "0")), x, flit(t, "0")) }
+        if nd.op == "exp" || nd.op == "log" || nd.op == "tanh" || nd.op == "sin" || nd.op == "cos" {
+            return kir.K.KCall(kir.cname("nlsd_", "std.gpu." + nd.op + "_" + t), [x], t, 0)
+        }
+        # sigmoid: 1 / (1 + exp(-x)), as on the CPU
+        let e = kir.K.KCall(kir.cname("nlsd_", "std.gpu.exp_" + t), [kir.K.KUnary("-", [x], t, 0)], t, 0)
+        return bin("/", flit(t, "1"), bin("+", flit(t, "1"), e, t), t)
+    }
+}
+
+fn new_b(t: str, n: int) -> B {
+    var ss: [kir.KS] = []
+    return B { ss: ss, n: n, t: t }
+}
+
+# Statements that set out[i] from element i of every operand, read at offs[j] for operand j.
+fn one(g: Group, out_i: kir.K, offs: [kir.K], n: int) -> [kir.KS] {
+    let t = g.dtype
+    var b = new_b(t, n)
+    var vals: [str] = []
+    for j in 0..g.ntensors { vals.push(b.let_("v" + str(j), t, kir.K.KIndex(tensor_param(j), [offs[j]], t, 0))) }
+    let r = b.node(g, g.root, vals)
+    b.ss.push(kir.KS.KStore("out", out_i, r, 0))
+    return b.ss
+}
+
+# The kernel for group g, named name (C-safe, prefix nlsk_) and shown as shown in messages.
+pub fn kernel(g: Group, name: str, shown: str) -> kir.KFunc {
+    let t = g.dtype
+    let tt = "T:" + t
+    var params = ["out"]
+    var ptypes = [tt]
+    for j in 0..g.ntensors {
+        params.push(tensor_param(j))
+        ptypes.push(tt)
+    }
+    for j in 0..g.nscalars {
+        params.push(scalar_param(j))
+        ptypes.push(t)
+    }
+    for p in ["n", "d0", "d1", "d2", "d3"] {
+        params.push(p)
+        ptypes.push("i64")
+    }
+    for j in 0..g.ntensors {
+        for p in ["m", "a0_", "a1_", "a2_", "a3_"] {
+            params.push(p + str(j))
+            ptypes.push("i64")
+        }
+    }
+    params.push("vec")
+    ptypes.push("i64")
+    let n = var_("n", "i64")
+    var body: [kir.KS] = []
+    let gid = "f_gid"
+    let step = "f_step"
+    body.push(kir.KS.KLet(gid, "i64", kir.K.KSpecial("global_id", 0, 0), 0))
+    body.push(kir.KS.KLet(step, "i64", bin("*", kir.K.KSpecial("block_dim", 0, 0), kir.K.KSpecial("grid_dim", 0, 0), "i64"), 0))
+
+    # vec == 1: four elements at a time, then the rest one by one
+    var vb: [kir.KS] = []
+    let q = "f_q"
+    let n4 = "f_n4"
+    vb.push(kir.KS.KLet(n4, "i64", bin("/", n, ilit(4), "i64"), 0))
+    vb.push(kir.KS.KLet(q, "i64", var_(gid, "i64"), 0))
+    var lanes: [[str]] = []
+    var vbody: [kir.KS] = []
+    let base = "f_base"
+    vbody.push(kir.KS.KLet(base, "i64", bin("*", var_(q, "i64"), ilit(4), "i64"), 0))
+    for j in 0..g.ntensors {
+        var us: [str] = []
+        for k in 0..4 { us.push("f_l" + str(j) + "_" + str(k)) }
+        vbody.push(kir.KS.KLoad4(tensor_param(j), var_(base, "i64"), us, t, 0))
+        lanes.push(us)
+    }
+    var rs: [kir.K] = []
+    for k in 0..4 {
+        var b = new_b(t, 1000 * (k + 1))
+        var vals: [str] = []
+        for j in 0..g.ntensors { vals.push(lanes[j][k]) }
+        let r = b.node(g, g.root, vals)
+        let ru = b.let_("r", t, r)
+        for s in b.ss { vbody.push(s) }
+        rs.push(var_(ru, t))
+    }
+    vbody.push(kir.KS.KStore4("out", var_(base, "i64"), rs, 0))
+    vbody.push(kir.KS.KSet(q, bin("+", var_(q, "i64"), var_(step, "i64"), "i64"), 0))
+    vb.push(kir.KS.KWhile(cmp("<", var_(q, "i64"), var_(n4, "i64"), "i64"), vbody, 0))
+    let i1 = "f_i1"
+    vb.push(kir.KS.KLet(i1, "i64", bin("+", bin("*", var_(n4, "i64"), ilit(4), "i64"), var_(gid, "i64"), "i64"), 0))
+    var offs1: [kir.K] = []
+    for _ in 0..g.ntensors { offs1.push(var_(i1, "i64")) }
+    var tail = one(g, var_(i1, "i64"), offs1, 5000)
+    tail.push(kir.KS.KSet(i1, bin("+", var_(i1, "i64"), var_(step, "i64"), "i64"), 0))
+    vb.push(kir.KS.KWhile(cmp("<", var_(i1, "i64"), n, "i64"), tail, 0))
+
+    # vec == 0: one element at a time, broadcast operands through their strides
+    var sb: [kir.KS] = []
+    let i = "f_i"
+    sb.push(kir.KS.KLet(i, "i64", var_(gid, "i64"), 0))
+    var sbody: [kir.KS] = []
+    let iv = var_(i, "i64")
+    # the index on each of the four axes: i3 = i % d3, i2 = i / d3 % d2, ...
+    let r3 = "f_r3"
+    let r2 = "f_r2"
+    let r1 = "f_r1"
+    sbody.push(kir.KS.KLet(r3, "i64", bin("/", iv, var_("d3", "i64"), "i64"), 0))
+    sbody.push(kir.KS.KLet(r2, "i64", bin("/", var_(r3, "i64"), var_("d2", "i64"), "i64"), 0))
+    sbody.push(kir.KS.KLet(r1, "i64", bin("/", var_(r2, "i64"), var_("d1", "i64"), "i64"), 0))
+    let ix = [var_(r1, "i64"),
+              bin("-", var_(r2, "i64"), bin("*", var_(r1, "i64"), var_("d1", "i64"), "i64"), "i64"),
+              bin("-", var_(r3, "i64"), bin("*", var_(r2, "i64"), var_("d2", "i64"), "i64"), "i64"),
+              bin("-", iv, bin("*", var_(r3, "i64"), var_("d3", "i64"), "i64"), "i64")]
+    var axes: [str] = []
+    for a in 0..4 {
+        let u = "f_ix" + str(a)
+        sbody.push(kir.KS.KLet(u, "i64", ix[a], 0))
+        axes.push(u)
+    }
+    var offs: [kir.K] = []
+    for j in 0..g.ntensors {
+        let o = "f_o" + str(j)
+        sbody.push(kir.KS.KLet(o, "i64", iv, 0))
+        var sum = bin("*", var_(axes[0], "i64"), var_("a0_" + str(j), "i64"), "i64")
+        for a in 1..4 { sum = bin("+", sum, bin("*", var_(axes[a], "i64"), var_("a" + str(a) + "_" + str(j), "i64"), "i64"), "i64") }
+        sbody.push(kir.KS.KIf(cmp("!=", var_("m" + str(j), "i64"), ilit(0), "i64"), [kir.KS.KSet(o, sum, 0)], [], 0))
+        offs.push(var_(o, "i64"))
+    }
+    for s in one(g, iv, offs, 7000) { sbody.push(s) }
+    sbody.push(kir.KS.KSet(i, bin("+", iv, var_(step, "i64"), "i64"), 0))
+    sb.push(kir.KS.KWhile(cmp("<", iv, n, "i64"), sbody, 0))
+
+    body.push(kir.KS.KIf(cmp("!=", var_("vec", "i64"), ilit(0), "i64"), vb, sb, 0))
+    return kir.KFunc { name: name, shown: shown, params: params, ptypes: ptypes, body: body, line: 0, ret: "", device: false,
+                      tensor_msgs: true }
+}
+
+# The program runtime/nls_gpu.h checks shapes with, four numbers per node in order: kind (0 a tensor operand, 1 a
+# number, 2 a broadcast of two nodes, 3 the shape of one node), the operand's number or the first node, the second
+# node, and what a failed broadcast says (0 add, 1 subtract, 2 multiply, 3 divide, 4 compare). Clamp also checks
+# lo <= hi: kind 5, the node, then the numbers of lo and hi.
+pub fn shape_program(g: Group) -> [int] {
+    var out: [int] = []
+    for nd in g.nodes {
+        if nd.kind == "t" { for v in [0, nd.arg, 0, 0] { out.push(v) } }
+        else if nd.kind == "s" { for v in [1, nd.arg, 0, 0] { out.push(v) } }
+        else if nd.kind == "b" {
+            var verb = 4
+            if nd.op == "+" { verb = 0 }
+            if nd.op == "-" { verb = 1 }
+            if nd.op == "*" { verb = 2 }
+            if nd.op == "/" { verb = 3 }
+            for v in [2, nd.kids[0], nd.kids[1], verb] { out.push(v) }
+        } else if nd.kind == "c" {
+            for v in [5, nd.kids[0], g.nodes[nd.kids[1]].arg, g.nodes[nd.kids[2]].arg] { out.push(v) }
+        } else {
+            for v in [3, nd.kids[0], 0, 0] { out.push(v) }
+        }
+    }
+    return out
+}
+
+# -- reductions (docs/decisions/0028-gpu-reductions.md) ---------------------------------------------------------------
+# x.sum(), x.mean(), x.max() and x.min(), over every element or along one axis (with keep or not), where x is a group
+# as above (a plain tensor is a group of one node). The kernel computes x's elements as the elementwise kernel does
+# and combines them, so (a * b).sum(1) reads a and b once and makes no tensor for a * b.
+#
+# The runtime (nls_fuse.h) views x as outputs times a reduced run: the kept axes, merged to at most three (o0 o1 o2,
+# outermost first), and the reduced ones, merged to at most three (e0 e1 e2); each tensor operand j has strides b0_j
+# .. b2_j on the kept axes and c0_j .. c2_j on the reduced ones (0 where it is broadcast). Element r of output o's run
+# is split into p parts of c elements each, and an item is one (output, part):
+#   rows = 1: a block per item; its threads take every block_dim-th element, then combine their values in shared
+#             memory. For runs that are contiguous in memory, like a softmax's rows.
+#   rows = 0: a thread per item, reading its elements in order; neighbouring threads take neighbouring outputs, so
+#             their reads are neighbours when the reduced axis is not the innermost.
+# With p = 1 an item writes the result. With p > 1 (few outputs with long runs: a whole sum, a column sum of a tall
+# matrix) phase 1 writes each part's value to part[o * p + q], and a second launch (phase 2, rows = 1) combines them.
+#
+# Values are combined in f64 for f32 and f64 tensors and in i64 for i32 and i64 ones, as the CPU does: an integer sum
+# that leaves the i64 range stops with "integer overflow in tensor sum", and an i32 result that does not fit stops as
+# the CPU does. max and min keep a NaN. Whole reductions write the combined value itself (out is f64 or i64) and the
+# runtime reads it back; along an axis the result has x's element type, and mean divides by n there.
+
+pub fn reduce_ops() -> [str] { return ["sum", "mean", "max", "min"] }
+
+# The type values are combined in.
+pub fn acc_type(dtype: str) -> str {
+    if is_int(dtype) { return "i64" }
+    return "f64"
+}
+
+pub fn max_reduce_tensors() -> int { return 12 }
+
+fn red_init(red: str, a: str) -> kir.K {
+    if red == "max" {
+        if a == "i64" { return kir.K.KLit("-9223372036854775808", a, 0) }
+        return kir.K.KLit("0dFFF0000000000000", a, 0)
+    }
+    if red == "min" {
+        if a == "i64" { return kir.K.KLit("9223372036854775807", a, 0) }
+        return kir.K.KLit("0d7FF0000000000000", a, 0)
+    }
+    return flit(a, "0")
+}
+
+fn set_(u: str, x: kir.K) -> kir.KS { return kir.KS.KSet(u, x, 0) }
+fn if_(c: kir.K, a: [kir.KS], b: [kir.KS]) -> kir.KS { return kir.KS.KIf(c, a, b, 0) }
+fn and_(a: kir.K, b: kir.K) -> kir.K { return kir.K.KLogic("&&", [a, b], 0) }
+
+# Statements that combine value v (a local of type a) into acc (a local of type a).
+fn red_comb(red: str, a: str, acc: str, v: str, line: int) -> [kir.KS] {
+    let av = var_(acc, a)
+    let vv = var_(v, a)
+    if red == "sum" || red == "mean" {
+        if a == "f64" { return [set_(acc, bin("+", av, vv, a))] }
+        # acc + v leaves the i64 range: checked before adding, with the CPU's message
+        let top = kir.K.KLit("9223372036854775807", a, 0)
+        let bottom = kir.K.KLit("-9223372036854775808", a, 0)
+        let fail = [kir.KS.KFail("integer overflow in tensor sum", [], line)]
+        let up = if_(cmp(">", av, bin("-", top, vv, a), a), fail, [])
+        let down = if_(cmp("<", av, bin("-", bottom, vv, a), a), fail, [])
+        return [if_(cmp(">", vv, ilit(0), a), [up], [down]), set_(acc, bin("+", av, vv, a))]
+    }
+    var op = ">"
+    if red == "min" { op = "<" }
+    if a == "i64" { return [if_(cmp(op, vv, av, a), [set_(acc, vv)], [])] }
+    # a NaN wins and stays, as on the CPU
+    let take = or_(cmp("!=", vv, vv, a), cmp(op, vv, av, a))
+    return [if_(cmp("==", av, av, a), [if_(take, [set_(acc, vv)], [])], [])]
+}
+
+fn iv(u: str) -> kir.K { return var_(u, "i64") }
+fn let_i(u: str, x: kir.K) -> kir.KS { return kir.KS.KLet(u, "i64", x, 0) }
+
+# Locals p_o and p_q (output and part) of item p_it: rows numbers items o * np + q, otherwise q * nout + o so that
+# neighbouring threads take neighbouring outputs.
+fn red_item(p: str, rows: bool) -> [kir.KS] {
+    if rows {
+        return [let_i(p + "o", bin("/", iv(p + "it"), iv("np"), "i64")),
+                let_i(p + "q", bin("-", iv(p + "it"), bin("*", iv(p + "o"), iv("np"), "i64"), "i64"))]
+    }
+    return [let_i(p + "q", bin("/", iv(p + "it"), iv("nout"), "i64")),
+            let_i(p + "o", bin("-", iv(p + "it"), bin("*", iv(p + "q"), iv("nout"), "i64"), "i64"))]
+}
+
+# Where each tensor operand's run for output p_o starts: p_ob0, p_ob1, ...
+fn red_bases(g: Group, p: str) -> [kir.KS] {
+    var ss: [kir.KS] = []
+    ss.push(let_i(p + "u3", bin("/", iv(p + "o"), iv("o2"), "i64")))
+    ss.push(let_i(p + "u2", bin("/", iv(p + "u3"), iv("o1"), "i64")))
+    let ix = [iv(p + "u2"),
+              bin("-", iv(p + "u3"), bin("*", iv(p + "u2"), iv("o1"), "i64"), "i64"),
+              bin("-", iv(p + "o"), bin("*", iv(p + "u3"), iv("o2"), "i64"), "i64")]
+    for k in 0..3 { ss.push(let_i(p + "y" + str(k), ix[k])) }
+    for j in 0..g.ntensors {
+        var sum = bin("*", iv(p + "y0"), iv("b0_" + str(j)), "i64")
+        for k in 1..3 { sum = bin("+", sum, bin("*", iv(p + "y" + str(k)), iv("b" + str(k) + "_" + str(j)), "i64"), "i64") }
+        ss.push(let_i(p + "ob" + str(j), sum))
+    }
+    return ss
+}
+
+# Statements that set p_v (type a) to element p_r of output p_o's run: from part in phase 2, else x's element.
+fn red_value(g: Group, p: str, a: str, n: int) -> [kir.KS] {
+    let t = g.dtype
+    var ss: [kir.KS] = []
+    ss.push(kir.KS.KLet(p + "v", a, red_init("sum", a), 0))
+    let fromp = [set_(p + "v", kir.K.KIndex("part", [bin("+", bin("*", iv(p + "o"), iv("len"), "i64"), iv(p + "r"), "i64")], a, 0))]
+    var fromx: [kir.KS] = []
+    # the index on the three reduced axes; one axis needs no division
+    fromx.push(let_i(p + "x2", iv(p + "r")))
+    fromx.push(let_i(p + "x1", ilit(0)))
+    fromx.push(let_i(p + "x0", ilit(0)))
+    let split = [let_i(p + "d3", bin("/", iv(p + "r"), iv("e2"), "i64")),
+                 let_i(p + "d2", bin("/", iv(p + "d3"), iv("e1"), "i64")),
+                 set_(p + "x0", iv(p + "d2")),
+                 set_(p + "x1", bin("-", iv(p + "d3"), bin("*", iv(p + "d2"), iv("e1"), "i64"), "i64")),
+                 set_(p + "x2", bin("-", iv(p + "r"), bin("*", iv(p + "d3"), iv("e2"), "i64"), "i64"))]
+    fromx.push(if_(kir.K.KVar("r_flat", "bool", 0), [], split))
+    var b = new_b(t, n)
+    var vals: [str] = []
+    for j in 0..g.ntensors {
+        var off = iv(p + "ob" + str(j))
+        for k in 0..3 { off = bin("+", off, bin("*", iv(p + "x" + str(k)), iv("c" + str(k) + "_" + str(j)), "i64"), "i64") }
+        vals.push(b.let_("v" + str(j), t, kir.K.KIndex(tensor_param(j), [off], t, 0)))
+    }
+    var r = b.node(g, g.root, vals)
+    if t != a { r = kir.K.KCast(a, [r], 0) }
+    for s in b.ss { fromx.push(s) }
+    fromx.push(set_(p + "v", r))
+    ss.push(if_(cmp("==", iv("phase"), ilit(2), "i64"), fromp, fromx))
+    return ss
+}
+
+# Statements that store item (p_o, p_q)'s combined value acc: its part in phase 1 with np > 1, else the result.
+fn red_finish(g: Group, red: str, whole: bool, line: int, p: str, acc: kir.K) -> [kir.KS] {
+    let t = g.dtype
+    let a = acc_type(t)
+    let o = iv(p + "o")
+    let topart = [kir.KS.KStore("part", bin("+", bin("*", o, iv("np"), "i64"), iv(p + "q"), "i64"), acc, 0)]
+    var res = acc
+    if !whole {
+        if t != a { res = kir.K.KCast(t, [acc], line) }    # f32: rounded once; i32: checked to fit, as on the CPU
+        if red == "mean" { res = bin("/", res, kir.K.KCast(t, [iv("rn")], 0), t) }
+    }
+    let toout = [kir.KS.KStore("out", o, res, 0)]
+    return [if_(cmp(">", iv("np"), ilit(1), "i64"), topart, toout)]
+}
+
+# The reduction kernel for group g: red is sum, mean, max or min; whole: over every element (out is acc_type), else
+# along one axis (out has g's element type). line is the reduction's, for its messages.
+pub fn reduce_kernel(g: Group, red: str, whole: bool, line: int, name: str, shown: str) -> kir.KFunc {
+    let t = g.dtype
+    let a = acc_type(t)
+    var params = ["out", "part"]
+    var ptypes = ["T:" + t, "T:" + a]
+    if whole { ptypes[0] = "T:" + a }
+    for j in 0..g.ntensors {
+        params.push(tensor_param(j))
+        ptypes.push("T:" + t)
+    }
+    for j in 0..g.nscalars {
+        params.push(scalar_param(j))
+        ptypes.push(t)
+    }
+    for q in ["nout", "len", "rn", "np", "chunk", "phase", "rows", "o0", "o1", "o2", "e0", "e1", "e2"] {
+        params.push(q)
+        ptypes.push("i64")
+    }
+    for j in 0..g.ntensors {
+        for q in ["b0_", "b1_", "b2_", "c0_", "c1_", "c2_"] {
+            params.push(q + str(j))
+            ptypes.push("i64")
+        }
+    }
+    let sh = "$sh1_acc"
+    var body: [kir.KS] = []
+    body.push(kir.KS.KShared(sh, a, 256, 0))
+    body.push(let_i("r_tid", kir.K.KSpecial("thread_id", 0, 0)))
+    body.push(let_i("r_bd", kir.K.KSpecial("block_dim", 0, 0)))
+    body.push(let_i("r_nitem", bin("*", iv("nout"), iv("np"), "i64")))
+    body.push(kir.KS.KLet("r_flat", "bool", and_(cmp("==", iv("e0"), ilit(1), "i64"), cmp("==", iv("e1"), ilit(1), "i64")), 0))
+
+    # rows: a block per item, its threads striding over the item's elements, then combined in shared memory
+    let p = "rr_"
+    var rb: [kir.KS] = []
+    rb.push(let_i(p + "it", kir.K.KSpecial("block_id", 0, 0)))
+    var rl: [kir.KS] = []
+    for s in red_item(p, true) { rl.push(s) }
+    for s in red_bases(g, p) { rl.push(s) }
+    rl.push(kir.KS.KLet(p + "acc", a, red_init(red, a), 0))
+    rl.push(let_i(p + "lo", bin("*", iv(p + "q"), iv("chunk"), "i64")))
+    rl.push(let_i(p + "hi", bin("+", iv(p + "lo"), iv("chunk"), "i64")))
+    rl.push(if_(cmp(">", iv(p + "hi"), iv("len"), "i64"), [set_(p + "hi", iv("len"))], []))
+    rl.push(let_i(p + "r", bin("+", iv(p + "lo"), iv("r_tid"), "i64")))
+    var el: [kir.KS] = []
+    for s in red_value(g, p, a, 20000) { el.push(s) }
+    for s in red_comb(red, a, p + "acc", p + "v", line) { el.push(s) }
+    el.push(set_(p + "r", bin("+", iv(p + "r"), iv("r_bd"), "i64")))
+    rl.push(kir.KS.KWhile(cmp("<", iv(p + "r"), iv(p + "hi"), "i64"), el, 0))
+    rl.push(kir.KS.KStore(sh, iv("r_tid"), var_(p + "acc", a), 0))
+    rl.push(kir.KS.KBarrier(0))
+    rl.push(let_i(p + "s", bin("/", iv("r_bd"), ilit(2), "i64")))
+    var tree: [kir.KS] = []
+    var pair: [kir.KS] = []
+    pair.push(kir.KS.KLet(p + "x", a, kir.K.KIndex(sh, [iv("r_tid")], a, 0), 0))
+    pair.push(kir.KS.KLet(p + "y", a, kir.K.KIndex(sh, [bin("+", iv("r_tid"), iv(p + "s"), "i64")], a, 0), 0))
+    for s in red_comb(red, a, p + "x", p + "y", line) { pair.push(s) }
+    pair.push(kir.KS.KStore(sh, iv("r_tid"), var_(p + "x", a), 0))
+    tree.push(if_(cmp("<", iv("r_tid"), iv(p + "s"), "i64"), pair, []))
+    tree.push(kir.KS.KBarrier(0))
+    tree.push(set_(p + "s", bin("/", iv(p + "s"), ilit(2), "i64")))
+    rl.push(kir.KS.KWhile(cmp(">", iv(p + "s"), ilit(0), "i64"), tree, 0))
+    let top = red_finish(g, red, whole, line, p, kir.K.KIndex(sh, [ilit(0)], a, 0))
+    rl.push(if_(cmp("==", iv("r_tid"), ilit(0), "i64"), top, []))
+    rl.push(kir.KS.KBarrier(0))        # the next item writes the shared values again
+    rl.push(set_(p + "it", bin("+", iv(p + "it"), kir.K.KSpecial("grid_dim", 0, 0), "i64")))
+    rb.push(kir.KS.KWhile(cmp("<", iv(p + "it"), iv("r_nitem"), "i64"), rl, 0))
+
+    # columns: a thread per item, reading its elements in order
+    let c = "rc_"
+    var cb: [kir.KS] = []
+    cb.push(let_i(c + "it", kir.K.KSpecial("global_id", 0, 0)))
+    cb.push(let_i(c + "step", bin("*", iv("r_bd"), kir.K.KSpecial("grid_dim", 0, 0), "i64")))
+    var cl: [kir.KS] = []
+    for s in red_item(c, false) { cl.push(s) }
+    for s in red_bases(g, c) { cl.push(s) }
+    cl.push(kir.KS.KLet(c + "acc", a, red_init(red, a), 0))
+    cl.push(let_i(c + "r", bin("*", iv(c + "q"), iv("chunk"), "i64")))
+    cl.push(let_i(c + "hi", bin("+", iv(c + "r"), iv("chunk"), "i64")))
+    cl.push(if_(cmp(">", iv(c + "hi"), iv("len"), "i64"), [set_(c + "hi", iv("len"))], []))
+    var ce: [kir.KS] = []
+    for s in red_value(g, c, a, 40000) { ce.push(s) }
+    for s in red_comb(red, a, c + "acc", c + "v", line) { ce.push(s) }
+    ce.push(set_(c + "r", bin("+", iv(c + "r"), ilit(1), "i64")))
+    cl.push(kir.KS.KWhile(cmp("<", iv(c + "r"), iv(c + "hi"), "i64"), ce, 0))
+    for s in red_finish(g, red, whole, line, c, var_(c + "acc", a)) { cl.push(s) }
+    cl.push(set_(c + "it", bin("+", iv(c + "it"), iv(c + "step"), "i64")))
+    cb.push(kir.KS.KWhile(cmp("<", iv(c + "it"), iv("r_nitem"), "i64"), cl, 0))
+
+    body.push(if_(cmp("!=", iv("rows"), ilit(0), "i64"), rb, cb))
+    return kir.KFunc { name: name, shown: shown, params: params, ptypes: ptypes, body: body, line: 0, ret: "", device: false,
+                      tensor_msgs: true }
+}
+
+# -- conversions (docs/decisions/0041-gpu-conversions.md) -------------------------------------------------------------
+# x.f32(), x.bf16() and the other conversions between f32, f64, i32, i64, f16, bf16, f8e4m3 and f8e5m2 on a GPU
+# tensor: one kernel per conversion, a thread per element in a grid-stride loop, with the CPU's rules
+# (runtime/nls_tensor.h, nls_t_cast). A narrow source is read as the f32 it stands for, as the CPU widens it first.
+# Into a narrow type, each value is rounded once: from f32 with the type's enc function, from f64 (and i32, which
+# f64 holds exactly) with its enc_f64 function, and from i64 after rounding to the type's significant bits, as
+# nls_tround_i64 does. Into an integer, a float is truncated toward zero and must fit, with the CPU's bounds and
+# message; an i64 into an i32 must fit too.
+
+# The element types a conversion on the GPU takes, from and to.
+pub fn cast_types() -> [str] { return ["f32", "f64", "i32", "i64", "f16", "bf16", "f8e4m3", "f8e5m2"] }
+
+pub fn is_castable(d: str) -> bool {
+    for t in cast_types() { if t == d { return true } }
+    return false
+}
+
+# Whether converting from to to can stop the program (a value that does not fit), so its kernel needs the line.
+pub fn cast_can_fail(from: str, to: str) -> bool {
+    if !is_int(to) { return false }
+    if to == "i32" && from == "i64" { return true }
+    return !is_int(from)
+}
+
+fn significant_bits(d: str) -> int {
+    if d == "f16" { return 11 }
+    if d == "bf16" { return 8 }
+    if d == "f8e4m3" { return 4 }
+    return 3
+}
+
+fn gpu_fn(name: str, args: [kir.K], t: str) -> kir.K { return kir.K.KCall(kir.cname("nlsd_", "std.gpu." + name), args, t, 0) }
+
+# The value v (of type s: f32, f64, i32 or i64) converted to the wide type to, or for a narrow to its code (i32);
+# conversions that can fail check first and stop with the CPU's message at line.
+impl B {
+    fn cast_value(var self, v: kir.K, s: str, to: str, line: int) -> kir.K {
+        if kir.is_narrow(to) {
+            if s == "f32" { return gpu_fn(to + "_enc", [v], "i32") }
+            if s == "f64" { return gpu_fn(to + "_enc_f64", [v], "i32") }
+            if s == "i32" { return gpu_fn(to + "_enc_f64", [kir.K.KCast("f64", [v], 0)], "i32") }
+            let r = gpu_fn("round_keep_i64", [v, kir.K.KLit(str(significant_bits(to)), "i32", 0)], "f64")
+            return gpu_fn(to + "_enc_f64", [r], "i32")
+        }
+        if s == to { return v }
+        if !is_int(to) || (is_int(s) && to == "i64") { return kir.K.KCast(to, [v], 0) }
+        # the CPU's bounds (nls_t_cast): a value outside them, or NaN, does not fit
+        let x = var_(self.let_("cv", s, v), s)
+        var ok = cmp(">=", x, kir.K.KLit("-2147483648", s, 0), s)
+        if s == "i64" { ok = kir.K.KLogic("&&", [ok, cmp("<=", x, kir.K.KLit("2147483647", s, 0), s)], 0) }
+        else if to == "i64" {
+            var lo = "0dC3E0000000000000"   # -2^63
+            var hi = "0d43E0000000000000"   # 2^63
+            if s == "f32" {
+                lo = "0fDF000000"
+                hi = "0f5F000000"
+            }
+            ok = kir.K.KLogic("&&", [cmp(">=", x, kir.K.KLit(lo, s, 0), s), cmp("<", x, kir.K.KLit(hi, s, 0), s)], 0)
+        } else {
+            # x > -2147483649 and x < 2^31; in f32 the lower bound is -2^31 itself, which the CPU's float literal rounds to
+            var lo = "0dC1E0000000200000"
+            var hi = "0d41E0000000000000"
+            if s == "f32" {
+                lo = "0fCF000000"
+                hi = "0f4F000000"
+            }
+            ok = kir.K.KLogic("&&", [cmp(">", x, kir.K.KLit(lo, s, 0), s), cmp("<", x, kir.K.KLit(hi, s, 0), s)], 0)
+        }
+        self.ss.push(kir.KS.KIf(kir.K.KUnary("!", [ok], "bool", 0),
+                             [kir.KS.KFail("a value does not fit in " + to + " (or is not a number)", [], line)], [], 0))
+        if is_int(s) { return kir.K.KCast(to, [x], 0) }
+        # truncated in i64 first, whose range holds every value that passed, then narrowed: neither cast's own check fires
+        let w = kir.K.KCast("i64", [x], 0)
+        if to == "i32" { return kir.K.KCast("i32", [w], 0) }
+        return w
+    }
+}
+
+# The kernel converting x (element type from) into out (element type to), both n elements long.
+pub fn cast_kernel(from: str, to: str, line: int, name: str) -> kir.KFunc {
+    let params = ["out", "x", "n"]
+    let ptypes = ["T:" + to, "T:" + from, "i64"]
+    var body: [kir.KS] = []
+    body.push(let_i("c_i", kir.K.KSpecial("global_id", 0, 0)))
+    body.push(let_i("c_step", bin("*", kir.K.KSpecial("block_dim", 0, 0), kir.K.KSpecial("grid_dim", 0, 0), "i64")))
+    var b = new_b(to, 0)
+    var s = from
+    var v = kir.K.KIndex("x", [iv("c_i")], from, 0)
+    if kir.is_narrow(from) {
+        s = "f32"
+        v = gpu_fn(from + "_dec", [kir.K.KIndex("x", [iv("c_i")], "i32", 0)], "f32")
+    }
+    let x = var_(b.let_("cx", s, v), s)
+    let r = b.cast_value(x, s, to, line)
+    b.ss.push(kir.KS.KStore("out", iv("c_i"), r, 0))
+    b.ss.push(set_("c_i", bin("+", iv("c_i"), iv("c_step"), "i64")))
+    body.push(kir.KS.KWhile(cmp("<", iv("c_i"), iv("n"), "i64"), b.ss, 0))
+    return kir.KFunc { name: name, shown: "conversion", params: params, ptypes: ptypes, body: body, line: 0, ret: "",
+                      device: false, tensor_msgs: true }
+}

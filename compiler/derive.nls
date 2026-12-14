@@ -1,0 +1,1134 @@
+# @derive: impls the compiler writes from a struct's fields or an enum's variants, ported from
+# src/neuralese/compiler/derive.py and derive_json.py.
+#
+# Each derive writes Neuralese source for an `impl Trait for Type` and the helper functions it needs. The source is
+# parsed like any other, every token carrying the line of the field, variant or @derive it came from, and added to the
+# module before names are resolved, so the checker and the back end see ordinary code.
+#
+# The derives: Eq and Ord (the prelude traits) and std.json's Encode and Decode, which read @json(...) on fields and
+# variants. An attribute no derive on the declaration reads is an error.
+
+import std.strings
+import ast
+import parser
+import source
+
+# Generated source, one line at a time, each line tagged with the source line it came from. The lists are shared,
+# so every copy of a Code writes to the same text.
+struct Code { lines: [str], origins: [int], depth: [int] }
+
+fn new_code() -> Code {
+    var lines: [str] = []
+    var origins: [int] = []
+    return Code { lines: lines, origins: origins, depth: [0] }
+}
+
+impl Code {
+    fn add(self, text: str, origin: int) {
+        self.lines.push(strings.repeat("    ", self.depth[0]) + text)
+        self.origins.push(origin)
+    }
+
+    fn open(self, text: str, origin: int) {
+        self.add(text + " {", origin)
+        self.depth[0] = self.depth[0] + 1
+    }
+
+    fn close(self, origin: int) { self.close_with(origin, "") }
+
+    fn close_with(self, origin: int, after: str) {
+        self.depth[0] = self.depth[0] - 1
+        self.add("}" + after, origin)
+    }
+
+    fn indent(self, by: int) { self.depth[0] = self.depth[0] + by }
+
+    fn append(self, other: Code) {
+        for i in 0..other.lines.len() {
+            self.lines.push(other.lines[i])
+            self.origins.push(other.origins[i])
+        }
+    }
+}
+
+# A struct or an enum, as one shape: fields for a struct, variants for an enum.
+struct Decl {
+    is_struct: bool
+    name: str
+    tparams: [str]
+    bounds: [ast.Bound]
+    line: int
+    fields: [ast.FieldDecl]
+    variants: [ast.Variant]
+    attrs: [ast.Attr]
+    member_attrs: [ast.NamedAttrs]
+}
+
+fn struct_decl(d: ast.StructDecl) -> Decl {
+    var vs: [ast.Variant] = []
+    return Decl {
+        is_struct: true, name: d.name, tparams: d.tparams, bounds: d.bounds, line: d.line, fields: d.fields,
+        variants: vs, attrs: d.attrs, member_attrs: d.field_attrs
+    }
+}
+
+fn enum_decl(d: ast.EnumDecl) -> Decl {
+    var fs: [ast.FieldDecl] = []
+    return Decl {
+        is_struct: false, name: d.name, tparams: d.tparams, bounds: d.bounds, line: d.line, fields: fs,
+        variants: d.variants, attrs: d.attrs, member_attrs: d.variant_attrs
+    }
+}
+
+fn attrs_of(named: [ast.NamedAttrs], member: str) -> [ast.Attr] {
+    for n in named {
+        if n.name == member { return n.attrs }
+    }
+    var none: [ast.Attr] = []
+    return none
+}
+
+# What a derive needs to know about where it runs. q is the prefix that names the trait's module from the module being
+# expanded ("json." after `import std.json`, "" for a prelude trait). trait is the trait as written in the @derive and
+# line the line of the @derive. The first error a derive meets is kept in errs; the rest of its output is dropped.
+struct Ctx { q: str, decl: Decl, written: str, line: int, helpers: [int], errs: [source.Diag] }
+
+impl Ctx {
+    fn fresh(self, what: str) -> str {
+        self.helpers[0] = self.helpers[0] + 1
+        return "__derive_" + self.decl.name + "_" + what + "_" + str(self.helpers[0])
+    }
+
+    fn self_type(self) -> str {
+        let d = self.decl
+        if d.tparams.len() == 0 { return d.name }
+        return d.name + "<" + strings.join(d.tparams, ", ") + ">"
+    }
+
+    # impl Trait for Type<T: Trait + its own bounds>.
+    fn impl_head(self, tr: str) -> str {
+        let d = self.decl
+        if d.tparams.len() == 0 { return "impl " + tr + " for " + d.name }
+        var ps: [str] = []
+        for p in d.tparams {
+            var bs: [str] = []
+            for b in d.bounds {
+                if b.param == p {
+                    for t in b.traits { bs.push(t) }
+                }
+            }
+            var has = false
+            for b in bs {
+                if b == tr { has = true }
+            }
+            if !has { bs.push(tr) }
+            ps.push(p + ": " + strings.join(bs, " + "))
+        }
+        return "impl " + tr + " for " + d.name + "<" + strings.join(ps, ", ") + ">"
+    }
+
+    # The declaration's type parameters that type t mentions, in declaration order.
+    fn params_in(self, t: ast.Type) -> [str] {
+        var seen: {str: bool} = {}
+        self.walk(t, seen)
+        var out: [str] = []
+        for p in self.decl.tparams {
+            if seen.has(p) { out.push(p) }
+        }
+        return out
+    }
+
+    fn walk(self, t: ast.Type, seen: {str: bool}) {
+        match t {
+            TName(name, args, _) => {
+                if args.len() == 0 {
+                    for p in self.decl.tparams {
+                        if p == name { seen[name] = true }
+                    }
+                }
+                for a in args { self.walk(a, seen) }
+            }
+            TList(elem, _) => self.walk(elem[0], seen)
+            TMap(kv, _) => {
+                self.walk(kv[0], seen)
+                self.walk(kv[1], seen)
+            }
+            TFn(ps, ret, _) => {
+                for p in ps { self.walk(p, seen) }
+                for r in ret { self.walk(r, seen) }
+            }
+        }
+    }
+
+    # fn name<T: bound, ...>(params) -> ret, with the type parameters that t mentions.
+    fn helper_head(self, name: str, t: ast.Type, bound: str, params: str, ret: str) -> str {
+        let ps = self.params_in(t)
+        var tps = ""
+        if ps.len() > 0 {
+            var bs: [str] = []
+            for p in ps { bs.push(p + ": " + bound) }
+            tps = "<" + strings.join(bs, ", ") + ">"
+        }
+        return "fn " + name + tps + "(" + params + ") -> " + ret
+    }
+
+    fn err(self, msg: str, line: int) {
+        if self.errs.len() == 0 { self.errs.push(source.diag(msg, line, 0)) }
+    }
+
+    fn failed(self) -> bool { return self.errs.len() > 0 }
+}
+
+fn if_else(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}
+
+# A type as source text.
+fn show(t: ast.Type) -> str {
+    match t {
+        TName(name, args, _) => {
+            if args.len() == 0 { return name }
+            return name + "<" + show_all(args) + ">"
+        }
+        TList(elem, _) => return "[" + show(elem[0]) + "]"
+        TMap(kv, _) => return "{" + show(kv[0]) + ": " + show(kv[1]) + "}"
+        TFn(ps, ret, _) => {
+            var r = ""
+            if ret.len() > 0 { r = " -> " + show(ret[0]) }
+            return "fn(" + show_all(ps) + ")" + r
+        }
+    }
+    return ""
+}
+
+fn show_all(ts: [ast.Type]) -> str {
+    var parts: [str] = []
+    for t in ts { parts.push(show(t)) }
+    return strings.join(parts, ", ")
+}
+
+fn numbered(prefix: str, n: int) -> str {
+    var parts: [str] = []
+    for i in 0..n { parts.push(prefix + str(i)) }
+    return strings.join(parts, ", ")
+}
+
+fn variant_pattern(name: str, n: int, prefix: str) -> str {
+    if n == 0 { return name }
+    return name + "(" + numbered(prefix, n) + ")"
+}
+
+fn is_option(t: ast.Type) -> bool {
+    match t {
+        TName(name, args, _) => return name == "Option" && args.len() == 1
+        _ => return false
+    }
+    return false
+}
+
+fn is_list(t: ast.Type) -> bool {
+    match t {
+        TList(_, _) => return true
+        _ => return false
+    }
+    return false
+}
+
+fn is_map(t: ast.Type) -> bool {
+    match t {
+        TMap(_, _) => return true
+        _ => return false
+    }
+    return false
+}
+
+fn elem_of(t: ast.Type) -> ast.Type {
+    match t {
+        TList(elem, _) => return elem[0]
+        TMap(kv, _) => return kv[1]
+        TName(_, args, _) => return args[0]
+        _ => return t
+    }
+    return t
+}
+
+# The name of a plain int, float, bool or str type, else "".
+fn prim(t: ast.Type) -> str {
+    match t {
+        TName(name, args, _) => {
+            if args.len() == 0 && (name == "int" || name == "float" || name == "bool" || name == "str") { return name }
+        }
+        _ => return ""
+    }
+    return ""
+}
+
+# Eq and Ord
+
+# Equality and ordering of values of any field type: == and cmp where the language has them, and helper functions,
+# made once per type, for lists, maps and Option, which have neither.
+struct Compare { ctx: Ctx, out: Code, made: {str: str} }
+
+fn new_compare(ctx: Ctx, out: Code) -> Compare {
+    var made: {str: str} = {}
+    return Compare { ctx: ctx, out: out, made: made }
+}
+
+impl Compare {
+    # An expression that is true when a and b of type t are equal.
+    fn eq(self, t: ast.Type, a: str, b: str, line: int) -> str {
+        if !(is_list(t) || is_map(t) || is_option(t)) { return a + " == " + b }
+        return self.helper("eq", t, line) + "(" + a + ", " + b + ")"
+    }
+
+    # An int expression: negative, zero or positive as a is below, equal to or above b.
+    fn cmp(self, t: ast.Type, a: str, b: str, line: int) -> str {
+        if !(is_list(t) || is_option(t)) { return a + ".cmp(" + b + ")" }
+        return self.helper("cmp", t, line) + "(" + a + ", " + b + ")"
+    }
+
+    fn helper(self, kind: str, t: ast.Type, line: int) -> str {
+        let key = kind + "|" + show(t)
+        if self.made.has(key) { return self.made[key] }
+        let name = self.ctx.fresh(kind)
+        self.made[key] = name
+        let c = new_code()
+        let ty = show(t)
+        let eq = kind == "eq"
+        let bound = if_else(eq, "Eq", "Ord")
+        c.open(self.ctx.helper_head(name, t, bound, "a: " + ty + ", b: " + ty, if_else(eq, "bool", "int")), line)
+        if is_list(t) {
+            let el = elem_of(t)
+            if eq {
+                c.add("if a.len() != b.len() { return false }", line)
+                c.open("for i in 0..a.len()", line)
+                c.add("if !(" + self.eq(el, "a[i]", "b[i]", line) + ") { return false }", line)
+                c.close(line)
+                c.add("return true", line)
+            } else {
+                c.add("var n = a.len()", line)
+                c.add("if b.len() < n { n = b.len() }", line)
+                c.open("for i in 0..n", line)
+                c.add("let c = " + self.cmp(el, "a[i]", "b[i]", line), line)
+                c.add("if c != 0 { return c }", line)
+                c.close(line)
+                c.add("return a.len().cmp(b.len())", line)
+            }
+        } else if is_map(t) {
+            c.add("if a.len() != b.len() { return false }", line)
+            c.open("for k in a", line)
+            c.add("if !b.has(k) { return false }", line)
+            c.add("if !(" + self.eq(elem_of(t), "a[k]", "b[k]", line) + ") { return false }", line)
+            c.close(line)
+            c.add("return true", line)
+        } else {  # Option: None is below every Some
+            let inner = elem_of(t)
+            c.open("match a", line)
+            c.open("Some(x) =>", line)
+            c.open("match b", line)
+            if eq {
+                c.add("Some(y) => return " + self.eq(inner, "x", "y", line), line)
+                c.add("None => return false", line)
+            } else {
+                c.add("Some(y) => return " + self.cmp(inner, "x", "y", line), line)
+                c.add("None => return 1", line)
+            }
+            c.close(line)
+            c.close(line)
+            c.open("None =>", line)
+            c.open("match b", line)
+            if eq {
+                c.add("Some(_) => return false", line)
+                c.add("None => return true", line)
+            } else {
+                c.add("Some(_) => return -1", line)
+                c.add("None => return 0", line)
+            }
+            c.close(line)
+            c.close(line)
+            c.close(line)
+            c.add("return " + if_else(eq, "false", "0"), line)
+        }
+        c.close(line)
+        self.out.append(c)
+        return name
+    }
+}
+
+fn derive_eq(ctx: Ctx, c: Code) {
+    let d = ctx.decl
+    let t = ctx.self_type()
+    let helpers = new_code()
+    let cmp = new_compare(ctx, helpers)
+    c.open(ctx.impl_head("Eq"), ctx.line)
+    c.open("fn eq(self, other: " + t + ") -> bool", ctx.line)
+    if d.is_struct {
+        for f in d.fields {
+            c.add("if !(" + cmp.eq(f.ty, "self." + f.name, "other." + f.name, f.line) + ") { return false }", f.line)
+        }
+        c.add("return true", ctx.line)
+    } else {
+        c.open("match self", ctx.line)
+        for v in d.variants {
+            let n = v.types.len()
+            c.open(variant_pattern(v.name, n, "a") + " =>", v.line)
+            c.open("match other", v.line)
+            if n > 0 {
+                var conds: [str] = []
+                for i in 0..n { conds.push("(" + cmp.eq(v.types[i], "a" + str(i), "b" + str(i), v.line) + ")") }
+                c.add(variant_pattern(v.name, n, "b") + " => return " + strings.join(conds, " && "), v.line)
+            } else {
+                c.add(v.name + " => return true", v.line)
+            }
+            if d.variants.len() > 1 { c.add("_ => return false", v.line) }
+            c.close(v.line)
+            c.close(v.line)
+        }
+        c.close(ctx.line)
+        c.add("return false", ctx.line)
+    }
+    c.close(ctx.line)
+    c.close(ctx.line)
+    c.append(helpers)
+}
+
+struct OrdOut { c: Code, cmps: Compare, n: [int] }
+
+impl OrdOut {
+    fn compare(self, ty: ast.Type, a: str, b: str, line: int) {
+        self.n[0] = self.n[0] + 1
+        let k = str(self.n[0])
+        self.c.add("let c" + k + " = " + self.cmps.cmp(ty, a, b, line), line)
+        self.c.add("if c" + k + " != 0 { return c" + k + " }", line)
+    }
+}
+
+fn derive_ord(ctx: Ctx, c: Code) {
+    let d = ctx.decl
+    let t = ctx.self_type()
+    let helpers = new_code()
+    let o = OrdOut { c: c, cmps: new_compare(ctx, helpers), n: [0] }
+    c.open(ctx.impl_head("Ord"), ctx.line)
+    c.open("fn cmp(self, other: " + t + ") -> int", ctx.line)
+    if d.is_struct {
+        for f in d.fields { o.compare(f.ty, "self." + f.name, "other." + f.name, f.line) }
+        c.add("return 0", ctx.line)
+        c.close(ctx.line)
+        c.close(ctx.line)
+        c.append(helpers)
+        return
+    }
+    let rank = ctx.fresh("rank")
+    c.add("let ra = " + rank + "(self)", ctx.line)
+    c.add("let rb = " + rank + "(other)", ctx.line)
+    c.add("if ra != rb { return ra - rb }", ctx.line)
+    c.open("match self", ctx.line)
+    var bare = false
+    for v in d.variants {
+        let n = v.types.len()
+        if n == 0 {
+            bare = true
+            continue
+        }
+        c.open(variant_pattern(v.name, n, "a") + " =>", v.line)
+        c.open("match other", v.line)
+        c.open(variant_pattern(v.name, n, "b") + " =>", v.line)
+        for i in 0..n { o.compare(v.types[i], "a" + str(i), "b" + str(i), v.line) }
+        c.close(v.line)
+        if d.variants.len() > 1 { c.add("_ => return 0", v.line) }
+        c.close(v.line)
+        c.close(v.line)
+    }
+    if bare { c.add("_ => return 0", ctx.line) }
+    c.close(ctx.line)
+    c.add("return 0", ctx.line)
+    c.close(ctx.line)
+    c.close(ctx.line)
+    # the variant's position, for ordering different variants
+    var tps = ""
+    if d.tparams.len() > 0 { tps = "<" + strings.join(d.tparams, ", ") + ">" }
+    c.open("fn " + rank + tps + "(v: " + t + ") -> int", ctx.line)
+    c.open("match v", ctx.line)
+    for i in 0..d.variants.len() {
+        let v = d.variants[i]
+        var pat = v.name
+        if v.types.len() > 0 {
+            var us: [str] = []
+            for _t in v.types { us.push("_") }
+            pat = pat + "(" + strings.join(us, ", ") + ")"
+        }
+        c.add(pat + " => return " + str(i), v.line)
+    }
+    c.close(ctx.line)
+    c.add("return 0", ctx.line)
+    c.close(ctx.line)
+    c.append(helpers)
+}
+
+# std.json's Encode and Decode, from derive_json.py.
+#
+# A struct is a JSON object with a member per field, in declaration order. @json("name") or @json(rename = "name")
+# names the member, @json(skip) leaves the field out (it gets its empty value when read) and @json(default) lets the
+# member be missing. An enum follows serde's default form: a variant with no values is its name as a string, one with
+# one value is {"Name": value}, one with more is {"Name": [a, b]}.
+
+fn zero_of(name: str) -> str {
+    match name {
+        "int" => return "0"
+        "float" => return "0.0"
+        "bool" => return "false"
+        "str" => return "\"\""
+        _ => return ""
+    }
+    return ""
+}
+
+struct Opts { name: str, skip: bool, default: bool }
+
+fn arg_text(a: ast.AttrArg) -> str {
+    match a.val {
+        AText(s) => return s
+        _ => return ""
+    }
+    return ""
+}
+
+# The JSON name and flags of a field or variant, from its @json attributes.
+fn member_opts(ctx: Ctx, member: str, named: [ast.NamedAttrs], allow_flags: bool) -> Opts {
+    var o = Opts { name: member, skip: false, default: false }
+    let attrs = attrs_of(named, member)
+    for a in attrs {
+        if a.name != "json" { continue }
+        if a.args.len() == 0 {
+            ctx.err("@json on " + member + " needs a name or a flag, as in @json(\"" + member + "\") or @json(skip)", a.line)
+        }
+        for arg in a.args {
+            let keyless = arg.key.len() == 0
+            let value = arg_text(arg)
+            if (keyless && arg.kind == "str") || (!keyless && arg.key[0] == "rename" && arg.kind == "str") {
+                if value == "" { ctx.err("@json on " + member + ": the name cannot be empty", a.line) }
+                o.name = value
+            } else if keyless && arg.kind == "name" && value == "skip" && allow_flags {
+                o.skip = true
+            } else if keyless && arg.kind == "name" && value == "default" && allow_flags {
+                o.default = true
+            } else {
+                let flags = if_else(allow_flags, ", skip or default", "")
+                ctx.err("@json on " + member + " takes a name (\"" + member + "\" or rename = \"" + member + "\")" + flags, a.line)
+            }
+        }
+    }
+    if o.skip && o.default { ctx.err("@json on " + member + ": skip already means default; use one", attrs[0].line) }
+    return o
+}
+
+# Refuse field types JSON has no form for.
+fn check_type(ctx: Ctx, t: ast.Type, what: str, line: int) {
+    match t {
+        TFn(_, _, _) => ctx.err(what + " is a function, which JSON cannot hold", line)
+        TList(elem, _) => check_type(ctx, elem[0], what, line)
+        TMap(kv, _) => {
+            var str_key = false
+            match kv[0] {
+                TName(name, args, _) => str_key = name == "str" && args.len() == 0
+                _ => str_key = false
+            }
+            if !str_key {
+                ctx.err(what + " is a map from " + show(kv[0]) + ", and JSON object keys are strings; use {str: ...}", line)
+            }
+            check_type(ctx, kv[1], what, line)
+        }
+        TName(name, args, _) => {
+            if name == "bytes" { ctx.err(what + " is bytes, which has no JSON form here yet; use [int] or a str", line) }
+            for a in args { check_type(ctx, a, what, line) }
+        }
+    }
+}
+
+# The empty value of a type, for skipped and defaulted fields ("" after an error).
+fn zero(ctx: Ctx, t: ast.Type, what: str, line: int) -> str {
+    let p = prim(t)
+    if p != "" { return zero_of(p) }
+    if is_list(t) { return "[]" }
+    if is_map(t) { return "{}" }
+    if is_option(t) { return "None" }
+    ctx.err(
+        what + " has type " + show(t) + ", which has no empty value for @json(skip) or @json(default) " +
+        "(a number, bool, str, list, map or Option has one)",
+        line
+    )
+    return ""
+}
+
+# s with backslashes and double quotes escaped.
+fn esc(s: str) -> str {
+    var parts: [str] = []
+    for ch in s.chars() {
+        if ch == "\\" || ch == "\"" {
+            parts.push("\\" + ch)
+        } else {
+            parts.push(ch)
+        }
+    }
+    return strings.join(parts, "")
+}
+
+# s as a Neuralese string literal.
+fn quote(s: str) -> str {
+    let digits = "0123456789abcdef"
+    var parts: [str] = ["\""]
+    for ch in s.chars() {
+        let c = ord(ch)
+        if ch == "\"" || ch == "\\" {
+            parts.push("\\" + ch)
+        } else if c == 10 {
+            parts.push("\\n")
+        } else if c == 9 {
+            parts.push("\\t")
+        } else if c < 32 {
+            var h = digits.slice(c % 16, c % 16 + 1)
+            if c >= 16 { h = digits.slice(c / 16, c / 16 + 1) + h }
+            parts.push("\\u{" + h + "}")
+        } else {
+            parts.push(ch)
+        }
+    }
+    parts.push("\"")
+    return strings.join(parts, "")
+}
+
+struct Writer { ctx: Ctx, c: Code, n: [int] }
+
+impl Writer {
+    fn var_(self, base: str) -> str {
+        self.n[0] = self.n[0] + 1
+        return base + str(self.n[0])
+    }
+
+    # Statements that write x, of type t, to e.
+    fn value(self, t: ast.Type, x: str, line: int) {
+        let c = self.c
+        let p = prim(t)
+        if p != "" {
+            c.add("e." + p + "(" + x + ")", line)
+        } else if is_list(t) {
+            let v = self.var_("v")
+            c.add("e.begin_array()", line)
+            c.open("for " + v + " in " + x, line)
+            self.value(elem_of(t), v, line)
+            c.close(line)
+            c.add("e.end_array()", line)
+        } else if is_map(t) {
+            let k = self.var_("k")
+            c.add("e.begin_object()", line)
+            c.open("for " + k + " in " + x, line)
+            c.add("e.key(" + k + ")", line)
+            self.value(elem_of(t), x + "[" + k + "]", line)
+            c.close(line)
+            c.add("e.end_object()", line)
+        } else if is_option(t) {
+            let v = self.var_("v")
+            c.open("match " + x, line)
+            c.open("Some(" + v + ") =>", line)
+            self.value(elem_of(t), v, line)
+            c.close(line)
+            c.add("None => e.null()", line)
+            c.close(line)
+        } else {
+            c.add(x + ".encode(e)", line)
+        }
+    }
+}
+
+fn derive_encode(ctx: Ctx, c: Code) {
+    let d = ctx.decl
+    let q = ctx.q
+    c.open(ctx.impl_head(ctx.written), ctx.line)
+    c.open("fn encode(self, e: " + q + "Encoder)", ctx.line)
+    let w = Writer { ctx: ctx, c: c, n: [0] }
+    var names: {str: str} = {}
+    if d.is_struct {
+        c.add("e.begin_object()", ctx.line)
+        for f in d.fields {
+            let o = member_opts(ctx, f.name, d.member_attrs, true)
+            check_type(ctx, f.ty, "field " + f.name, f.line)
+            if o.skip { continue }
+            if names.has(o.name) {
+                ctx.err("fields " + names[o.name] + " and " + f.name + " are both " + quote(o.name) + " in JSON", f.line)
+            }
+            names[o.name] = f.name
+            c.add("e.key(" + quote(o.name) + ")", f.line)
+            w.value(f.ty, "self." + f.name, f.line)
+        }
+        c.add("e.end_object()", ctx.line)
+    } else {
+        c.open("match self", ctx.line)
+        for v in d.variants {
+            let o = member_opts(ctx, v.name, d.member_attrs, false)
+            if names.has(o.name) {
+                ctx.err("variants " + names[o.name] + " and " + v.name + " are both " + quote(o.name) + " in JSON", v.line)
+            }
+            names[o.name] = v.name
+            for i in 0..v.types.len() { check_type(ctx, v.types[i], "value " + str(i + 1) + " of " + v.name, v.line) }
+            if v.types.len() == 0 {
+                c.add(v.name + " => e.str(" + quote(o.name) + ")", v.line)
+                continue
+            }
+            c.open(v.name + "(" + numbered("a", v.types.len()) + ") =>", v.line)
+            c.add("e.begin_object()", v.line)
+            c.add("e.key(" + quote(o.name) + ")", v.line)
+            if v.types.len() == 1 {
+                w.value(v.types[0], "a0", v.line)
+            } else {
+                c.add("e.begin_array()", v.line)
+                for i in 0..v.types.len() { w.value(v.types[i], "a" + str(i), v.line) }
+                c.add("e.end_array()", v.line)
+            }
+            c.add("e.end_object()", v.line)
+            c.close(v.line)
+        }
+        c.close(ctx.line)
+    }
+    c.close(ctx.line)
+    c.close(ctx.line)
+}
+
+# An expression that reads a value, and whether it can stand anywhere (false: only as `let x: T = ...`, where the
+# declared type gives a generic call its type argument).
+struct ReadExpr { e: str, direct: bool }
+
+# Reading values of each field type. Primitives are read in place; every other type gets a helper function that
+# returns it (made once per type).
+struct Reader { ctx: Ctx, out: Code, made: {str: str} }
+
+impl Reader {
+    fn expr(self, t: ast.Type, line: int) -> ReadExpr {
+        let p = prim(t)
+        if p != "" { return ReadExpr { e: "d." + p + "()", direct: true } }
+        if is_list(t) || is_map(t) || is_option(t) {
+            return ReadExpr { e: self.helper(t, line) + "(d)", direct: self.ctx.params_in(t).len() == 0 }
+        }
+        match t {
+            TName(name, args, _) => {
+                if args.len() == 0 && !name.contains(".") {
+                    return ReadExpr { e: name + ".decode(d)", direct: true }  # a type of this module, or a type parameter
+                }
+            }
+            _ => { }
+        }
+        return ReadExpr { e: self.ctx.q + "read(d)", direct: false }
+    }
+
+    # An expression for a read t: the read itself when it can stand anywhere, else a typed let first.
+    fn let_(self, c: Code, name: str, t: ast.Type, line: int) -> str {
+        let r = self.expr(t, line)
+        if r.direct { return r.e }
+        c.add("let " + name + ": " + show(t) + " = " + r.e, line)
+        return name
+    }
+
+    # Statements that read a t and store it in target (inside wrap(...) when wrap is given).
+    fn read_into(self, c: Code, t: ast.Type, target: str, line: int, wrap: str) {
+        let v = self.let_(c, "got", t, line)
+        if wrap != "" {
+            c.add(target + " = " + wrap + "(" + v + ")", line)
+        } else {
+            c.add(target + " = " + v, line)
+        }
+    }
+
+    # A helper that empties a list or map and reads the JSON array or object into it.
+    fn fill(self, t: ast.Type, line: int) -> str {
+        let key = "fill|" + show(t)
+        if self.made.has(key) { return self.made[key] }
+        let q = self.ctx.q
+        let name = self.ctx.fresh("fill")
+        self.made[key] = name
+        let c = new_code()
+        let ps = self.ctx.params_in(t)
+        var tps = ""
+        if ps.len() > 0 {
+            var bs: [str] = []
+            for p in ps { bs.push(p + ": " + q + "Decode") }
+            tps = "<" + strings.join(bs, ", ") + ">"
+        }
+        c.open("fn " + name + tps + "(d: " + q + "Decoder, into: " + show(t) + ")", line)
+        c.add("into.clear()", line)
+        if is_list(t) {
+            c.add("d.begin_array()", line)
+            c.open("while d.more_in_array()", line)
+            let x = self.let_(c, "x", elem_of(t), line)
+            c.add("into.push(" + x + ")", line)
+        } else {
+            c.add("d.begin_object()", line)
+            c.open("while d.more_in_object()", line)
+            c.add("let k = d.key()", line)
+            let x = self.let_(c, "x", elem_of(t), line)
+            c.add("into[k] = " + x, line)
+        }
+        c.close(line)
+        c.close(line)
+        self.out.append(c)
+        return name
+    }
+
+    fn helper(self, t: ast.Type, line: int) -> str {
+        let key = show(t)
+        if self.made.has(key) { return self.made[key] }
+        let q = self.ctx.q
+        let name = self.ctx.fresh("read")
+        self.made[key] = name
+        let c = new_code()
+        c.open(self.ctx.helper_head(name, t, q + "Decode", "d: " + q + "Decoder", key), line)
+        if is_list(t) || is_map(t) {
+            c.add("var xs: " + key + " = " + if_else(is_list(t), "[]", "{}"), line)
+            c.add(self.fill(t, line) + "(d, xs)", line)
+            c.add("return xs", line)
+        } else {  # Option: null is None
+            c.add("if d.null() { return None }", line)
+            let x = self.let_(c, "x", elem_of(t), line)
+            c.add("return Some(" + x + ")", line)
+        }
+        c.close(line)
+        self.out.append(c)
+        return name
+    }
+
+    # A helper that unwraps a field read as an Option; when it was missing, the decoder has already failed, and
+    # reading from it gives the type's empty value.
+    fn take(self, t: ast.Type, line: int) -> str {
+        let key = "take|" + show(t)
+        if self.made.has(key) { return self.made[key] }
+        let name = self.ctx.fresh("take")
+        self.made[key] = name
+        let q = self.ctx.q
+        let ty = show(t)
+        let c = new_code()
+        c.open(self.ctx.helper_head(name, t, q + "Decode", "o: Option<" + ty + ">, d: " + q + "Decoder", ty), line)
+        c.open("match o", line)
+        c.add("Some(v) => return v", line)
+        c.add("None => { }", line)
+        c.close(line)
+        c.add("let z: " + ty + " = " + q + "read(d)", line)
+        c.add("return z", line)
+        c.close(line)
+        self.out.append(c)
+        return name
+    }
+}
+
+fn derive_decode(ctx: Ctx, c: Code) {
+    let helpers = new_code()
+    var made: {str: str} = {}
+    let r = Reader { ctx: ctx, out: helpers, made: made }
+    c.open(ctx.impl_head(ctx.written), ctx.line)
+    c.open("fn decode(d: " + ctx.q + "Decoder) -> " + ctx.self_type(), ctx.line)
+    if ctx.decl.is_struct {
+        decode_struct(ctx, c, r)
+    } else {
+        decode_enum(ctx, c, r)
+    }
+    c.close(ctx.line)
+    c.close(ctx.line)
+    c.append(helpers)
+}
+
+# One field as decode_struct reads it: its empty value ("" with has_empty false for a struct, an enum or a type
+# parameter) and its bit among the required members (-1 for none).
+struct Member { name: str, ty: ast.Type, line: int, o: Opts, empty: str, has_empty: bool, bit: int }
+
+fn bit_value(k: int) -> str { return str(1 << k) }
+
+fn low_bits(n: int) -> str {
+    if n >= 63 { return "9223372036854775807" }
+    return str((1 << n) - 1)
+}
+
+# When every field has an empty value, the struct is made empty first and its fields set as members are read;
+# otherwise each field is read into a local (an Option for a struct, enum or type parameter field) and the struct is
+# made at the end. Required members seen are bits of one int per 63, checked once.
+fn decode_struct(ctx: Ctx, c: Code, r: Reader) {
+    let d = ctx.decl
+    var members: [Member] = []
+    var names: {str: str} = {}
+    var bits = 0
+    for f in d.fields {
+        let o = member_opts(ctx, f.name, d.member_attrs, true)
+        check_type(ctx, f.ty, "field " + f.name, f.line)
+        if !o.skip {
+            if names.has(o.name) {
+                ctx.err("fields " + names[o.name] + " and " + f.name + " are both " + quote(o.name) + " in JSON", f.line)
+            }
+            names[o.name] = f.name
+        }
+        var empty = ""
+        var has_empty = true
+        let p = prim(f.ty)
+        if o.skip || o.default || is_option(f.ty) || is_list(f.ty) || is_map(f.ty) {
+            empty = zero(ctx, f.ty, "field " + f.name, f.line)
+        } else if p != "" {
+            empty = zero_of(p)
+        } else {
+            has_empty = false
+        }
+        var bit = -1
+        if !(o.skip || o.default || is_option(f.ty)) {
+            bit = bits
+            bits += 1
+        }
+        members.push(Member { name: f.name, ty: f.ty, line: f.line, o: o, empty: empty, has_empty: has_empty, bit: bit })
+    }
+    if ctx.failed() { return }
+    var whole = true
+    for m in members {
+        if !m.has_empty { whole = false }
+    }
+    if whole {
+        var init: [str] = []
+        for m in members { init.push(m.name + ": " + m.empty) }
+        var ty = d.name
+        if d.tparams.len() > 0 { ty = ctx.self_type() }
+        c.add("var r = " + ty + " { " + strings.join(init, ", ") + " }", ctx.line)
+    } else {
+        for m in members {
+            if m.has_empty {
+                c.add("var f_" + m.name + ": " + show(m.ty) + " = " + m.empty, m.line)
+            } else {
+                c.add("var f_" + m.name + ": Option<" + show(m.ty) + "> = None", m.line)
+            }
+        }
+    }
+    let words = (bits + 62) / 63
+    for w in 0..words { c.add("var seen" + str(w) + " = 0", ctx.line) }
+    c.add("d.begin_object()", ctx.line)
+    c.open("while d.more_in_object()", ctx.line)
+    c.add("let k = d.key()", ctx.line)
+    var first = true
+    for m in members {
+        if m.o.skip { continue }
+        c.open(if_else(first, "if", "} else if") + " k == " + quote(m.o.name), m.line)
+        first = false
+        var target = "f_" + m.name
+        if whole { target = "r." + m.name }
+        if is_list(m.ty) || is_map(m.ty) {
+            c.add(r.fill(m.ty, m.line) + "(d, " + target + ")", m.line)
+        } else {
+            r.read_into(c, m.ty, target, m.line, if_else(m.has_empty, "", "Some"))
+        }
+        if m.bit >= 0 {
+            let s = "seen" + str(m.bit / 63)
+            c.add(s + " = " + s + " | " + bit_value(m.bit % 63), m.line)
+        }
+        c.indent(-1)
+    }
+    if first {
+        c.add("d.skip()", ctx.line)
+    } else {
+        c.open("} else", ctx.line)
+        c.add("d.skip()", ctx.line)
+        c.close(ctx.line)
+    }
+    c.close(ctx.line)
+    for w in 0..words {
+        var n = bits - 63 * w
+        if n > 63 { n = 63 }
+        c.open("if seen" + str(w) + " != " + low_bits(n), ctx.line)
+        for m in members {
+            if m.bit >= 0 && m.bit / 63 == w {
+                c.add("if seen" + str(w) + " & " + bit_value(m.bit % 63) + " == 0 { d.missing(" + quote(m.o.name) + ") }", m.line)
+            }
+        }
+        c.close(ctx.line)
+    }
+    if whole {
+        c.add("return r", ctx.line)
+        return
+    }
+    var parts: [str] = []
+    for m in members {
+        if m.has_empty {
+            parts.push(m.name + ": f_" + m.name)
+        } else {
+            parts.push(m.name + ": " + r.take(m.ty, m.line) + "(f_" + m.name + ", d)")
+        }
+    }
+    c.add("return " + d.name + " { " + strings.join(parts, ", ") + " }", ctx.line)
+}
+
+fn decode_enum(ctx: Ctx, c: Code, r: Reader) {
+    let d = ctx.decl
+    if d.variants.len() == 0 {
+        ctx.err(d.name + " has no variants, so there is nothing to read", ctx.line)
+        return
+    }
+    var jnames: [str] = []
+    var names: {str: str} = {}
+    for v in d.variants {
+        let o = member_opts(ctx, v.name, d.member_attrs, false)
+        if names.has(o.name) {
+            ctx.err("variants " + names[o.name] + " and " + v.name + " are both " + quote(o.name) + " in JSON", v.line)
+        }
+        names[o.name] = v.name
+        for i in 0..v.types.len() { check_type(ctx, v.types[i], "value " + str(i + 1) + " of " + v.name, v.line) }
+        jnames.push(o.name)
+    }
+    if ctx.failed() { return }
+    var quoted: [str] = []
+    for n in jnames { quoted.push(quote(n)) }
+    let every = strings.join(quoted, ", ")
+    let unknown = "d.fail(\"unknown variant \" + " + ctx.q + "quote(name) + \" of " + d.name + " (expected one of " + esc(every) + ")\")"
+    c.open("if d.peek() == 34", ctx.line)
+    c.add("let name = d.str()", ctx.line)
+    for i in 0..d.variants.len() {
+        let v = d.variants[i]
+        if v.types.len() == 0 { c.add("if name == " + quote(jnames[i]) + " { return " + d.name + "." + v.name + " }", v.line) }
+    }
+    c.add(unknown, ctx.line)
+    c.close_with(ctx.line, " else {")
+    c.indent(1)
+    c.add("d.begin_object()", ctx.line)
+    c.open("if d.more_in_object()", ctx.line)
+    c.add("let name = d.key()", ctx.line)
+    for i in 0..d.variants.len() {
+        let v = d.variants[i]
+        let n = v.types.len()
+        if n == 0 { continue }
+        c.open("if name == " + quote(jnames[i]), v.line)
+        if n == 1 {
+            c.add("let a0: " + show(v.types[0]) + " = " + r.expr(v.types[0], v.line).e, v.line)
+        } else {
+            c.add("d.begin_array()", v.line)
+            for k in 0..n {
+                c.add("if !d.more_in_array() { d.fail(\"" + d.name + "." + v.name + " needs " + str(n) + " values\") }", v.line)
+                c.add("let a" + str(k) + ": " + show(v.types[k]) + " = " + r.expr(v.types[k], v.line).e, v.line)
+            }
+            c.add("if d.more_in_array() { d.fail(\"" + d.name + "." + v.name + " takes " + str(n) + " values\") }", v.line)
+        }
+        c.add("if d.more_in_object() { d.fail(\"expected } after the value of " + v.name + "\") }", v.line)
+        c.add("return " + d.name + "." + v.name + "(" + numbered("a", n) + ")", v.line)
+        c.close(v.line)
+    }
+    c.add(unknown, ctx.line)
+    c.close_with(ctx.line, " else {")
+    c.indent(1)
+    c.add("d.fail(\"expected a variant of " + d.name + "\")", ctx.line)
+    c.close(ctx.line)
+    c.close(ctx.line)
+    # only after an error: the first variant, with empty values read from the failed decoder
+    let v = d.variants[0]
+    for k in 0..v.types.len() {
+        c.add("let z" + str(k) + ": " + show(v.types[k]) + " = " + r.expr(v.types[k], v.line).e, v.line)
+    }
+    var tail = ""
+    if v.types.len() > 0 { tail = "(" + numbered("z", v.types.len()) + ")" }
+    c.add("return " + d.name + "." + v.name + tail, ctx.line)
+}
+
+# The derivable traits, by program-wide name, and the member attributes each reads.
+fn derivable(key: str) -> bool {
+    return key == "Eq" || key == "Ord" || key == "std.json.Encode" || key == "std.json.Decode"
+}
+
+fn reads_json(key: str) -> bool { return key == "std.json.Encode" || key == "std.json.Decode" }
+
+fn run_derive(key: str, ctx: Ctx, c: Code) {
+    match key {
+        "Eq" => derive_eq(ctx, c)
+        "Ord" => derive_ord(ctx, c)
+        "std.json.Encode" => derive_encode(ctx, c)
+        _ => derive_decode(ctx, c)
+    }
+}
+
+# What a module tells expand(): its prefix, its trait names and the prefixes of the modules its imports name.
+pub struct Scope { prefix: str, traits: {str: bool}, aliases: {str: str} }
+
+
+fn err(msg: str, line: int) -> source.Diag { return source.diag(msg, line, 0) }
+
+fn one_decl(scope: Scope, d: Decl, out: ast.Program) -> Result<bool, source.Diag> {
+    var derives: [str] = []
+    var lines: [int] = []
+    for a in d.attrs {
+        if a.name != "derive" {
+            return Err(err("unknown attribute @" + a.name + " on " + d.name + " (a struct or enum takes @derive(...))", a.line))
+        }
+        if a.args.len() == 0 { return Err(err("@derive needs the traits to derive, as in @derive(Eq)", a.line)) }
+        for arg in a.args {
+            if arg.kind != "name" || arg.key.len() > 0 {
+                return Err(err("@derive takes trait names, as in @derive(Eq, json.Encode)", a.line))
+            }
+            derives.push(arg_text(arg))
+            lines.push(a.line)
+        }
+    }
+    if derives.len() == 0 {
+        for n in d.member_attrs {
+            let a = n.attrs[0]
+            return Err(err("@" + a.name + " on " + n.name + " is read by a derive, and " + d.name + " has no @derive", a.line))
+        }
+        return Ok(false)
+    }
+    var json = false
+    var done: {str: bool} = {}
+    let code = new_code()
+    for i in 0..derives.len() {
+        let written = derives[i]
+        let line = lines[i]
+        var key = written
+        var q = ""
+        if written.contains(".") {
+            let parts = written.split(".")
+            var head: [str] = []
+            for k in 0..parts.len() - 1 { head.push(parts[k]) }
+            let alias = strings.join(head, ".")
+            if !scope.aliases.has(alias) {
+                return Err(err("unknown module " + source.py_repr(alias) + " in @derive(" + written + ") (add import " + alias + ")", line))
+            }
+            key = scope.aliases[alias] + "." + parts[parts.len() - 1]
+            q = alias + "."
+        } else if scope.traits.has(written) && scope.prefix != "" {
+            key = scope.prefix + "." + written
+        }
+        if done.has(key) { return Err(err(written + " is derived twice for " + d.name, line)) }
+        done[key] = true
+        if !derivable(key) {
+            return Err(err(written + " cannot be derived (derivable traits: Eq, Ord, json.Decode, json.Encode)", line))
+        }
+        if reads_json(key) { json = true }
+        var errs: [source.Diag] = []
+        let ctx = Ctx { q: q, decl: d, written: written, line: line, helpers: [0], errs: errs }
+        run_derive(key, ctx, code)
+        if errs.len() > 0 { return Err(errs[0]) }
+    }
+    for n in d.member_attrs {
+        for a in n.attrs {
+            if !(a.name == "json" && json) {
+                return Err(err(
+                    "no derive on " + d.name + " reads @" + a.name + " (on " + n.name +
+                    "); derive a trait that uses it or remove it",
+                    a.line
+                ))
+            }
+        }
+    }
+    let text = strings.join(code.lines, "\n")
+    match parser.parse_mapped(text, code.origins) {
+        Err(e) => return Err(err("derived code for " + d.name + " does not parse (" + e.msg + "):\n" + text, d.line))
+        Ok(got) => {
+            for f in got.funcs { out.funcs.push(f) }
+            for f in got.methods { out.methods.push(f) }
+            for t in got.trait_impls { out.trait_impls.push(t) }
+        }
+    }
+    return Ok(true)
+}
+
+# The functions, methods and impls every @derive in prog asks for, after checking its attributes.
+pub fn expand(scope: Scope, prog: ast.Program) -> Result<ast.Program, source.Diag> {
+    var out = ast.Program { structs: [], funcs: [], enums: [], methods: [], imports: [], traits: [], trait_impls: [], components: [], themes: [], routes: [], sites: [] }
+    for d in prog.structs { let _ = one_decl(scope, struct_decl(d), out)? }
+    for d in prog.enums { let _ = one_decl(scope, enum_decl(d), out)? }
+    return Ok(out)
+}

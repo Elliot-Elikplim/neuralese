@@ -1,0 +1,18 @@
+# A sender task and a receiver task on one thread pass N values through a channel of 64: channel waits between tasks.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    let c: Channel<int> = channel(64)
+    let r = task(fn() -> int {
+        var s = 0
+        for v in c { s += v }
+        return s
+    })
+    let w = task(fn() {
+        for i in 0..n { c.send(i) }
+        c.close()
+    })
+    w.await
+    print(r.await)
+}

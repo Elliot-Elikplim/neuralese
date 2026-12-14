@@ -1,0 +1,184 @@
+# Moved from tests/compiler/test_web_fetch.py. Format: tests/runner/README.md.
+# std.web: requests from the page, with tests/web/dom.mjs answering them.
+=== test_get_and_post
+--- src web
+import std.web
+import std.json
+
+site {
+    connect = "https://api.example.com"
+}
+
+struct Post { title: str }
+
+fn titles(text: str) -> [str] {
+    var out: [str] = []
+    match json.parse(text) {
+        Ok(j) => {
+            for p in j.as_list().unwrap_or([]) {
+                match p.get("title") {
+                    Some(t) => out.push(t.as_str().unwrap_or(""))
+                    None => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return out
+}
+
+component App() {
+    state posts: [str] = []
+    state status = "loading"
+    state sent = ""
+    on mount {
+        web.get("/api/posts", fn(r: web.Response) {
+            if r.ok() {
+                posts = titles(r.body)
+                status = "ok"
+            } else {
+                status = r.problem()
+            }
+        })
+    }
+    fn send() {
+        web.post_json("https://api.example.com/like", "{\"post\": 1}", fn(r: web.Response) { sent = r.problem() })
+    }
+    view {
+        <main>
+            <p id="status">{status}</p>
+            <ul>
+                for t in posts { <li>{t}</li> }
+            </ul>
+            <button on:click={send}>Like</button>
+            <p id="sent">{sent}</p>
+        </main>
+    }
+}
+--- dom
+[{"fetch": {"/api/posts": [200, "[{\"title\": \"Hello\"}, {\"title\": \"Caf\\u00e9 \\u2615\"}]"], "https://api.example.com/like": [503, "busy"]}}, {"wait": 100}, {"html": true}, {"click": "button"}, {"wait": 100}, {"html": true}]
+--- built index.html
+connect-src 'self' https://api.example.com;
+--- out-has
+<p id="status">ok</p><ul><li>Hello</li><li>Café ☕</li></ul>
+<p id="sent">the server answered 503</p>
+log: fetch GET /api/posts
+log: fetch POST https://api.example.com/like {"post": 1}
+=== test_failed_request
+--- src web
+import std.web
+import std.json
+
+site {
+    connect = "https://api.example.com"
+}
+
+struct Post { title: str }
+
+fn titles(text: str) -> [str] {
+    var out: [str] = []
+    match json.parse(text) {
+        Ok(j) => {
+            for p in j.as_list().unwrap_or([]) {
+                match p.get("title") {
+                    Some(t) => out.push(t.as_str().unwrap_or(""))
+                    None => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return out
+}
+
+component App() {
+    state posts: [str] = []
+    state status = "loading"
+    state sent = ""
+    on mount {
+        web.get("/api/posts", fn(r: web.Response) {
+            if r.ok() {
+                posts = titles(r.body)
+                status = "ok"
+            } else {
+                status = r.problem()
+            }
+        })
+    }
+    fn send() {
+        web.post_json("https://api.example.com/like", "{\"post\": 1}", fn(r: web.Response) { sent = r.problem() })
+    }
+    view {
+        <main>
+            <p id="status">{status}</p>
+            <ul>
+                for t in posts { <li>{t}</li> }
+            </ul>
+            <button on:click={send}>Like</button>
+            <p id="sent">{sent}</p>
+        </main>
+    }
+}
+--- dom
+[{"fetch": {}}, {"wait": 100}, {"html": true}]
+--- out-has
+<p id="status">Failed to fetch</p>
+=== test_server_error
+--- src web
+import std.web
+import std.json
+
+site {
+    connect = "https://api.example.com"
+}
+
+struct Post { title: str }
+
+fn titles(text: str) -> [str] {
+    var out: [str] = []
+    match json.parse(text) {
+        Ok(j) => {
+            for p in j.as_list().unwrap_or([]) {
+                match p.get("title") {
+                    Some(t) => out.push(t.as_str().unwrap_or(""))
+                    None => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return out
+}
+
+component App() {
+    state posts: [str] = []
+    state status = "loading"
+    state sent = ""
+    on mount {
+        web.get("/api/posts", fn(r: web.Response) {
+            if r.ok() {
+                posts = titles(r.body)
+                status = "ok"
+            } else {
+                status = r.problem()
+            }
+        })
+    }
+    fn send() {
+        web.post_json("https://api.example.com/like", "{\"post\": 1}", fn(r: web.Response) { sent = r.problem() })
+    }
+    view {
+        <main>
+            <p id="status">{status}</p>
+            <ul>
+                for t in posts { <li>{t}</li> }
+            </ul>
+            <button on:click={send}>Like</button>
+            <p id="sent">{sent}</p>
+        </main>
+    }
+}
+--- dom
+[{"fetch": {"/api/posts": [500, "oops"]}}, {"wait": 100}, {"html": true}]
+--- out-has
+<p id="status">the server answered 500</p>

@@ -1,0 +1,85 @@
+# std.os: the program's arguments and environment, time, other programs.
+#   import std.os
+#   let args = os.args()          # args[0] is the program
+#   let home = os.env("HOME").unwrap_or("/")
+
+extern fn nls_sys_error() -> str
+extern fn nls_os_args() -> [str]
+extern fn nls_os_has_env(name: str) -> bool
+extern fn nls_os_env(name: str) -> str
+extern fn nls_os_set_env(name: str, value: str) -> bool
+extern fn nls_os_time_ms() -> int
+extern fn nls_os_clock_ns() -> int
+extern fn nls_os_sleep_ms(ms: int)
+extern fn nls_os_cpus() -> int
+extern fn nls_os_pid() -> int
+extern fn nls_os_cwd() -> str
+extern fn nls_os_run(cmd: str) -> str
+extern fn nls_os_run_status() -> int
+extern fn nls_os_spawn(argv: [str], env: [str]) -> int
+extern fn nls_os_wait_any(timeout_ms: int) -> [int]
+extern fn nls_os_kill(pid: int, sig: int) -> bool
+extern fn nls_os_call(cmd: str) -> int
+
+pub fn args() -> [str] { return nls_os_args() }
+
+pub fn env(name: str) -> Option<str> {
+    if !nls_os_has_env(name) { return None }
+    return Some(nls_os_env(name))
+}
+
+# Set an environment variable for this program and the programs it starts; false when it could not be set.
+pub fn set_env(name: str, value: str) -> bool { return nls_os_set_env(name, value) }
+
+# Milliseconds since 1970-01-01 UTC (wall clock).
+pub fn time_ms() -> int { return nls_os_time_ms() }
+
+# Nanoseconds from a fixed point; only differences mean something (for timing).
+pub fn clock_ns() -> int { return nls_os_clock_ns() }
+
+pub fn sleep_ms(ms: int) { nls_os_sleep_ms(ms) }
+pub fn cpus() -> int { return nls_os_cpus() }
+pub fn pid() -> int { return nls_os_pid() }
+
+# The working directory, as an absolute path.
+pub fn cwd() -> str { return nls_os_cwd() }
+
+pub struct Output { code: int, out: str }
+
+# Run a shell command and collect its standard output and exit code.
+pub fn run(cmd: str) -> Result<Output, str> {
+    let out = nls_os_run(cmd)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(Output { code: nls_os_run_status(), out: out })
+}
+
+# Start a program without waiting for it: argv[0] is found on PATH, env holds extra "NAME=value" entries on top of
+# this program's environment. Returns its process id. On Linux it is sent SIGTERM if this program ends first.
+pub fn spawn(argv: [str], env: [str]) -> Result<int, str> {
+    let pid = nls_os_spawn(argv, env)
+    if pid < 0 { return Err(nls_sys_error()) }
+    return Ok(pid)
+}
+
+pub struct Exit { pid: int, code: int }
+
+# Wait up to timeout_ms for any program started with spawn to end. None when none ended in time or none is left.
+# code is the exit code, or 128 + the signal number when a signal ended it.
+pub fn wait_any(timeout_ms: int) -> Option<Exit> {
+    let r = nls_os_wait_any(timeout_ms)
+    if r.len() == 0 { return None }
+    if r[0] < 0 { return None }
+    return Some(Exit { pid: r[0], code: r[1] })
+}
+
+# Send a signal (15 is SIGTERM, 9 is SIGKILL); false when it could not be sent.
+pub fn kill(pid: int, sig: int) -> bool { return nls_os_kill(pid, sig) }
+# Run a shell command on this program's standard input, output and error (so its output appears as it is written)
+# and return its exit code.
+pub fn call(cmd: str) -> Result<int, str> {
+    let code = nls_os_call(cmd)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(code)
+}

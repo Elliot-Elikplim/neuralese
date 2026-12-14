@@ -1,0 +1,180 @@
+# Moved from tests/compiler/test_maps.py. Format: tests/runner/README.md.
+=== test_map_counting_and_methods
+--- src
+
+fn main() {
+
+var counts: {str: int} = {}
+for w in "the cat and the hat and the bat".split(" ") { counts[w] = counts.get(w, 0) + 1 }
+print(counts, counts["the"], counts.has("dog"), len(counts))
+print(counts.remove("and"), counts.remove("and"))
+for k in counts { print(k, counts[k]) }
+counts["cat"] += 10
+print(counts.keys(), counts.values(), counts.len())
+counts.clear()
+print(counts)
+}
+--- out
+{"the": 3, "cat": 1, "and": 2, "hat": 1, "bat": 1} 3 false 5
+true false
+the 3
+cat 1
+hat 1
+bat 1
+["the", "cat", "hat", "bat"] [3, 11, 1, 1] 4
+{}
+=== test_map_values_that_own_memory
+--- src
+struct P { x: int, tags: [str] }
+fn main() {
+
+var groups: {int: [str]} = {}
+for w in ["a", "bb", "cc", "d", "eee"] {
+    if !groups.has(w.len()) { groups[w.len()] = [] }
+    groups[w.len()].push(w)
+}
+print(groups, groups.values())
+var pts: {str: P} = {"p": P { x: 1, tags: ["t"] }}
+pts["p"].x = 9
+pts["q"] = pts["p"]
+pts["q"].tags.push("shared")
+print(pts)
+var flags: {bool: int} = {true: 1, false: 0}
+flags[true] += 5
+print(flags)
+}
+--- out
+{1: ["a", "d"], 2: ["bb", "cc"], 3: ["eee"]} [["a", "d"], ["bb", "cc"], ["eee"]]
+{"p": P { x: 9, tags: ["t", "shared"] }, "q": P { x: 9, tags: ["t", "shared"] }}
+{true: 6, false: 0}
+=== test_map_growth_and_deletion
+--- src
+
+fn main() {
+
+var big: {int: str} = {}
+for i in 0..20000 { big[i] = str(i * 2) }
+for i in 0..20000 { if i % 3 != 0 { big.remove(i) } }
+var total = 0
+for k in big { total += k }
+print(len(big), total, big[19998], big.has(19997))
+for i in 0..50 { big[i] = "again" }
+print(len(big), big[1], big[3])
+}
+--- out
+6667 66663333 39996 false
+6700 again again
+=== test_assignment_evaluates_the_right_side_first
+--- src
+
+fn grow(xs: [int]) -> int {
+    for i in 0..1000 { xs.push(i) }
+    return 1
+}
+fn growm(m: {int: int}) -> int {
+    for i in 0..1000 { m[i + 10] = i }
+    return 1
+}
+fn main() {
+var xs = [5]
+xs[0] += grow(xs)
+xs[0] = xs[0] + grow(xs)
+print(xs[0], len(xs))
+var m: {int: int} = {1: 5}
+m[1] += growm(m)
+print(m[1], len(m))
+}
+--- out
+7 2001
+6 1001
+=== test_literal_keys_hash_like_built_keys
+--- src
+
+fn main() {
+var m: {str: int} = {}
+m["alpha"] = 1
+m["é中🙂"] = 2
+m[""] = 3
+let a = "al" + "pha"
+let u = "é" + "中" + "🙂"
+let e = "x".slice(0, 0)
+print(m[a], m[u], m[e], m.has("al" + "ph"))
+var n: {str: int} = {}
+n[a] = 10
+n[u] = 20
+print(n["alpha"], n["é中🙂"], n.get("beta", 0))
+}
+--- out
+1 2 3 false
+10 20 0
+=== test_for_over_a_map_keeps_its_snapshot
+--- src
+
+fn first_big(n: {int: [int]}) -> int {
+    for k in n { if n[k].len() > 1 { return k } }
+    return -1
+}
+fn main() {
+    var m: {str: int} = {}
+    for i in 0..5 { m["k" + str(i)] = i }
+    var total = 0
+    for k in m { total += m[k] }
+    print(total)
+    for k in m {
+        if k == "k1" { let _ = m.remove("k3") }
+        m[k + "x"] = 1
+        print(k, m.get(k, -1))
+    }
+    print(m.len())
+    for k in m { if k == "k0" { m.clear() } else { print("seen", k) } }
+    print(m.len())
+    var b: {bool: str} = {}
+    b[true] = "t"
+    b[false] = "f"
+    for k in b { print(k, b[k]) }
+    var n: {int: [int]} = {}
+    n[3] = [1]
+    n[4] = [2, 3]
+    for k in n {
+        for j in n { if j == 4 { n[j].push(k) } }
+        if k == 3 { print(first_big(n)) }
+        if k == 4 { break }
+    }
+    print(n[4])
+    var nest: {str: {str: int}} = {}
+    nest["a"] = {}
+    nest["a"]["x"] = 1
+    for k in nest { for k2 in nest[k] { print(k, k2, nest[k][k2]) } }
+    var s: {str: str} = {}
+    s["p"] = "q"
+    for k in s {
+        let f = fn(x: str) => x + s[k]
+        print(f(k))
+        s = {}
+        print(s.len(), s.get(k, "gone"))
+    }
+}
+--- out
+10
+k0 0
+k1 1
+k2 2
+k3 -1
+k4 4
+9
+seen k1
+seen k2
+seen k4
+seen k0x
+seen k1x
+seen k2x
+seen k3x
+seen k4x
+0
+true t
+false f
+4
+[2, 3, 3, 4]
+a x 1
+pq
+0 gone

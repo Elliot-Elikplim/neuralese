@@ -1,0 +1,183 @@
+# std.pg, the PostgreSQL client, and the cryptography it needs (PBKDF2, P-256 ECDH). Tests against a real server are
+# in tests/std/test_pg.py. Format: tests/runner/README.md.
+=== test_pbkdf2_sha256
+--- src run
+import std.crypto
+fn main() {
+    let h = crypto.Hash.Sha256
+    print(crypto.pbkdf2(h, b"password", b"salt", 1, 32).unwrap().hex())
+    print(crypto.pbkdf2(h, b"password", b"salt", 4096, 32).unwrap().hex())
+    print(crypto.pbkdf2(h, b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 40).unwrap().hex())
+    print(crypto.pbkdf2(h, b"pw", b"s", 0, 32), crypto.pbkdf2(h, b"pw", b"s", 1, 0))
+}
+--- out
+120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
+348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9
+Err("PBKDF2 needs at least 1 iteration, not 0") Err("PBKDF2 makes 1 to 1048576 bytes, not 0")
+=== test_p256_ecdh
+--- src run
+import std.crypto
+fn main() {
+    # keys made by OpenSSL; the secret is what openssl pkeyutl -derive gave for them
+    let a = bytes.from_hex("06ac783c0d3f815ac3b05ea0d0de9ffbbae07f8952c23d0a553449e682c22fae").unwrap()
+    let bp = bytes.from_hex("04d1b534310439ca2711d539e69d795848bd6779faba87207271bb1c07aee162f8d1fb4f2b6a75585f4ddc5821fa4a6af5feb492c226e3d486f2c708cfa65d5ceb").unwrap()
+    print(crypto.p256_ecdh(a, bp).unwrap().hex())
+    let off = bp.copy()
+    off[64] = off[64] ^ 1
+    print(crypto.p256_ecdh(a, off).is_err(), crypto.p256_ecdh(bytes.zeros(32), bp).is_err(), crypto.p256_ecdh(a, bp.slice(0, 33)).is_err())
+    let d1 = crypto.p256_private()
+    let d2 = crypto.p256_private()
+    let s1 = crypto.p256_ecdh(d1, crypto.ecdsa_public(crypto.Curve.P256, d2).unwrap()).unwrap()
+    print(s1 == crypto.p256_ecdh(d2, crypto.ecdsa_public(crypto.Curve.P256, d1).unwrap()).unwrap(), len(s1))
+}
+--- out
+fe98cee192e69435feb9a71c62c52cdcdc50ad05b143d8f56cc541d0851be46c
+true true true
+true 32
+=== test_scram_sha_256_rfc_7677
+--- src run
+import std.pg
+fn main() {
+    let nonce = "rOprNGfwEbeRWgbNEkqO"
+    print(pg.scram_first(nonce))
+    let sf = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let f = pg.scram_final("pencil", nonce, "n=user,r=" + nonce, sf).unwrap()
+    print(f.message)
+    print(pg.scram_check("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", f.server_signature))
+    print(pg.scram_check("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=", f.server_signature))
+    print(pg.scram_check("e=invalid-proof", f.server_signature))
+    print(pg.scram_final("pencil", nonce, "n=,r=" + nonce, "r=someone-else,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+    print(pg.scram_final("pencil", nonce, "n=,r=" + nonce, "r=" + nonce + "x,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0"))
+}
+--- out
+n,,n=,r=rOprNGfwEbeRWgbNEkqO
+c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=
+Ok(0)
+Err("pg: SCRAM: the server could not prove it knows the password")
+Err("pg: SCRAM: the server refused: invalid-proof")
+Err("pg: SCRAM: the server's nonce does not extend ours")
+Err("pg: SCRAM: the server asks for 0 iterations")
+=== test_database_urls
+--- src run
+import std.pg
+fn show(url: str) {
+    match pg.parse_url(url) {
+        Ok(c) => {
+            if c.channel_binding != "prefer" { print("channel_binding", c.channel_binding) }
+            print(c.host, c.port, c.user, c.password, c.database, c.ssl, c.application, c.timeout_ms, c.root_cert)
+        }
+        Err(e) => print(e)
+    }
+}
+fn main() {
+    show("postgresql://a%40b:p%3Ass@db.example.com:6543/notes?sslmode=require&application_name=api")
+    show("postgres://render_user:secret@dpg-abc123-a/notes_db")
+    show("postgres://u@[::1]:5433/x?connect_timeout=5&sslmode=verify-full&sslrootcert=/etc/ca.pem")
+    show("postgres://u:p@h")
+    show("postgres://u@h/x?foo=1")
+    show("postgres://u@h/x?sslmode=allow")
+    show("postgres://u@h:99999/x")
+    show("postgres://u@:5432/x")
+    show("mysql://u@h/x")
+    show("postgres://u%zz@h/x")
+    show("postgresql://u:p@ep-cool-name.eu-central-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
+    show("postgres://u@h/x?channel_binding=sometimes")
+    print(pg.code("pg 23505: duplicate key"), pg.code("pg: the connection is broken") == "")
+}
+--- out
+db.example.com 6543 a@b p:ss notes require api 30000 
+dpg-abc123-a 5432 render_user secret notes_db prefer neuralese 30000 
+::1 5433 u  x verify-full neuralese 5000 /etc/ca.pem
+h 5432 u p u prefer neuralese 30000 
+pg: the URL setting foo is not supported
+pg: sslmode allow is not one of disable, prefer, require, verify-ca, verify-full
+pg: port 99999 is not 1 to 65535
+pg: the URL names no host
+pg: a database URL starts with postgres:// or postgresql://
+pg: a % in the URL is not followed by two hex digits
+channel_binding require
+ep-cool-name.eu-central-1.aws.neon.tech 5432 u p neondb require neuralese 30000 
+pg: channel_binding sometimes is not one of disable, prefer, require
+23505 true
+=== test_protocol_against_a_scripted_server
+--- src run
+# A server written here speaks just enough of the protocol: trust sign-in, one query with a row and NULL, one error,
+# then a message that is too large. The client must keep the connection usable after the error and give up on it
+# after the bad message.
+import std.net
+import std.pg
+
+extern fn nls_net_write_bytes(fd: int, b: bytes, timeout_ms: int) -> int
+
+fn msg(kind: int, body: bytes) -> bytes {
+    let out = bytes.with_capacity(len(body) + 5)
+    out.push(kind)
+    out.push_uint_be(4, len(body) + 4)
+    out.extend(body)
+    return out
+}
+
+fn read_until_sync(c: net.Conn) -> bytes {
+    let got = b""
+    while got.find(b"S\x00\x00\x00\x04").is_none() {
+        let s = c.read().unwrap()
+        if s == "" { return got }
+        got.extend(bytes(s))
+    }
+    return got
+}
+
+fn send(c: net.Conn, b: bytes) { let _ = nls_net_write_bytes(c.fd, b, 5000) }
+
+fn serve(c: net.Conn) {
+    let _ = c.read().unwrap()                                   # the startup message
+    let hello = msg(82, b"\x00\x00\x00\x00")
+    hello.extend(msg(83, b"server_version\x0016.4\x00"))
+    hello.extend(msg(75, b"\x00\x00\x00\x07\x00\x00\x00\x09"))
+    hello.extend(msg(90, b"I"))
+    send(c, hello)
+    let q = read_until_sync(c)
+    print("server saw values", q.find(b"\x00\x00\x00\x03abc").is_some(), q.find(b"\xff\xff\xff\xff").is_some())
+    let rows = msg(49, b"")
+    rows.extend(msg(50, b""))
+    rows.extend(msg(84, b"\x00\x02a\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00b\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00"))
+    rows.extend(msg(68, b"\x00\x02\x00\x00\x00\x0242\xff\xff\xff\xff"))
+    rows.extend(msg(67, b"SELECT 1\x00"))
+    rows.extend(msg(90, b"I"))
+    send(c, rows)
+    let _ = read_until_sync(c)
+    let err = msg(69, b"SERROR\x00C42P01\x00Mrelation \"nope\" does not exist\x00\x00")
+    err.extend(msg(90, b"I"))
+    send(c, err)
+    let _ = read_until_sync(c)
+    send(c, b"D\x7f\xff\xff\xff")
+    let _ = c.read()
+    c.close()
+}
+
+fn main() {
+    let l = net.listen(0).unwrap()
+    let server = task(fn() {
+        serve(l.accept().unwrap())
+        l.close()
+    })
+    var cfg = pg.config("127.0.0.1", "app", "", "app")
+    cfg.port = l.port()
+    cfg.ssl = "disable"
+    var db = pg.connect(cfg).unwrap()
+    print(db.param("server_version"), db.pid, db.secret, db.in_transaction())
+    let r = db.query_nulls("select $1, $2", [Some("abc"), None]).unwrap()
+    print(r.columns, r.types, r.tag, r.affected(), r.rows[0].get_int("a"), r.rows[0].is_null("b"), r.rows[0].text("b") == "")
+    print(db.query("select * from nope", []), db.broken())
+    print(db.query("select 1", []), db.broken())
+    print(db.query("select 1", []))
+    server.await
+}
+--- out
+16.4 7 9 false
+server saw values true true
+["a", "b"] [23, 25] SELECT 1 1 Some(42) true true
+Err("pg 42P01: relation \"nope\" does not exist") false
+Err("pg: the server sent a message of 2147483647 bytes") true
+Err("pg: the connection is broken")

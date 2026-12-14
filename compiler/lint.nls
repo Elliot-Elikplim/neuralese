@@ -1,0 +1,194 @@
+# `nlsc lint PATH...` (and `neuralese lint`, `make lint`): checks Neuralese sources for what ruff checks in Python
+# that applies to them, and for the repository's own rules (decision 0040). A path is a file or a folder, whose .nls
+# files are checked at every depth. Each finding is one line, `path:line:col: CODE message`; the exit code is 1 when
+# there is any.
+#
+#   W191  a tab in the indentation          W291  whitespace at the end of a line
+#   W292  no line break at the end          W391  blank lines at the end of the file
+#   F401  an import that nothing uses        F811  the same name imported twice
+#   NL01  an em dash (the repository writes none, in code or comments)
+#
+# Long lines are not checked, as ruff's E501 is not in this repository's Python. A line can opt out of a check with a
+# comment that ends it: `# lint: ok F401` (several codes separated by spaces).
+
+import std.fs
+import std.io
+import std.lists
+import std.strings
+import lexer
+
+pub struct Finding { path: str, line: int, col: int, code: str, msg: str }
+
+impl Finding {
+    pub fn text(self) -> str { return self.path + ":" + str(self.line) + ":" + str(self.col) + ": " + self.code + " " + self.msg }
+}
+
+# Characters, not bytes.
+fn width(s: str) -> int { return s.chars().len() }
+
+fn say_err(msg: str) {
+    match io.stderr().write_line(msg) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+# s without the spaces, tabs and carriage returns at its end.
+fn trim_end(s: str) -> str {
+    var n = s.len()
+    while n > 0 && (s.slice(n - 1, n) == " " || s.slice(n - 1, n) == "\t" || s.slice(n - 1, n) == "\r") { n = n - 1 }
+    return s.slice(0, n)
+}
+
+fn allowed(line: str, code: str) -> bool {
+    match line.find("# lint: ok") {
+        Some(i) => {
+            let rest = strings.words(line.slice(i + 10, line.len()))
+            return lists.contains(rest, code)
+        }
+        None => return false
+    }
+}
+
+struct Imp { alias: str, line: int }
+
+# The names a file imports (the last part of the path, or what follows `as`), with their lines.
+fn imports(lines: [str]) -> [Imp] {
+    var r: [Imp] = []
+    for i in 0..lines.len() {
+        let w = strings.words(lines[i])
+        if w.len() >= 2 && w[0] == "import" {
+            let parts = w[1].split(".")
+            var alias = parts[parts.len() - 1]
+            if w.len() >= 4 && w[2] == "as" { alias = w[3] }
+            r.push(Imp { alias: alias, line: i + 1 })
+        }
+    }
+    return r
+}
+
+pub fn check(path: str, src: str) -> [Finding] {
+    var out: [Finding] = []
+    let lines = src.split("\n")
+    let dash = "\u{2014}"
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let no = i + 1
+        if i == lines.len() - 1 && ln == "" { break }    # the empty piece after the final line break
+        var lead = 0
+        while lead < ln.len() && (ln.slice(lead, lead + 1) == " " || ln.slice(lead, lead + 1) == "\t") { lead = lead + 1 }
+        if ln.slice(0, lead).contains("\t") && !allowed(ln, "W191") {
+            out.push(Finding { path: path, line: no, col: 1, code: "W191", msg: "a tab in the indentation" })
+        }
+        if ln.len() > 0 && (ln.ends_with(" ") || ln.ends_with("\t") || ln.ends_with("\r")) && !allowed(ln, "W291") {
+            out.push(Finding { path: path, line: no, col: width(trim_end(ln)) + 1, code: "W291", msg: "whitespace at the end of the line" })
+        }
+        match ln.find(dash) {
+            Some(k) => {
+                if !allowed(ln, "NL01") {
+                    out.push(Finding { path: path, line: no, col: width(ln.slice(0, k)) + 1, code: "NL01", msg: "an em dash" })
+                }
+            }
+            None => {}
+        }
+    }
+    if src.len() > 0 && !src.ends_with("\n") {
+        out.push(Finding { path: path, line: lines.len(), col: width(lines[lines.len() - 1]) + 1, code: "W292",
+            msg: "no line break at the end of the file" })
+    }
+    if src.ends_with("\n\n") {
+        var last = lines.len() - 1
+        while last > 0 && lines[last - 1].trim() == "" { last = last - 1 }
+        out.push(Finding { path: path, line: last + 1, col: 1, code: "W391", msg: "blank lines at the end of the file" })
+    }
+    let imps = imports(lines)
+    if imps.len() > 0 {
+        var used: {str: bool} = {}
+        match lexer.lex(src, 0) {
+            Ok(toks) => {
+                var import_lines: {int: bool} = {}
+                for m in imps { import_lines[m.line] = true }
+                for t in toks {
+                    if import_lines.has(t.line) { continue }
+                    if t.kind == "name" { used[t.text] = true }
+                    if (t.kind == "tag_open" || t.kind == "tag_close") && t.text.contains(".") {
+                        used[t.text.split(".")[0]] = true    # <code.Sample />: a component of an imported module
+                    }
+                }
+            }
+            Err(_) => return out    # a file that does not lex: nlsc reports that itself
+        }
+        var seen: {str: int} = {}
+        for m in imps {
+            if seen.has(m.alias) && !allowed(lines[m.line - 1], "F811") {
+                out.push(Finding { path: path, line: m.line, col: 1, code: "F811",
+                    msg: m.alias + " is imported again (first on line " + str(seen[m.alias]) + ")" })
+            }
+            if !seen.has(m.alias) { seen[m.alias] = m.line }
+            if !used.has(m.alias) && !allowed(lines[m.line - 1], "F401") {
+                out.push(Finding { path: path, line: m.line, col: 1, code: "F401", msg: m.alias + " is imported but not used" })
+            }
+        }
+    }
+    var sorted: [Finding] = []
+    for no in 1..lines.len() + 1 {
+        for f in out {
+            if f.line == no { sorted.push(f) }
+        }
+    }
+    return sorted
+}
+
+fn walk(path: str, into: [str]) -> Result<int, str> {
+    if fs.is_dir(path) {
+        var names = fs.list(path)?
+        names = lists.sorted(names)
+        for n in names {
+            if n == "node_modules" || n == "build" || n.starts_with(".") { continue }
+            let _ = walk(fs.join(path, n), into)?
+        }
+        return Ok(0)
+    }
+    if path.ends_with(".nls") { into.push(path) }
+    return Ok(0)
+}
+
+# `nlsc lint PATH...`: prints the findings and how many files were checked; 1 when there is any finding, 2 when a
+# path cannot be read.
+pub fn run(paths: [str]) -> int {
+    var files: [str] = []
+    for p in paths {
+        if !fs.exists(p) {
+            say_err("lint: " + p + ": no such file or folder")
+            return 2
+        }
+        match walk(p, files) {
+            Ok(_) => {}
+            Err(e) => {
+                say_err("lint: " + p + ": " + e)
+                return 2
+            }
+        }
+    }
+    var n = 0
+    for f in files {
+        match fs.read(f) {
+            Ok(src) => {
+                for x in check(f, src) {
+                    print(x.text())
+                    n = n + 1
+                }
+            }
+            Err(e) => {
+                say_err("lint: " + f + ": " + e)
+                return 2
+            }
+        }
+    }
+    if n > 0 {
+        print(str(n) + " findings in " + str(files.len()) + " files")
+        return 1
+    }
+    print("lint: " + str(files.len()) + " files, no findings")
+    return 0
+}

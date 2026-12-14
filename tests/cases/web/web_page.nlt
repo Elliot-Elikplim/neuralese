@@ -1,0 +1,190 @@
+# Moved from tests/compiler/test_web_page.py. Format: tests/runner/README.md.
+# The site block and public/: the page's title and metadata, and the files the build copies as they are.
+=== test_page_metadata
+--- src web
+site {
+    title = "Neuralese"
+    description = "A compute stack for every GPU & more"   # shown in search results
+    url = "https://neuralese.dev/"
+    image = "/og.png"
+    theme_color = "#111318"
+    lang = "fr"
+}
+
+component App() {
+    view { <main><img src="/og.png" alt="Neuralese" /></main> }
+}
+--- built index.html
+<html lang="fr">
+<meta name="description" content="A compute stack for every GPU &amp; more">
+<meta name="theme-color"
+<meta name="theme-color" content="#111318">
+<link rel="canonical" href="https://neuralese.dev/">
+<meta property="og:title" content="Neuralese">
+<meta property="og:image" content="https://neuralese.dev/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<title>Neuralese</title>
+=== test_public_is_copied
+--- file public/favicon.svg
+x
+--- file public/fonts/inter.woff2
+x
+--- file public/robots.txt
+x
+--- src web
+component App() {
+    view { <p>hi</p> }
+}
+--- built fonts/inter.woff2
+x
+--- built robots.txt
+x
+--- built index.html
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>app</title>
+<html lang="en">
+--- built-not index.html
+og:
+--- out-has
+build: public/: 3 files copied
+=== test_public_cannot_replace_the_build
+--- file public/index.html
+x
+--- src web
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+public/index.html would replace a file the web build writes
+=== test_page_errors[0]
+--- src web
+site {
+    titel = "x"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+app.nls line 2: unknown site setting "titel"
+=== test_page_errors[1]
+--- src web
+site {
+    title = x
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+a string in double quotes
+=== test_page_errors[2]
+--- src web
+site {
+    image = "og.png"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+a path from the site's root
+=== test_page_errors[3]
+--- src web
+site {
+    url = "neuralese.dev"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+starting with https://
+=== test_page_errors[4]
+--- src web
+site {
+    title = "a"
+    title = "b"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+line 3: title is set twice
+=== test_page_errors[5]
+--- src web
+site {
+    title
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+a setting, '=' and a string
+=== test_one_site_block
+--- src web
+site {
+    title = "a"
+}
+site {
+    title = "b"
+}
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+a program has one site block, and another is on line 1
+=== test_preload
+--- file public/fonts/serif.woff2
+x
+--- file public/fonts/mono.woff
+x
+--- file public/poster.svg
+x
+--- src web
+site {
+    preload = "/fonts/serif.woff2  /fonts/mono.woff /poster.svg"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- built index.html
+<link rel="preload" href="/fonts/serif.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/mono.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="/poster.svg" as="image">
+=== test_preload_errors[0]
+--- src web
+site {
+    preload = "fonts/a.woff2"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+app.nls line 2: preload lists the site's own fonts and images to fetch early, like /fonts/serif.woff2, separated by spaces
+=== test_preload_errors[1]
+--- src web
+site {
+    preload = "https://cdn.example.com/a.woff2"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+app.nls line 2: preload lists the site's own fonts and images to fetch early, like /fonts/serif.woff2, separated by spaces
+=== test_preload_errors[2]
+--- src web
+site {
+    preload = "/app.js"
+}
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error
+app.nls line 2: preload lists the site's own fonts and images to fetch early, like /fonts/serif.woff2, separated by spaces

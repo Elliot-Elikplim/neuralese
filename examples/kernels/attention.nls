@@ -1,0 +1,15 @@
+# Causal multi-head attention: 4 heads, 16 positions, 8 numbers per head.
+
+word softmax(x) -> y {
+    e = exp(x - maxr(x, axis=-1, keep=true))
+    y = e / sum(e, axis=-1, keep=true)
+}
+
+word causal_attention(q, k, v, mask) -> o {
+    s = q @ transpose(k, perm=[0, 2, 1]) / sqrt(shape(q, axis=-1))
+    o = softmax(where(mask, s, -1e9)) @ v
+}
+
+main(q: [4, 16, 8], k: [4, 16, 8], v: [4, 16, 8], mask: [16, 16]) -> o {
+    o = causal_attention(q, k, v, mask)
+}

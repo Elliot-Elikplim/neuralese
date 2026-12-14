@@ -1,0 +1,83 @@
+# std.webgpu: WebGPU on a <canvas>, for web programs (docs/reference/web.md, "Drawing with WebGPU"). Opening the GPU
+# takes a moment, so open calls a function with the result; draw from web.frame after that.
+#
+#   import std.web
+#   import std.webgpu
+#
+#   component Scene() {
+#       state problem = ""
+#       on mount {
+#           webgpu.open("scene", fn(r: Result<webgpu.Gpu, str>) {
+#               match r {
+#                   Ok(gpu) => start(gpu)
+#                   Err(e) => { problem = e }
+#               }
+#           })
+#       }
+#       view { <canvas id="scene"></canvas><p>{problem}</p> }
+#   }
+#
+# Shaders are WGSL. A pipeline reads one vertex buffer of floats, its attributes side by side at locations 0, 1, ...
+# (sizes [3, 3] for a position and a color), and may read one uniform buffer at @group(0) @binding(0).
+
+extern fn nls_web_gpu_open(canvas_id: str, done: fn(int, str))
+extern fn nls_web_gpu_error(gpu: int) -> str
+extern fn nls_web_gpu_pipeline(gpu: int, wgsl: str, vertex: str, fragment: str, sizes: [int]) -> int
+extern fn nls_web_gpu_buffer(gpu: int, data: [float], uniform: bool) -> int
+extern fn nls_web_gpu_write(gpu: int, buffer: int, data: [float])
+extern fn nls_web_gpu_resize(gpu: int) -> [int]
+extern fn nls_web_gpu_draw(gpu: int, pipeline: int, vertices: int, uniforms: int, count: int, clear: [float])
+
+pub struct Gpu { id: int }
+pub struct Pipeline { id: int }
+pub struct Buffer { id: int }
+
+# Open WebGPU on the canvas with this id, then call done with it, or with why there is none (no such canvas, no
+# WebGPU in this browser, no adapter).
+pub fn open(canvas_id: str, done: fn(Result<Gpu, str>)) {
+    nls_web_gpu_open(canvas_id, fn(id: int, error: str) {
+        if id == 0 { done(Err(error)) } else { done(Ok(Gpu { id: id })) }
+    })
+}
+
+impl Gpu {
+    # A render pipeline from a WGSL module and its vertex and fragment entry points, for vertices of the given
+    # attribute sizes (1 to 4 floats each).
+    pub fn pipeline(self, wgsl: str, vertex: str, fragment: str, sizes: [int]) -> Pipeline {
+        if sizes.len() == 0 { panic("a pipeline needs at least one vertex attribute size") }
+        for n in sizes {
+            if n < 1 || n > 4 { panic("a vertex attribute is 1 to 4 floats, not " + str(n)) }
+        }
+        return Pipeline { id: nls_web_gpu_pipeline(self.id, wgsl, vertex, fragment, sizes) }
+    }
+
+    # A vertex buffer of 32-bit floats.
+    pub fn vertices(self, data: [float]) -> Buffer { return Buffer { id: nls_web_gpu_buffer(self.id, data, false) } }
+
+    # A uniform buffer of 32-bit floats, for @group(0) @binding(0); change it with write.
+    pub fn uniforms(self, data: [float]) -> Buffer { return Buffer { id: nls_web_gpu_buffer(self.id, data, true) } }
+
+    # Replace a buffer's floats from the start.
+    pub fn write(self, b: Buffer, data: [float]) { nls_web_gpu_write(self.id, b.id, data) }
+
+    # Size the drawing to the canvas's size on screen times the display's pixel ratio, and return [width, height].
+    pub fn resize(self) -> [int] { return nls_web_gpu_resize(self.id) }
+
+    # The last error the GPU reported (a shader that does not compile, a buffer too small), or "", and clear it.
+    pub fn error(self) -> str { return nls_web_gpu_error(self.id) }
+
+    # Clear the canvas to clear (r, g, b, a) and draw count vertices with the pipeline.
+    pub fn draw(self, p: Pipeline, vertices: Buffer, count: int, clear: [float]) {
+        nls_web_gpu_draw(self.id, p.id, vertices.id, 0, count, check_clear(clear))
+    }
+
+    # The same, with a uniform buffer at @group(0) @binding(0).
+    pub fn draw_with(self, p: Pipeline, vertices: Buffer, uniforms: Buffer, count: int, clear: [float]) {
+        nls_web_gpu_draw(self.id, p.id, vertices.id, uniforms.id, count, check_clear(clear))
+    }
+}
+
+fn check_clear(c: [float]) -> [float] {
+    if c.len() != 4 { panic("the clear color is 4 floats (red, green, blue, alpha), not " + str(c.len())) }
+    return c
+}

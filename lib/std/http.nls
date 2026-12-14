@@ -1,0 +1,1398 @@
+# std.http: an HTTP/1.1 server and client.
+#
+#   import std.http
+#
+#   fn main() {
+#       var app = http.router()
+#       app.get("/", fn(req, p) => http.text(200, "hello\n"))
+#       http.serve_with(http.config(), fn(req) => app.handle(req)).unwrap()
+#   }
+#
+# The server runs each connection as a task (decision 0009): the connection's code reads, answers and writes in
+# order, and while it waits on its socket the thread's other connections run. Keep-alive and pipelined requests are
+# handled, and slow clients never block the others. With several workers, a supervisor process starts one process
+# per worker on the same port (the kernel spreads connections) and starts crashed ones again. serve_with adds what a
+# production server needs (decision 0023): timeouts, a graceful stop on SIGTERM, an access log, request ids and the
+# client's address behind proxies. Handlers are ordinary functions or closures: fn(Request) -> Response. A handler
+# may wait too (a request to another server, os.sleep_ms, a channel): only its own connection waits.
+#
+# serve_tls serves https with TLS 1.3 (std.tls). The client speaks http:// and https://, with post-quantum key
+# exchange first. Inside tasks, several requests run at once: each waits for its own server while the others go on.
+
+import std.fs
+import std.io
+import std.json
+import std.os
+import std.strings
+import std.time
+import std.tls
+import std.x509
+
+extern fn nls_sys_error() -> str
+extern fn nls_io_listen(port: int, share: bool) -> int
+extern fn nls_io_accept(fd: int) -> int
+extern fn nls_io_read(fd: int) -> str
+extern fn nls_io_state() -> int
+extern fn nls_io_write(fd: int, s: str, from: int) -> int
+extern fn nls_io_close(fd: int)
+extern fn nls_io_poller() -> int
+extern fn nls_io_watch(ep: int, fd: int, want_write: bool)
+extern fn nls_io_unwatch(ep: int, fd: int)
+extern fn nls_io_wait(ep: int, timeout_ms: int) -> [int]
+extern fn nls_os_supervise(n: int, grace_ms: int) -> int
+extern fn nls_os_on_stop() -> int
+extern fn nls_os_line_buffered()
+extern fn nls_os_clock_ns() -> int
+extern fn nls_os_time_ms() -> int
+extern fn nls_os_pid() -> int
+extern fn nls_os_http_date() -> str
+extern fn nls_net_accept_within(fd: int, timeout_ms: int) -> int
+extern fn nls_net_peer(fd: int) -> str
+extern fn nls_net_read_bytes(fd: int, timeout_ms: int) -> bytes
+extern fn nls_net_write_bytes(fd: int, b: bytes, timeout_ms: int) -> int
+extern fn nls_bytes_raw_str(b: bytes) -> str
+extern fn nls_http_header_ok(s: str, is_name: bool) -> bool
+extern fn nls_os_sleep_ms(ms: int)
+extern fn nls_net_accept(fd: int) -> int
+extern fn nls_net_connect(host: str, port: int, timeout_ms: int) -> int
+extern fn nls_net_read(fd: int, timeout_ms: int) -> str
+extern fn nls_net_write(fd: int, s: str, timeout_ms: int) -> int
+extern fn nls_net_port(fd: int) -> int
+extern fn nls_find_from(s: str, sub: str, from: int) -> int
+extern fn nls_byte_at(s: str, i: int) -> int
+extern fn nls_str_from_bytes(b: [int]) -> str
+
+pub struct Request {
+    method: str
+    path: str                 # without the query, percent-decoded
+    query: str                # after the ?, as sent
+    version: str
+    headers: {str: str}       # names in lower case
+    body: str
+    params: {str: str}        # a router's path parameters (/posts/:id gives "id")
+    remote: str               # the client's address (see Config.proxies)
+    id: str                   # the x-request-id sent back with the response and written in the access log
+}
+
+pub struct Response {
+    status: int
+    headers: {str: str}
+    body: str
+}
+
+impl Request {
+    # A header by name, any case.
+    pub fn header(self, name: str) -> Option<str> {
+        let k = name.lower()
+        if self.headers.has(k) { return Some(self.headers[k]) }
+        return None
+    }
+
+    # A query parameter: /search?q=neural+nets -> param("q") is Some("neural nets").
+    pub fn param(self, name: str) -> Option<str> {
+        if self.query == "" { return None }
+        for pair in self.query.split("&") {
+            match pair.find("=") {
+                Some(i) => { if decode(pair.slice(0, i), true) == name { return Some(decode(pair.slice(i + 1, pair.len()), true)) } }
+                None => { if decode(pair, true) == name { return Some("") } }
+            }
+        }
+        return None
+    }
+}
+
+# -- building responses ---------------------------------------------------------------------------------------------
+pub fn respond(status: int, content_type: str, body: str) -> Response {
+    let h: {str: str} = {"content-type": content_type}
+    return Response { status: status, headers: h, body: body }
+}
+pub fn text(status: int, body: str) -> Response { return respond(status, "text/plain; charset=utf-8", body) }
+pub fn html(status: int, body: str) -> Response { return respond(status, "text/html; charset=utf-8", body) }
+pub fn json(status: int, body: str) -> Response { return respond(status, "application/json", body) }
+pub fn redirect(location: str) -> Response {
+    var r = text(302, "")
+    r.headers["location"] = location
+    return r
+}
+pub fn not_found() -> Response { return text(404, "not found\n") }
+
+# The media type of a file by its extension, for serving files.
+pub fn mime(path: str) -> str {
+    let p = path.lower()
+    let types = [
+        ".html", "text/html; charset=utf-8", ".css", "text/css; charset=utf-8",
+        ".js", "text/javascript; charset=utf-8", ".mjs", "text/javascript; charset=utf-8",
+        ".json", "application/json", ".txt", "text/plain; charset=utf-8", ".xml", "application/xml",
+        ".svg", "image/svg+xml", ".png", "image/png", ".jpg", "image/jpeg", ".jpeg", "image/jpeg",
+        ".gif", "image/gif", ".webp", "image/webp", ".avif", "image/avif", ".ico", "image/x-icon",
+        ".woff2", "font/woff2", ".woff", "font/woff", ".ttf", "font/ttf", ".otf", "font/otf",
+        ".mp4", "video/mp4", ".webm", "video/webm", ".mp3", "audio/mpeg", ".wasm", "application/wasm",
+        ".pdf", "application/pdf", ".webmanifest", "application/manifest+json"
+    ]
+    var i = 0
+    while i < types.len() {
+        if p.ends_with(types[i]) { return types[i + 1] }
+        i += 2
+    }
+    return "application/octet-stream"
+}
+
+# A file from the folder root for a request's path, as a static host serves a built site: a folder's index.html,
+# the media type from the extension, and root's 404.html (or not_found) for a path with no file. A path with ".."
+# or a zero byte in it is refused, so nothing outside root is served.
+pub fn file(root: str, path: str) -> Response {
+    if path.contains("..") || path.contains("\0") || !path.starts_with("/") { return text(400, "bad path\n") }
+    var f = root + path
+    if fs.is_dir(f) {
+        if !f.ends_with("/") { f = f + "/" }
+        f = f + "index.html"
+    }
+    if fs.is_file(f) {
+        match fs.read(f) {
+            Ok(body) => return respond(200, mime(f), body)
+            Err(_) => return text(500, "cannot read the file\n")
+        }
+    }
+    match fs.read(root + "/404.html") {
+        Ok(body) => return respond(404, "text/html; charset=utf-8", body)
+        Err(_) => return not_found()
+    }
+}
+
+# -- routing --------------------------------------------------------------------------------------------------------
+#
+#   var app = http.router()
+#   app.get("/", fn(req, p) => http.html(200, "<h1>home</h1>"))
+#   app.get("/posts/:id", fn(req, p) => http.json(200, post_json(p["id"])))
+#   app.post("/posts", fn(req, p) => create(req.body))
+#   app.files("/", "dist")                       # the built site, for every path no route takes
+#   http.serve(http.port(8080), fn(req) => app.handle(req)).unwrap()
+#
+# A pattern's segments are matched one by one: ":name" takes any one segment, and a last "*" takes the rest (as
+# p["*"]). Routes are tried in the order they were added. A path that a route takes with another method gets 405 with
+# an allow header; HEAD is answered by a GET route.
+
+pub struct Route {
+    method: str
+    pattern: [str]
+    handler: fn(Request, {str: str}) -> Response
+}
+
+pub struct Router {
+    routes: [Route]
+    mounts: [str]             # prefix, folder, prefix, folder, ...
+    origins: [str]            # origins allowed to call the routes from a browser (cors)
+}
+
+pub fn router() -> Router {
+    let routes: [Route] = []
+    let mounts: [str] = []
+    let origins: [str] = []
+    return Router { routes: routes, mounts: mounts, origins: origins }
+}
+
+impl Router {
+    pub fn get(var self, pattern: str, handler: fn(Request, {str: str}) -> Response) { self.add("GET", pattern, handler) }
+    pub fn post(var self, pattern: str, handler: fn(Request, {str: str}) -> Response) { self.add("POST", pattern, handler) }
+    pub fn put(var self, pattern: str, handler: fn(Request, {str: str}) -> Response) { self.add("PUT", pattern, handler) }
+    pub fn patch(var self, pattern: str, handler: fn(Request, {str: str}) -> Response) { self.add("PATCH", pattern, handler) }
+    pub fn delete(var self, pattern: str, handler: fn(Request, {str: str}) -> Response) { self.add("DELETE", pattern, handler) }
+
+    # A route for any method, such as OPTIONS.
+    pub fn add(var self, method: str, pattern: str, handler: fn(Request, {str: str}) -> Response) {
+        self.routes.push(Route { method: method.upper(), pattern: segments(pattern), handler: handler })
+    }
+
+    # Serve the files in folder for paths under prefix that no route takes, with http.file.
+    pub fn files(var self, prefix: str, folder: str) {
+        var p = prefix
+        if p.ends_with("/") { p = p.slice(0, p.len() - 1) }
+        self.mounts.push(p)
+        self.mounts.push(folder)
+    }
+
+    # Let pages from these origins (such as "https://example.com") call the routes: browsers' preflight OPTIONS
+    # requests are answered, and responses to an allowed origin carry access-control-allow-origin. "*" allows any
+    # origin, for public data only, since credentials are then not allowed by browsers.
+    pub fn cors(var self, origins: [str]) {
+        for o in origins { self.origins.push(o) }
+    }
+
+    # The response for req, with the cors headers when an allowed origin sent it.
+    pub fn handle(self, req: Request) -> Response {
+        let origin = req.headers.get("origin", "")
+        if self.origins.len() == 0 || origin == "" { return self.route(req) }
+        let allowed = has(self.origins, origin) || has(self.origins, "*")
+        if req.method == "OPTIONS" && req.headers.has("access-control-request-method") {
+            if !allowed { return text(403, "origin not allowed\n") }
+            let methods = self.methods_for(req.path)
+            if methods.len() == 0 { return not_found() }
+            var r = respond(204, "text/plain", "")
+            r.headers["access-control-allow-origin"] = allow_origin(self.origins, origin)
+            r.headers["access-control-allow-methods"] = strings.join(methods, ", ")
+            let asked = req.headers.get("access-control-request-headers", "")
+            if asked != "" && asked.len() <= 1024 && header_safe(asked) { r.headers["access-control-allow-headers"] = asked }
+            r.headers["access-control-max-age"] = "600"
+            r.headers["vary"] = "origin, access-control-request-method, access-control-request-headers"
+            return r
+        }
+        var r = self.route(req)
+        if allowed {
+            r.headers["access-control-allow-origin"] = allow_origin(self.origins, origin)
+            if r.headers.has("vary") { r.headers["vary"] = r.headers["vary"] + ", origin" } else { r.headers["vary"] = "origin" }
+        }
+        return r
+    }
+
+    # The methods the routes take for path, HEAD included where GET is.
+    fn methods_for(self, path: str) -> [str] {
+        let parts = segments(path)
+        var out: [str] = []
+        for r in self.routes {
+            match match_route(r.pattern, parts) {
+                Some(_) => { if !has(out, r.method) { out.push(r.method) } }
+                None => {}
+            }
+        }
+        if has(out, "GET") && !has(out, "HEAD") { out.push("HEAD") }
+        return out
+    }
+
+    # The response for req: the first route that matches, a mounted folder, 405 or not_found.
+    pub fn route(self, req: Request) -> Response {
+        let parts = segments(req.path)
+        var allow: [str] = []
+        for r in self.routes {
+            match match_route(r.pattern, parts) {
+                Some(p) => {
+                    if r.method == req.method || (r.method == "GET" && req.method == "HEAD") {
+                        var with = req
+                        with.params = p
+                        return (r.handler)(with, p)
+                    }
+                    if !has(allow, r.method) { allow.push(r.method) }
+                }
+                None => {}
+            }
+        }
+        if req.method == "GET" || req.method == "HEAD" {
+            var i = 0
+            while i < self.mounts.len() {
+                let prefix = self.mounts[i]
+                if req.path == prefix || req.path.starts_with(prefix + "/") {
+                    var rest = req.path.slice(prefix.len(), req.path.len())
+                    if rest == "" { rest = "/" }
+                    return file(self.mounts[i + 1], rest)
+                }
+                i += 2
+            }
+        }
+        if allow.len() > 0 {
+            if has(allow, "GET") && !has(allow, "HEAD") { allow.push("HEAD") }
+            var r = text(405, "method not allowed\n")
+            r.headers["allow"] = strings.join(allow, ", ")
+            return r
+        }
+        return not_found()
+    }
+}
+
+fn allow_origin(origins: [str], origin: str) -> str {
+    if has(origins, origin) { return origin }
+    return "*"
+}
+
+# Headers that tell browsers to be strict with a response: no guessing of the media type, no framing by other
+# sites, no referrer sent to other origins, and (for a site served only over https) https from then on.
+pub fn hardened(r: Response, https_only: bool) -> Response {
+    var out = r
+    out.headers["x-content-type-options"] = "nosniff"
+    out.headers["x-frame-options"] = "DENY"
+    out.headers["referrer-policy"] = "strict-origin-when-cross-origin"
+    if https_only { out.headers["strict-transport-security"] = "max-age=63072000; includeSubDomains" }
+    return out
+}
+
+fn has(xs: [str], x: str) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    return false
+}
+
+fn segments(path: str) -> [str] {
+    var out: [str] = []
+    for s in path.split("/") {
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+fn match_route(pattern: [str], parts: [str]) -> Option<{str: str}> {
+    var p: {str: str} = {}
+    for i in 0..pattern.len() {
+        let seg = pattern[i]
+        if seg == "*" && i == pattern.len() - 1 {
+            var rest: [str] = []
+            for j in i..parts.len() { rest.push(parts[j]) }
+            p["*"] = strings.join(rest, "/")
+            return Some(p)
+        }
+        if i >= parts.len() { return None }
+        if seg.starts_with(":") {
+            p[seg.slice(1, seg.len())] = parts[i]
+        } else if seg != parts[i] {
+            return None
+        }
+    }
+    if parts.len() != pattern.len() { return None }
+    return Some(p)
+}
+
+# The port to listen on: the PORT environment variable that Render, Railway and similar hosts set, else the default.
+pub fn port(default: int) -> int {
+    match os.env("PORT") {
+        Some(v) => {
+            match strings.parse_int(v.trim()) {
+                Some(n) => { if n > 0 && n < 65536 { return n } }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return default
+}
+
+pub fn status_text(code: int) -> str {
+    match code {
+        100 => return "Continue"
+        200 => return "OK"
+        201 => return "Created"
+        202 => return "Accepted"
+        204 => return "No Content"
+        206 => return "Partial Content"
+        301 => return "Moved Permanently"
+        302 => return "Found"
+        303 => return "See Other"
+        304 => return "Not Modified"
+        307 => return "Temporary Redirect"
+        308 => return "Permanent Redirect"
+        400 => return "Bad Request"
+        401 => return "Unauthorized"
+        403 => return "Forbidden"
+        404 => return "Not Found"
+        405 => return "Method Not Allowed"
+        406 => return "Not Acceptable"
+        408 => return "Request Timeout"
+        409 => return "Conflict"
+        410 => return "Gone"
+        411 => return "Length Required"
+        412 => return "Precondition Failed"
+        413 => return "Content Too Large"
+        414 => return "URI Too Long"
+        415 => return "Unsupported Media Type"
+        422 => return "Unprocessable Content"
+        429 => return "Too Many Requests"
+        431 => return "Request Header Fields Too Large"
+        500 => return "Internal Server Error"
+        501 => return "Not Implemented"
+        502 => return "Bad Gateway"
+        503 => return "Service Unavailable"
+        504 => return "Gateway Timeout"
+        505 => return "HTTP Version Not Supported"
+        _ => return "Status"
+    }
+}
+
+# %41 -> A; with plus_space, + -> space (form and query encoding)
+pub fn decode(s: str, plus_space: bool) -> str {
+    if !s.contains("%") && !(plus_space && s.contains("+")) { return s }
+    var out: [int] = []
+    var i = 0
+    while i < s.len() {
+        let b = nls_byte_at(s, i)
+        if b == 37 && i + 2 < s.len() + 0 && hex_digit(nls_byte_at(s, i + 1)) >= 0 && hex_digit(nls_byte_at(s, i + 2)) >= 0 {
+            out.push(hex_digit(nls_byte_at(s, i + 1)) * 16 + hex_digit(nls_byte_at(s, i + 2)))
+            i += 3
+        } else {
+            if plus_space && b == 43 { out.push(32) } else { out.push(b) }
+            i += 1
+        }
+    }
+    return nls_str_from_bytes(out)
+}
+
+fn hex_digit(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    return -1
+}
+
+# a non-negative decimal number, or -1
+fn parse_len(s: str) -> int {
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 15 { return -1 }
+    var n = 0
+    for i in 0..t.len() {
+        let b = nls_byte_at(t, i)
+        if b < 48 || b > 57 { return -1 }
+        n = n * 10 + (b - 48)
+    }
+    return n
+}
+
+fn parse_hex(s: str) -> int {
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 15 { return -1 }
+    var n = 0
+    for i in 0..t.len() {
+        let d = hex_digit(nls_byte_at(t, i))
+        if d < 0 { return -1 }
+        n = n * 16 + d
+    }
+    return n
+}
+
+# Header lines after the first: names in lower case, repeated names joined with ", ". Err(400) for a line that is
+# not "name: value", a name with spaces in it, or a folded line (one that starts with a space), which HTTP/1.1
+# forbids because servers and proxies read them differently.
+fn header_lines(head: str, first: int) -> Result<{str: str}, int> {
+    var h: {str: str} = {}
+    let lines = head.split("\r\n")
+    for i in first..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let b0 = nls_byte_at(line, 0)
+        if b0 == 32 || b0 == 9 { return Err(400) }
+        match line.find(":") {
+            Some(c) => {
+                let k = line.slice(0, c).lower()
+                if k == "" || k.contains(" ") || k.contains("\t") { return Err(400) }
+                let v = line.slice(c + 1, line.len()).trim()
+                if h.has(k) { h[k] = h[k] + ", " + v } else { h[k] = v }
+            }
+            None => { return Err(400) }
+        }
+    }
+    return Ok(h)
+}
+
+# Header lines of a reply from another server, read leniently.
+fn reply_headers(head: str) -> {str: str} {
+    var h: {str: str} = {}
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        match line.find(":") {
+            Some(c) => {
+                let k = line.slice(0, c).trim().lower()
+                let v = line.slice(c + 1, line.len()).trim()
+                if h.has(k) { h[k] = h[k] + ", " + v } else { h[k] = v }
+            }
+            None => { }
+        }
+    }
+    return h
+}
+
+fn method_ok(m: str) -> bool {
+    if m.len() == 0 || m.len() > 20 { return false }
+    for i in 0..m.len() {
+        let b = nls_byte_at(m, i)
+        if b < 65 || b > 90 { return false }
+    }
+    return true
+}
+
+fn parse_head(head: str) -> Result<Request, int> {
+    let line_end = nls_find_from(head, "\r\n", 0)
+    var first = head
+    if line_end >= 0 { first = head.slice(0, line_end) }
+    let parts = first.split(" ")
+    if parts.len() != 3 || !method_ok(parts[0]) || !parts[1].starts_with("/") && parts[1] != "*" { return Err(400) }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" {
+        if parts[2].starts_with("HTTP/") { return Err(505) }
+        return Err(400)
+    }
+    let target = parts[1]
+    var path = target
+    var query = ""
+    match target.find("?") {
+        Some(q) => {
+            path = target.slice(0, q)
+            query = target.slice(q + 1, target.len())
+        }
+        None => { }
+    }
+    let h = header_lines(head, 1)?
+    let p: {str: str} = {}
+    return Ok(Request { method: parts[0], path: decode(path, false), query: query, version: parts[2], headers: h,
+                        body: "", params: p, remote: "", id: "" })
+}
+
+# A request built in code, for tests of handlers and routers: request("GET", "/posts/7?full=1").
+pub fn request_for(method: str, target: str) -> Request {
+    var path = target
+    var query = ""
+    match target.find("?") {
+        Some(q) => {
+            path = target.slice(0, q)
+            query = target.slice(q + 1, target.len())
+        }
+        None => { }
+    }
+    let h: {str: str} = {}
+    let p: {str: str} = {}
+    return Request { method: method.upper(), path: decode(path, false), query: query, version: "HTTP/1.1", headers: h,
+                     body: "", params: p, remote: "", id: "" }
+}
+
+# A header value is sent only when it has no line break in it, so a value taken from a request cannot add headers.
+fn header_safe(s: str) -> bool { return nls_http_header_ok(s, false) }
+
+fn bodyless(status: int) -> bool { return status < 200 || status == 204 || status == 304 }
+
+fn serialize(r: Response, keep: bool, head_only: bool, id: str) -> str {
+    var out = "HTTP/1.1 " + str(r.status) + " " + status_text(r.status) + "\r\n"
+    for k in r.headers {
+        if k == "content-length" || k == "connection" || k == "transfer-encoding" { continue }
+        let v = r.headers[k]
+        if nls_http_header_ok(k, true) && nls_http_header_ok(v, false) { out += k + ": " + v + "\r\n" }
+    }
+    if !r.headers.has("date") { out += "date: " + nls_os_http_date() + "\r\n" }
+    if id != "" && !r.headers.has("x-request-id") { out += "x-request-id: " + id + "\r\n" }
+    if !bodyless(r.status) { out += "content-length: " + str(r.body.len()) + "\r\n" }
+    if keep { out += "connection: keep-alive\r\n\r\n" } else { out += "connection: close\r\n\r\n" }
+    if !head_only && !bodyless(r.status) { out += r.body }
+    return out
+}
+
+fn keep_alive(req: Request) -> bool {
+    let c = req.header("connection").unwrap_or("").lower()
+    if req.version == "HTTP/1.0" { return c.contains("keep-alive") }
+    return !c.contains("close")
+}
+
+# -- reading requests -----------------------------------------------------------------------------------------------
+#
+# next_request looks at the bytes a connection has received and says whether they start with a whole request.
+
+pub struct Limits {
+    max_head: int             # the request line and headers, in bytes
+    max_body: int             # a body, in bytes after any chunked coding is removed
+}
+
+struct Parsed {
+    state: int                # 0: a whole request, 1: more bytes needed, 2: refuse with code
+    code: int
+    req: Request
+    used: int                 # bytes the request took
+    expect: bool              # the client waits for "100 Continue" before sending its body
+}
+
+fn parsed(state: int, code: int, req: Request, used: int, expect: bool) -> Parsed {
+    return Parsed { state: state, code: code, req: req, used: used, expect: expect }
+}
+
+fn next_request(buf: str, lim: Limits) -> Parsed {
+    let none = request_for("GET", "/")
+    let end = nls_find_from(buf, "\r\n\r\n", 0)
+    if end < 0 {
+        if buf.len() > lim.max_head { return parsed(2, 431, none, 0, false) }
+        return parsed(1, 0, none, 0, false)
+    }
+    if end > lim.max_head { return parsed(2, 431, none, 0, false) }
+    match parse_head(buf.slice(0, end)) {
+        Err(code) => return parsed(2, code, none, 0, false)
+        Ok(r) => {
+            var req = r
+            let start = end + 4
+            let expect = req.headers.get("expect", "").lower() == "100-continue"
+            if req.headers.has("transfer-encoding") {
+                # both lengths: a way to smuggle a second request past a proxy, so refused
+                if req.headers.has("content-length") { return parsed(2, 400, none, 0, false) }
+                if req.headers["transfer-encoding"].lower() != "chunked" { return parsed(2, 501, none, 0, false) }
+                let c = chunked(buf, start, lim.max_body)
+                if c.state != 0 { return parsed(c.state, c.code, none, 0, expect) }
+                req.body = c.body
+                return parsed(0, 0, req, c.used, false)
+            }
+            var need = 0
+            if req.headers.has("content-length") {
+                need = parse_len(req.headers["content-length"])
+                if need < 0 { return parsed(2, 400, none, 0, false) }
+                if need > lim.max_body { return parsed(2, 413, none, 0, false) }
+            }
+            if buf.len() < start + need { return parsed(1, 0, none, 0, expect) }
+            req.body = buf.slice(start, start + need)
+            return parsed(0, 0, req, start + need, false)
+        }
+    }
+}
+
+struct Chunked {
+    state: int
+    code: int
+    body: str
+    used: int
+}
+
+# A chunked body that starts at i: its bytes and where it ends (trailer fields are read and dropped).
+fn chunked(buf: str, from: int, max_body: int) -> Chunked {
+    var parts: [str] = []
+    var size = 0
+    var i = from
+    while true {
+        let e = nls_find_from(buf, "\r\n", i)
+        if e < 0 {
+            if buf.len() - i > 1024 { return Chunked { state: 2, code: 400, body: "", used: 0 } }
+            return Chunked { state: 1, code: 0, body: "", used: 0 }
+        }
+        var size_text = buf.slice(i, e)
+        match size_text.find(";") {
+            Some(k) => { size_text = size_text.slice(0, k) }
+            None => { }
+        }
+        let n = parse_hex(size_text)
+        if n < 0 { return Chunked { state: 2, code: 400, body: "", used: 0 } }
+        if size + n > max_body { return Chunked { state: 2, code: 413, body: "", used: 0 } }
+        if n == 0 {
+            # trailer lines, then an empty line
+            var j = e + 2
+            while true {
+                let le = nls_find_from(buf, "\r\n", j)
+                if le < 0 {
+                    if buf.len() - j > 8192 { return Chunked { state: 2, code: 431, body: "", used: 0 } }
+                    return Chunked { state: 1, code: 0, body: "", used: 0 }
+                }
+                if le == j { return Chunked { state: 0, code: 0, body: strings.join(parts, ""), used: le + 2 } }
+                j = le + 2
+            }
+        }
+        if e + 2 + n + 2 > buf.len() { return Chunked { state: 1, code: 0, body: "", used: 0 } }
+        if buf.slice(e + 2 + n, e + 4 + n) != "\r\n" { return Chunked { state: 2, code: 400, body: "", used: 0 } }
+        parts.push(buf.slice(e + 2, e + 2 + n))
+        size += n
+        i = e + 4 + n
+    }
+    return Chunked { state: 1, code: 0, body: "", used: 0 }
+}
+
+# -- the server -----------------------------------------------------------------------------------------------------
+
+# How a server runs. Start from config() and change what you need:
+#
+#   var cfg = http.config()                 # port from PORT, else 8080
+#   cfg.workers = os.cpus()
+#   http.serve_with(cfg, fn(req) => app.handle(req)).unwrap()
+pub struct Config {
+    port: int
+    workers: int              # processes serving the port; more than 1 adds a supervisor that restarts crashed ones
+    idle_timeout_ms: int      # a kept-alive connection with no new request is closed after this
+    header_timeout_ms: int    # a request's line and headers must all arrive within this of its first byte
+    body_timeout_ms: int      # each wait for more of a body
+    write_timeout_ms: int     # each wait to send
+    max_connections: int      # open connections per process; past this, new ones wait in the queue
+    max_head: int             # bytes of request line and headers (431 past it)
+    max_body: int             # bytes of body (413 past it)
+    drain_ms: int             # on SIGTERM or SIGINT, how long requests in progress may take to finish
+    access_log: bool          # one JSON line per request on standard output
+    proxies: int              # proxies in front that add x-forwarded-for (1 behind Render or Railway), for req.remote
+}
+
+pub fn config() -> Config {
+    return Config { port: port(8080), workers: 1, idle_timeout_ms: 65000, header_timeout_ms: 10000,
+                    body_timeout_ms: 30000, write_timeout_ms: 30000, max_connections: 10000, max_head: 65536,
+                    max_body: 16777216, drain_ms: 25000, access_log: true, proxies: 0 }
+}
+
+# Answer requests on port with handler (an Err only if the port cannot be opened). On SIGTERM or SIGINT it stops
+# taking connections, lets requests in progress finish, and ends the process with exit code 0.
+pub fn serve(port: int, handler: fn(Request) -> Response) -> Result<int, str> {
+    return serve_workers(port, 1, handler)
+}
+
+# The same with `workers` processes sharing the port (use os.cpus() for one per core).
+pub fn serve_workers(port: int, workers: int, handler: fn(Request) -> Response) -> Result<int, str> {
+    var cfg = config()
+    cfg.port = port
+    cfg.workers = workers
+    cfg.access_log = false
+    cfg.max_body = 67108864
+    return serve_with(cfg, handler)
+}
+
+# Serve with every setting in cfg.
+pub fn serve_with(cfg: Config, handler: fn(Request) -> Response) -> Result<int, str> {
+    return serve_on(cfg, handler, false, tls_none())
+}
+
+# Serve https with every setting in cfg: TLS 1.3 with the certificate and key in tc (see tls.server_config_files),
+# post-quantum key exchange first. The TLS handshake must finish within cfg.header_timeout_ms.
+pub fn serve_tls(cfg: Config, tc: tls.ServerConfig, handler: fn(Request) -> Response) -> Result<int, str> {
+    return serve_on(cfg, handler, true, tc)
+}
+
+fn tls_none() -> tls.ServerConfig {
+    let chain: [x509.Certificate] = []
+    let groups: [tls.Group] = []
+    let suites: [tls.Suite] = []
+    let alpn: [str] = []
+    return tls.ServerConfig { chain: chain, key: b"", groups: groups, suites: suites, alpn: alpn }
+}
+
+fn serve_on(cfg: Config, handler: fn(Request) -> Response, secure: bool, tc: tls.ServerConfig) -> Result<int, str> {
+    nls_os_line_buffered()
+    let several = cfg.workers > 1
+    if several { let _ = nls_os_supervise(cfg.workers, cfg.drain_ms) }
+    let lfd = nls_io_listen(cfg.port, several)
+    if lfd < 0 {
+        let e = nls_sys_error()
+        if several {
+            let _ = io.stderr().write_line("server: " + e)
+            exit(3)                           # tells the supervisor that starting again will not help
+        }
+        return Err(e)
+    }
+    let prefix = id_prefix()
+    if secure {
+        run_server(lfd, cfg, fn(fd: int, st: [int]) {
+            serve_conn(tls_wire(fd, tc, cfg.header_timeout_ms), nls_net_peer(fd), prefix, cfg, handler, st)
+        })
+    } else {
+        run_server(lfd, cfg, fn(fd: int, st: [int]) { connection(fd, prefix, cfg, handler, st) })
+    }
+    return Ok(0)
+}
+
+# The accept loop shared by plain and TLS servers. st holds the process's counts: open connections, connections in
+# the middle of a request, a stop flag, and a request counter.
+fn run_server(lfd: int, cfg: Config, conn: fn(int, [int])) {
+    let st = [0, 0, 0, 0]
+    let stop = nls_os_on_stop()
+    if stop >= 0 {
+        task(fn() {
+            let _ = nls_net_read(stop, -1)
+            st[2] = 1
+        })
+    }
+    while st[2] == 0 {
+        if st[0] >= cfg.max_connections {
+            nls_os_sleep_ms(2)
+            continue
+        }
+        let fd = nls_net_accept_within(lfd, 200)
+        if fd == -2 { continue }
+        if fd < 0 {
+            nls_sys_error()
+            nls_os_sleep_ms(10)               # out of file descriptors: let open connections finish
+            continue
+        }
+        st[0] += 1
+        task(fn() { conn(fd, st) })
+    }
+    nls_io_close(lfd)
+    let until = nls_os_clock_ns() / 1000000 + cfg.drain_ms
+    while st[1] > 0 && nls_os_clock_ns() / 1000000 < until { nls_os_sleep_ms(5) }
+    exit(0)
+}
+
+fn now_ms() -> int { return nls_os_clock_ns() / 1000000 }
+
+# What a connection reads and writes through, so the same loop serves plain TCP and TLS.
+struct Wire {
+    read: fn(int) -> Got                  # waits up to the time given
+    write: fn(str, int) -> bool
+    close: fn()
+}
+
+struct Got {
+    state: int                            # 0 data, 2 the other side closed, 3 an error, 4 the time ran out
+    data: str
+}
+
+fn tcp_wire(fd: int) -> Wire {
+    return Wire {
+        read: fn(ms: int) => tcp_read(fd, ms),
+        write: fn(s: str, ms: int) => nls_net_write(fd, s, ms) >= 0,
+        close: fn() { nls_io_close(fd) }
+    }
+}
+
+fn tcp_read(fd: int, ms: int) -> Got {
+    let s = nls_net_read(fd, ms)
+    let st = nls_io_state()
+    if st == 0 { return Got { state: 0, data: s } }
+    if st == 2 { return Got { state: 2, data: "" } }
+    if nls_sys_error() == "read: timed out" { return Got { state: 4, data: "" } }
+    return Got { state: 3, data: "" }
+}
+
+# A TLS connection: the handshake runs on the first reads, within hs_ms.
+fn tls_wire(fd: int, tc: tls.ServerConfig, hs_ms: int) -> Wire {
+    let box = [tls.server(tc)]
+    return Wire {
+        read: fn(ms: int) => tls_read(fd, box, ms, hs_ms),
+        write: fn(s: str, ms: int) => tls_write(fd, box, s, ms),
+        close: fn() { tls_close(fd, box) }
+    }
+}
+
+fn tls_flush(fd: int, box: [tls.Server], ms: int) -> bool {
+    let o = box[0].take_output()
+    if len(o) == 0 { return true }
+    return nls_net_write_bytes(fd, o, ms) >= 0
+}
+
+fn tls_read(fd: int, box: [tls.Server], ms: int, hs_ms: int) -> Got {
+    while true {
+        let d = box[0].take_data()
+        if len(d) > 0 { return Got { state: 0, data: nls_bytes_raw_str(d) } }
+        if box[0].peer_closed { return Got { state: 2, data: "" } }
+        let shaking = !box[0].connected()
+        var wait = ms
+        if shaking && (wait < 0 || wait > hs_ms) { wait = hs_ms }
+        let got = nls_net_read_bytes(fd, wait)
+        let st = nls_io_state()
+        if st == 2 { return Got { state: 2, data: "" } }
+        if st != 0 {
+            let e = nls_sys_error()
+            if e == "read: timed out" && !shaking { return Got { state: 4, data: "" } }
+            return Got { state: 3, data: "" }
+        }
+        let r = box[0].feed(got)
+        let sent = tls_flush(fd, box, 5000)
+        if r.is_err() || !sent { return Got { state: 3, data: "" } }
+    }
+    return Got { state: 3, data: "" }
+}
+
+fn tls_write(fd: int, box: [tls.Server], s: str, ms: int) -> bool {
+    if box[0].send(bytes(s)).is_err() { return false }
+    return tls_flush(fd, box, ms)
+}
+
+fn tls_close(fd: int, box: [tls.Server]) {
+    box[0].close()
+    let _ = tls_flush(fd, box, 1000)
+    nls_io_close(fd)
+}
+
+fn connection(fd: int, prefix: str, cfg: Config, handler: fn(Request) -> Response, st: [int]) {
+    serve_conn(tcp_wire(fd), nls_net_peer(fd), prefix, cfg, handler, st)
+}
+
+fn error_response(code: int) -> Response { return text(code, status_text(code) + "\n") }
+
+# One connection, as a task: read, answer every whole request, write the answers, until either side closes, a limit
+# is passed, or the process is stopping and the connection has nothing in progress.
+fn serve_conn(w: Wire, peer: str, prefix: str, cfg: Config, handler: fn(Request) -> Response, st: [int]) {
+    let lim = Limits { max_head: cfg.max_head, max_body: cfg.max_body }
+    var inbuf = ""
+    var busy = false                      # counted in st[1]: part of a request has arrived and is not answered
+    var head_by = 0                       # the time by which the current request's head must be in
+    var continued = false
+    var refused = false                   # the last answer refused a request whose rest may still be arriving
+    var idle_since = now_ms()             # when the connection last had nothing in progress
+    while true {
+        if st[2] == 1 && inbuf == "" { break }
+        var wait = 0
+        if inbuf == "" {
+            # Idle: wait in slices of at most 5 s, so that when the process nears max_connections, connections idle
+            # for over a second make room for new ones instead of holding their place for the whole idle timeout.
+            let idle = now_ms() - idle_since
+            if idle >= cfg.idle_timeout_ms { break }
+            if idle > 1000 && st[0] * 10 >= cfg.max_connections * 9 { break }
+            wait = min(cfg.idle_timeout_ms - idle, 5000)
+        } else {
+            if nls_find_from(inbuf, "\r\n\r\n", 0) < 0 {
+                wait = head_by - now_ms()
+                if wait < 1 { wait = 1 }
+            } else {
+                wait = cfg.body_timeout_ms
+            }
+        }
+        if st[2] == 1 && wait > 1000 { wait = 1000 }
+        let got = (w.read)(wait)
+        let rs = got.state
+        if rs == 4 && inbuf == "" { continue }    # the checks at the top decide whether to wait on
+        if rs != 0 {
+            if rs == 4 && inbuf != "" {
+                let _ = (w.write)(serialize(error_response(408), false, false, ""), 1000)
+            }
+            break
+        }
+        if !busy {
+            busy = true
+            st[1] += 1
+            head_by = now_ms() + cfg.header_timeout_ms
+        }
+        inbuf += got.data
+        var out = ""
+        var close = false
+        while true {
+            let p = next_request(inbuf, lim)
+            if p.state == 1 {
+                if p.expect && !continued {
+                    out += "HTTP/1.1 100 Continue\r\n\r\n"
+                    continued = true
+                }
+                break
+            }
+            if p.state == 2 {
+                out += serialize(error_response(p.code), false, false, "")
+                close = true
+                refused = true
+                inbuf = ""
+                break
+            }
+            inbuf = inbuf.slice(p.used, inbuf.len())
+            continued = false
+            var req = p.req
+            req.remote = client_address(peer, req, cfg.proxies)
+            st[3] += 1
+            req.id = request_id(req, prefix, st[3])
+            let t0 = nls_os_clock_ns()
+            let resp = handler(req)
+            let keep = keep_alive(req) && st[2] == 0      # after the handler: the process may have begun to stop
+            out += serialize(resp, keep, req.method == "HEAD", req.id)
+            if cfg.access_log { log_request(req, resp, nls_os_clock_ns() - t0) }
+            head_by = now_ms() + cfg.header_timeout_ms
+            if !keep {
+                close = true
+                break
+            }
+        }
+        if out != "" {
+            if !(w.write)(out, cfg.write_timeout_ms) { break }
+        }
+        if inbuf == "" && busy {
+            busy = false
+            st[1] -= 1
+            idle_since = now_ms()
+        }
+        if close { break }
+    }
+    if refused { linger(w) }
+    if busy { st[1] -= 1 }
+    st[0] -= 1
+    (w.close)()
+}
+
+# After refusing a request, read and drop what the client is still sending for a short while before closing, so the
+# refusal is not lost to a reset (closing with unread bytes makes the system send one).
+fn linger(w: Wire) {
+    let until = now_ms() + 2000
+    var dropped = 0
+    while dropped < 4194304 && now_ms() < until {
+        let got = (w.read)(200)
+        if got.state != 0 { return }
+        dropped += got.data.len()
+    }
+}
+
+# The client's address: the connection's, or with proxies in front, the one the nearest trusted proxy put in
+# x-forwarded-for (entries further left can be written by the client and are not trusted).
+fn client_address(peer: str, req: Request, proxies: int) -> str {
+    if proxies <= 0 || !req.headers.has("x-forwarded-for") { return peer }
+    var hops: [str] = []
+    for h in req.headers["x-forwarded-for"].split(",") {
+        let t = h.trim()
+        if t != "" { hops.push(t) }
+    }
+    if hops.len() < proxies { return peer }
+    let a = hops[hops.len() - proxies]
+    if a.len() > 64 || !header_safe(a) { return peer }
+    return a
+}
+
+# The request's id: the x-request-id a proxy sent when it is short and plain, otherwise one made here from the
+# process id, the start time and a counter.
+fn request_id(req: Request, prefix: str, n: int) -> str {
+    let given = req.headers.get("x-request-id", "")
+    if given != "" && given.len() <= 128 && id_chars(given) { return given }
+    return prefix + "-" + hex(n)
+}
+
+fn id_prefix() -> str { return hex(nls_os_pid()) + hex(nls_os_time_ms() % 4294967296) }
+
+fn id_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = nls_byte_at(s, i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 || b == 58
+        if !ok { return false }
+    }
+    return true
+}
+
+fn hex(n: int) -> str {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    var x = n
+    var out = ""
+    while x > 0 {
+        out = digits.slice(x % 16, x % 16 + 1) + out
+        x = x / 16
+    }
+    return out
+}
+
+fn log_request(req: Request, resp: Response, ns: int) {
+    let us = ns / 1000
+    var frac = str(us % 1000)
+    while frac.len() < 3 { frac = "0" + frac }
+    var line = "{\"time\":" + json.quote(time.format(time.now())) + ",\"id\":" + json.quote(req.id)
+    line += ",\"remote\":" + json.quote(req.remote) + ",\"method\":" + json.quote(req.method)
+    line += ",\"path\":" + json.quote(req.path) + ",\"status\":" + str(resp.status)
+    line += ",\"bytes\":" + str(resp.body.len()) + ",\"ms\":" + str(us / 1000) + "." + frac
+    let ua = req.headers.get("user-agent", "")
+    if ua != "" { line += ",\"agent\":" + json.quote(ua.slice(0, min(ua.len(), 256))) }
+    print(line + "}")
+}
+
+# The event loop that served connections before tasks, kept for comparison (bench/http): one loop per process over
+# epoll, each connection a state machine.
+struct Conn {
+    inbuf: str                # bytes received and not yet answered
+    out: str                  # bytes to send
+    sent: int                 # how much of out has gone
+    close_after: bool         # close once out is sent
+    writing: bool             # waiting to be told the socket can take more
+    dead: bool
+}
+
+pub fn serve_loop(port: int, handler: fn(Request) -> Response) -> Result<int, str> {
+    let lfd = nls_io_listen(port, false)
+    if lfd < 0 { return Err(nls_sys_error()) }
+    let ep = nls_io_poller()
+    nls_io_watch(ep, lfd, false)
+    var conns: {int: Conn} = {}
+    let lim = Limits { max_head: 65536, max_body: 67108864 }
+    while true {
+        for ev in nls_io_wait(ep, 1000) {
+            let fd = ev / 4
+            if fd == lfd {
+                while true {
+                    let c = nls_io_accept(lfd)
+                    if c < 0 { break }
+                    conns[c] = Conn { inbuf: "", out: "", sent: 0, close_after: false, writing: false, dead: false }
+                    nls_io_watch(ep, c, false)
+                }
+                continue
+            }
+            if !conns.has(fd) { continue }
+            var conn = conns[fd]
+            if ev % 2 == 1 {
+                while true {
+                    let chunk = nls_io_read(fd)
+                    let s = nls_io_state()
+                    if s == 0 {
+                        conn.inbuf += chunk
+                        if conn.inbuf.len() > lim.max_head + lim.max_body { conn.dead = true }
+                    } else {
+                        if s >= 2 { conn.dead = true }
+                        break
+                    }
+                    if conn.dead { break }
+                }
+            }
+            if !conn.dead {
+                conn = answer(conn, handler, lim)
+                conn = flush(ep, fd, conn)
+            }
+            if conn.dead {
+                nls_io_unwatch(ep, fd)
+                nls_io_close(fd)
+                conns.remove(fd)
+            } else {
+                conns[fd] = conn
+            }
+        }
+    }
+    return Ok(0)
+}
+
+# Answer every whole request in the buffer (clients may send several before reading).
+fn answer(c: Conn, handler: fn(Request) -> Response, lim: Limits) -> Conn {
+    var conn = c
+    while !conn.close_after {
+        let p = next_request(conn.inbuf, lim)
+        if p.state == 1 { break }
+        if p.state == 2 {
+            conn.out += serialize(error_response(p.code), false, false, "")
+            conn.close_after = true
+            conn.inbuf = ""
+            break
+        }
+        conn.inbuf = conn.inbuf.slice(p.used, conn.inbuf.len())
+        let keep = keep_alive(p.req)
+        conn.out += serialize(handler(p.req), keep, p.req.method == "HEAD", "")
+        if !keep { conn.close_after = true }
+    }
+    return conn
+}
+
+fn flush(ep: int, fd: int, c: Conn) -> Conn {
+    var conn = c
+    while conn.sent < conn.out.len() {
+        let n = nls_io_write(fd, conn.out, conn.sent)
+        if n < 0 {
+            conn.dead = true
+            return conn
+        }
+        if n == 0 { break }
+        conn.sent += n
+    }
+    if conn.sent >= conn.out.len() {
+        conn.out = ""
+        conn.sent = 0
+        if conn.writing {
+            nls_io_watch(ep, fd, false)
+            conn.writing = false
+        }
+        if conn.close_after { conn.dead = true }
+    } else {
+        if !conn.writing {
+            nls_io_watch(ep, fd, true)
+            conn.writing = true
+        }
+    }
+    return conn
+}
+
+# -- the client -----------------------------------------------------------------------------------------------------
+pub fn get(url: str) -> Result<Response, str> {
+    let h: {str: str} = {}
+    return request("GET", url, h, "")
+}
+
+pub fn post(url: str, content_type: str, body: str) -> Result<Response, str> {
+    let h: {str: str} = {"content-type": content_type}
+    return request("POST", url, h, body)
+}
+
+fn max_reply() -> int { return 67108864 }
+
+# A request to an http:// or https:// URL. https is TLS 1.3, post-quantum first, with the certificate checked against
+# the system's trusted roots and the host name. Connecting, sending and each read give up after 30 seconds, and a
+# reply over 64 MiB is refused.
+pub fn request(method: str, url: str, headers: {str: str}, body: str) -> Result<Response, str> {
+    var secure = false
+    var rest = ""
+    if url.starts_with("https://") {
+        secure = true
+        rest = url.slice(8, url.len())
+    } else if url.starts_with("http://") {
+        rest = url.slice(7, url.len())
+    } else {
+        return Err("not an http:// or https:// URL: " + url)
+    }
+    var hostport = rest
+    var path = "/"
+    match rest.find("/") {
+        Some(i) => {
+            hostport = rest.slice(0, i)
+            path = rest.slice(i, rest.len())
+        }
+        None => {
+            match rest.find("?") {
+                Some(q) => {
+                    hostport = rest.slice(0, q)
+                    path = "/" + rest.slice(q, rest.len())
+                }
+                None => { }
+            }
+        }
+    }
+    var host = hostport
+    var port = 80
+    if secure { port = 443 }
+    match hostport.find(":") {
+        Some(i) => {
+            host = hostport.slice(0, i)
+            port = parse_len(hostport.slice(i + 1, hostport.len()))
+            if port <= 0 || port > 65535 { return Err("bad port in " + url) }
+        }
+        None => { }
+    }
+    if host == "" || !header_safe(hostport) || hostport.contains(" ") || hostport.contains("@") {
+        return Err("bad host in " + url)
+    }
+    if !header_safe(path) || path.contains(" ") { return Err("bad path in " + url) }
+    let um = method.upper()
+    if !method_ok(um) { return Err("bad method " + method) }
+    var msg = um + " " + path + " HTTP/1.1\r\nhost: " + hostport + "\r\nconnection: close\r\nuser-agent: neuralese\r\n"
+    for k in headers {
+        if !nls_http_header_ok(k, true) || !header_safe(headers[k]) { return Err("a header that cannot be sent: " + k) }
+        let lk = k.lower()
+        if lk != "host" && lk != "connection" && lk != "content-length" { msg += k + ": " + headers[k] + "\r\n" }
+    }
+    if body != "" || um == "POST" || um == "PUT" || um == "PATCH" { msg += "content-length: " + str(body.len()) + "\r\n" }
+    msg += "\r\n" + body
+    let fd = nls_net_connect(host, port, 30000)
+    if fd < 0 { return Err(nls_sys_error()) }
+    var w = tcp_wire(fd)
+    if secure {
+        match tls_client_wire(fd, host) {
+            Ok(t) => w = t
+            Err(e) => {
+                nls_io_close(fd)
+                return Err(e)
+            }
+        }
+    }
+    let r = exchange(w, msg, um == "HEAD")
+    (w.close)()
+    return r
+}
+
+# Sends msg and reads the reply, as far as its length says (or to the end of the connection when it gives none).
+fn exchange(w: Wire, msg: str, head: bool) -> Result<Response, str> {
+    if !(w.write)(msg, 30000) { return Err("the request could not be sent: " + nls_sys_error()) }
+    var data = ""
+    while true {
+        match reply_end(data, head) {
+            Some(n) => return parse_response(data.slice(0, n), head)
+            None => {}
+        }
+        if data.len() > max_reply() { return Err("the reply is over 64 MiB") }
+        let got = (w.read)(30000)
+        if got.state == 0 {
+            data += got.data
+        } else if got.state == 2 {
+            return parse_response(data, head)
+        } else if got.state == 4 {
+            return Err("the server did not answer within 30 seconds")
+        } else {
+            return Err("the connection failed while reading the reply")
+        }
+    }
+    return Err("unreachable")
+}
+
+# Where the first final reply in data ends, once it is all there; None while more is needed or when only the end
+# of the connection can tell.
+fn reply_end(data: str, head: bool) -> Option<int> {
+    var from = 0
+    while true {
+        let end = nls_find_from(data, "\r\n\r\n", from)
+        if end < 0 { return None }
+        let line = data.slice(from, min(from + 12, end))
+        let status = parse_len(line.slice(min(9, line.len()), min(12, line.len())))
+        if status >= 100 && status < 200 {
+            from = end + 4                    # an interim reply such as 100 Continue: skip it
+            continue
+        }
+        let h = reply_headers(data.slice(from, end))
+        let start = end + 4
+        if head || status == 204 || status == 304 { return Some(start) }
+        if h.get("transfer-encoding", "").lower().contains("chunked") {
+            let c = chunked(data, start, max_reply())
+            if c.state == 0 { return Some(c.used) }
+            return None
+        }
+        if h.has("content-length") {
+            let n = parse_len(h["content-length"])
+            if n >= 0 && data.len() >= start + n { return Some(start + n) }
+        }
+        return None
+    }
+    return None
+}
+
+# A TLS client on a connected socket: the handshake is done before it returns.
+fn tls_client_wire(fd: int, host: str) -> Result<Wire, str> {
+    let cfg = tls.config(host)?
+    let box = [tls.client(cfg)?]
+    while !box[0].connected() {
+        if !tls_client_flush(fd, box, 30000) { return Err("tls: " + nls_sys_error()) }
+        let got = nls_net_read_bytes(fd, 30000)
+        if nls_io_state() != 0 {
+            let e = nls_sys_error()
+            if e != "" { return Err("tls: " + e) }
+            return Err("tls: the server closed the connection during the handshake")
+        }
+        let r = box[0].feed(got)
+        let _ = tls_client_flush(fd, box, 5000)
+        let _ = r?
+    }
+    let _ = tls_client_flush(fd, box, 30000)
+    return Ok(Wire {
+        read: fn(ms: int) => tls_client_read(fd, box, ms),
+        write: fn(s: str, ms: int) => tls_client_write(fd, box, s, ms),
+        close: fn() { tls_client_close(fd, box) }
+    })
+}
+
+fn tls_client_flush(fd: int, box: [tls.Client], ms: int) -> bool {
+    let o = box[0].take_output()
+    if len(o) == 0 { return true }
+    return nls_net_write_bytes(fd, o, ms) >= 0
+}
+
+fn tls_client_read(fd: int, box: [tls.Client], ms: int) -> Got {
+    while true {
+        let d = box[0].take_data()
+        if len(d) > 0 { return Got { state: 0, data: nls_bytes_raw_str(d) } }
+        if box[0].peer_closed { return Got { state: 2, data: "" } }
+        let got = nls_net_read_bytes(fd, ms)
+        let st = nls_io_state()
+        if st == 2 { return Got { state: 3, data: "" } }        # no close_notify: the reply may be cut short
+        if st != 0 {
+            if nls_sys_error() == "read: timed out" { return Got { state: 4, data: "" } }
+            return Got { state: 3, data: "" }
+        }
+        let r = box[0].feed(got)
+        let sent = tls_client_flush(fd, box, 5000)
+        if r.is_err() || !sent { return Got { state: 3, data: "" } }
+    }
+    return Got { state: 3, data: "" }
+}
+
+fn tls_client_write(fd: int, box: [tls.Client], s: str, ms: int) -> bool {
+    if box[0].send(bytes(s)).is_err() { return false }
+    return tls_client_flush(fd, box, ms)
+}
+
+fn tls_client_close(fd: int, box: [tls.Client]) {
+    box[0].close()
+    let _ = tls_client_flush(fd, box, 1000)
+    nls_io_close(fd)
+}
+
+fn parse_response(data: str, head: bool) -> Result<Response, str> {
+    var from = 0
+    while true {
+        let end = nls_find_from(data, "\r\n\r\n", from)
+        if end < 0 { return Err("the server's reply ended before its headers did") }
+        let h0 = data.slice(from, end)
+        let le = nls_find_from(h0, "\r\n", 0)
+        var first = h0
+        if le >= 0 { first = h0.slice(0, le) }
+        let parts = first.split(" ")
+        if parts.len() < 2 || !parts[0].starts_with("HTTP/") { return Err("not an HTTP reply: " + first) }
+        let status = parse_len(parts[1])
+        if status < 100 || status > 999 { return Err("bad status in " + first) }
+        if status < 200 {
+            from = end + 4
+            continue
+        }
+        let h = reply_headers(h0)
+        var body = data.slice(end + 4, data.len())
+        if head || status == 204 || status == 304 {
+            body = ""
+        } else if h.get("transfer-encoding", "").lower().contains("chunked") {
+            let c = chunked(data, end + 4, max_reply())
+            if c.state != 0 { return Err("the chunked reply is cut short or malformed") }
+            body = c.body
+        } else if h.has("content-length") {
+            let n = parse_len(h["content-length"])
+            if n < 0 { return Err("bad content-length in the reply") }
+            if n > body.len() { return Err("the reply is cut short") }
+            body = body.slice(0, n)
+        }
+        return Ok(Response { status: status, headers: h, body: body })
+    }
+    return Err("unreachable")
+}

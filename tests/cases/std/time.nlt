@@ -1,0 +1,85 @@
+# Moved from tests/std/test_time.py. Format: tests/runner/README.md.
+=== test_dates_and_formats
+--- src
+import std.time
+fn main() {
+    let e = time.from_unix_ms(0)
+    print(time.format(e), time.weekday_name(e))
+    let t = time.parse("2026-12-13T08:30:05.25+02:00").unwrap()
+    print(time.format(t), time.to_unix_ms(t), time.weekday_name(t), time.day_of_year(t))
+    print(time.format(time.from_unix_ms(-1)), time.format(time.parse("2024-02-29").unwrap()), time.format(time.from_unix_ms(253402300799999)))
+    print(time.parse("2023-02-29").unwrap_err(), "|", time.parse("2026-13-01").unwrap_err(), "|", time.parse("2026-01-01T25:00").unwrap_err(), "|", time.parse("2026-1-01").unwrap_err())
+    print(time.parse("2026-01-01T00:00Z").unwrap() < time.parse("2026-01-01 00:00:00.001").unwrap(), time.format_duration_ms(3723004), time.format_duration_ms(250), time.format_duration_ms(60000))
+    print(time.format(time.add_ms(time.parse("2000-02-28T23:59:59Z").unwrap(), 1000)), time.is_leap(1900), time.is_leap(2000))
+    let n = time.now()
+    print(n.year >= 2026, time.format(time.from_unix_ms(time.to_unix_ms(n))) == time.format(n))
+}
+--- out
+1970-01-01T00:00:00.000Z Thursday
+2026-12-13T06:30:05.250Z 1797143405250 Sunday 347
+1969-12-31T23:59:59.999Z 2024-02-29T00:00:00.000Z 9999-12-31T23:59:59.999Z
+February 2023 has no day 29 | month 13 is not between 1 and 12 | the time 25:00:00 is not valid | at character 7 of 2026-1-01: expected 2 digits for the month
+true 1h 2m 3.004s 250ms 1m 0s
+2000-02-29T00:00:00.000Z false true
+true true
+=== test_parse_edges_and_arithmetic
+--- src
+import std.time
+fn p(s: str) {
+    match time.parse(s) {
+        Ok(t) => print(time.format(t))
+        Err(e) => print("error:", e)
+    }
+}
+fn main() {
+    p("0001-01-01T00:00:00Z")
+    p("1600-02-29")
+    p("1900-02-29")
+    p("2026-12-31T23:59:59.9999-00:30")
+    p("2026-01-01T00:00:00+14:00")
+    p("2026-06-15 12:34")
+    p("2026-06-15T12:34:56,5Z")
+    p("2026-06-15T12:34:60Z")
+    p("2026-06-15T24:00:00Z")
+    p("2026-06-15T12:34:56+0530")
+    p("2026-06-15T12:34:56+05")
+    p("2026-06-15T12:34:56+25:00")
+    p("2026-06-15T12")
+    p("2026-06-15X")
+    p("")
+    p("20260615")
+    let t = time.from_unix_ms(-62135596800000)
+    print(time.format(t), time.weekday_name(t), time.day_of_year(t))
+    print(time.format_date(time.parse("2026-03-01").unwrap()), time.weekday(time.parse("2026-12-14").unwrap()), time.day_of_year(time.parse("2024-12-31").unwrap()))
+    print(time.days_in_month(2024, 2), time.days_in_month(2023, 2), time.days_in_month(2026, 4), time.days_in_month(2026, 12))
+    print(time.format_duration_ms(0), time.format_duration_ms(-1500), time.format_duration_ms(86400000 * 3 + 5), time.format_duration_ms(999))
+    let a = time.parse("2026-01-01T00:00:00Z").unwrap()
+    let b = time.add_ms(a, -1)
+    print(time.format(b), b < a, a == time.parse("2025-12-31T19:00:00-05:00").unwrap(), time.to_unix_ms(a) - time.to_unix_ms(b))
+    let m1 = time.monotonic_ns()
+    let m2 = time.monotonic_ns()
+    print(m2 >= m1, time.now_ms() > 1700000000000)
+}
+--- out
+0001-01-01T00:00:00.000Z
+1600-02-29T00:00:00.000Z
+error: February 1900 has no day 29
+2027-01-01T00:29:59.999Z
+2025-12-31T10:00:00.000Z
+2026-06-15T12:34:00.000Z
+2026-06-15T12:34:56.500Z
+error: the time 12:34:60 is not valid
+error: the time 24:00:00 is not valid
+2026-06-15T07:04:56.000Z
+2026-06-15T07:34:56.000Z
+error: the offset +25:00 is not valid
+error: at character 14 of 2026-06-15T12: expected :
+error: at character 11 of 2026-06-15X: expected T or a space between the date and the time
+error: at character 1 of : expected 4 digits for the year
+error: at character 5 of 20260615: expected -
+0001-01-01T00:00:00.000Z Monday 1
+2026-03-01 0 366
+29 28 30 31
+0ms -1.500s 72h 0m 0.005s 999ms
+2025-12-31T23:59:59.999Z true true 1
+true true

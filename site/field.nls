@@ -1,0 +1,284 @@
+# The tile field: a tiled matrix product drawn in WebGL 2 (site/BRIEF.md, "Direction").
+#
+# C is a plane of cols by rows tiles, seen in perspective. Blocks of 4 by 4 tiles are worked out one after another in
+# row order, as a thread block works through its share of C in lib/std/gpu.nls (decision 0016): strips of A slide in
+# along the block's rows from the left edge, strips of B along its columns from the far edge, and the block rises and
+# brightens over K steps as its sums build up. Finished blocks cool down and settle. Everything that moves is worked
+# out on the GPU from the time, so a frame costs a handful of uniforms and three draw calls.
+
+import std.strings
+import std.webgl
+
+pub struct Look {
+    cols: int,       # tiles across (a multiple of 4)
+    rows: int,       # tiles deep (a multiple of 4)
+    tilt: float,     # how far the plane leans back, in radians
+    focus_x: float,  # where the plane's centre sits, as a fraction of the width
+    focus_y: float,  # and of the height
+    block: float,    # seconds per block
+}
+
+# The look for a wide screen: the plane to the right of the headline, bleeding off the right edge.
+pub fn wide() -> Look {
+    return Look { cols: 36, rows: 24, tilt: 0.9425, focus_x: 0.68, focus_y: 0.6, block: 1.4 }
+}
+
+# The look for a phone: a shallow strip under the buttons.
+pub fn narrow() -> Look {
+    return Look { cols: 16, rows: 12, tilt: 1.0472, focus_x: 0.5, focus_y: 0.5, block: 1.4 }
+}
+
+pub struct Scene {
+    gl: webgl.Gl,
+    tiles: webgl.Program,
+    streams: webgl.Program,
+    look: Look,
+    corner: webgl.Buffer,  # tiles: x, v, raised (0 or 1)
+    tile: webgl.Buffer,    # tiles: row, column, face (0 top, 1 front)
+    uv: webgl.Buffer,      # tiles: place inside the face
+    count: int,
+    lane: webgl.Buffer,    # streams: which lane (0 to 3 rows of A, 4 to 7 columns of B), along (0 to 1), side
+    lanes: int,
+}
+
+# The shared part of both vertex shaders: the camera and the work the block is doing at time t.
+fn common() -> str {
+    return strings.join([
+        "#version 300 es\n",
+        "precision highp float;\n",
+        "uniform float u_t, u_cols, u_rows, u_tilt, u_block;\n",
+        "uniform vec2 u_focus, u_size;\n",
+        "const float K = 8.0;\n",
+        "const float LIFT = 0.55;\n",
+        "float dist() { return u_rows * 1.9; }\n",
+        # x across, v back from the near edge, z up; returns clip space, with depth from the distance
+        "vec4 project(float x, float v, float z) {\n",
+        "  float s = sin(u_tilt), c = cos(u_tilt);\n",
+        "  float Z = dist() + v * s - z * c;\n",
+        "  float f = max(u_size.x, u_size.y) * 1.15;\n",
+        "  vec2 p = u_size * u_focus + vec2(f * x / Z, -f * (v * c + z * s) / Z);\n",
+        "  float near = dist() - u_rows * s, far = dist() + u_rows * s;\n",
+        "  return vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, (Z - near) / (far - near) * 2.0 - 1.0, 1.0);\n",
+        "}\n",
+        # the block being worked on, how far along it is, and the steps of its sum
+        "void work(out float cur, out float frac, out float kfrac, out float pc) {\n",
+        "  float blocks = (u_cols / 4.0) * (u_rows / 4.0);\n",
+        "  pc = mod(max(u_t, 0.0) / u_block, blocks);\n",
+        "  cur = floor(pc);\n",
+        "  frac = pc - cur;\n",
+        "  kfrac = (floor(frac * K) + min(1.0, fract(frac * K) * 3.0)) / K;\n",
+        "}\n",
+    ], "")
+}
+
+fn tiles_vertex() -> str {
+    return strings.join([
+        common(),
+        "in vec3 a_corner;\n",
+        "in vec3 a_tile;\n",
+        "in vec2 a_uv;\n",
+        "out float v_glow, v_done, v_fade, v_face;\n",
+        "out vec2 v_uv;\n",
+        "void main() {\n",
+        "  float cur, frac, kfrac, pc;\n",
+        "  work(cur, frac, kfrac, pc);\n",
+        "  float b = floor(a_tile.x / 4.0) * (u_cols / 4.0) + floor(a_tile.y / 4.0);\n",
+        "  float glow = 0.0, h = 0.0, done = 0.0;\n",
+        "  if (b < cur) {\n",
+        "    float age = pc - (b + 1.0);\n",
+        "    glow = exp(-age * 1.1) * 0.7; h = LIFT * (0.25 + 0.75 * exp(-age * 0.6)); done = 1.0;\n",
+        "  } else if (b == cur) {\n",
+        "    glow = 0.6 + 0.4 * kfrac; h = LIFT * kfrac; done = kfrac * 0.99;\n",
+        "  }\n",
+        "  float x = a_corner.x - u_cols / 2.0;\n",
+        "  float v = a_corner.y - u_rows / 2.0;\n",
+        "  gl_Position = project(x, v, a_corner.z * h);\n",
+        "  float s = sin(u_tilt);\n",
+        "  float Z = dist() + v * s;\n",
+        "  v_fade = 1.0 - 0.6 * clamp((Z - (dist() - u_rows / 2.0 * s)) / (u_rows * s), 0.0, 1.0);\n",
+        "  v_glow = glow; v_done = done; v_face = a_tile.z; v_uv = a_uv;\n",
+        "}\n",
+    ], "")
+}
+
+fn tiles_fragment() -> str {
+    return strings.join([
+        "#version 300 es\n",
+        "precision highp float;\n",
+        "in float v_glow, v_done, v_fade, v_face;\n",
+        "in vec2 v_uv;\n",
+        "out vec4 color;\n",
+        "const vec3 BG = vec3(0.059, 0.082, 0.078);\n",  # #0F1514
+        "const vec3 IDLE = vec3(0.082, 0.114, 0.106);\n",  # #151D1B
+        "const vec3 DONE = vec3(0.169, 0.227, 0.216);\n",  # #2B3A37
+        "const vec3 LINE = vec3(0.149, 0.188, 0.180);\n",  # #26302E
+        "const vec3 EMBER = vec3(0.886, 0.408, 0.235);\n",  # #E2683C
+        "void main() {\n",
+        "  vec3 fill = mix(mix(IDLE, DONE, v_done), EMBER, v_glow);\n",
+        "  if (v_face > 0.5) fill = mix(IDLE, EMBER, v_glow * 0.55) * 0.85;\n",
+        "  vec2 e = min(v_uv, 1.0 - v_uv);\n",
+        "  float d = min(e.x, e.y);\n",
+        "  float edge = 1.0 - smoothstep(0.0, fwidth(d) * 1.5, d);\n",
+        "  vec3 line = v_glow > 0.05 ? mix(LINE, EMBER, v_glow) : LINE;\n",
+        "  vec3 c = mix(fill, line, v_face > 0.5 ? 0.0 : edge);\n",
+        "  color = vec4(mix(BG, c, v_fade), 1.0);\n",
+        "}\n",
+    ], "")
+}
+
+# The strips of A and B on their way into the block, each a thin band with a bright dot riding it.
+fn streams_vertex() -> str {
+    return strings.join([
+        common(),
+        "in vec3 a_lane;\n",
+        "out float v_along, v_pulse;\n",
+        "void main() {\n",
+        "  float cur, frac, kfrac, pc;\n",
+        "  work(cur, frac, kfrac, pc);\n",
+        "  float bc = u_cols / 4.0;\n",
+        "  float bi = floor(cur / bc), bj = mod(cur, bc);\n",
+        "  float k = a_lane.x;\n",
+        "  vec3 p0, p1;\n",
+        "  if (k < 4.0) {\n",
+        "    float v = u_rows / 2.0 - (bi * 4.0 + k) - 0.5;\n",
+        "    p0 = vec3(-u_cols / 2.0 - 2.5, v, 0.0); p1 = vec3(-u_cols / 2.0 + bj * 4.0, v, 0.0);\n",
+        "  } else {\n",
+        "    float x = -u_cols / 2.0 + bj * 4.0 + (k - 4.0) + 0.5;\n",
+        "    p0 = vec3(x, u_rows / 2.0 + 2.5, 0.0); p1 = vec3(x, u_rows / 2.0 - bi * 4.0, 0.0);\n",
+        "  }\n",
+        "  vec3 p = mix(p0, p1, a_lane.y);\n",
+        "  vec4 a = project(p0.x, p0.y, 0.0), b = project(p1.x, p1.y, 0.0);\n",
+        "  vec4 here = project(p.x, p.y, p.z);\n",
+        "  vec2 dir = normalize((b.xy - a.xy) * u_size);\n",
+        "  vec2 side = vec2(-dir.y, dir.x) * a_lane.z * 2.5 / u_size * 2.0;\n",
+        "  gl_Position = vec4(here.xy + side, -1.0, 1.0);\n",
+        "  v_along = a_lane.y;\n",
+        "  v_pulse = fract(frac * K);\n",
+        "}\n",
+    ], "")
+}
+
+fn streams_fragment() -> str {
+    return strings.join([
+        "#version 300 es\n",
+        "precision highp float;\n",
+        "in float v_along, v_pulse;\n",
+        "out vec4 color;\n",
+        "const vec3 EMBER = vec3(0.886, 0.408, 0.235);\n",
+        "void main() {\n",
+        "  float bead = exp(-pow((v_along - v_pulse) * 40.0, 2.0));\n",
+        "  color = vec4(EMBER, clamp(v_along * 0.55 + bead, 0.0, 1.0));\n",
+        "}\n",
+    ], "")
+}
+
+# Corners, tile numbers and places inside the face for every tile: a top and a front face, two triangles each.
+pub fn mesh(cols: int, rows: int) -> [[float]] {
+    var corner: [float] = []
+    var tile: [float] = []
+    var uv: [float] = []
+    let gap = 0.06
+    for i in 0..rows {
+        # row 0 is the far edge, as C's first rows are worked out first
+        let v = float(rows - 1 - i)
+        for j in 0..cols {
+            let x = float(j)
+            let a = x + gap
+            let b = x + 1.0 - gap
+            let n = v + gap
+            let f = v + 1.0 - gap
+            # top: corners raised by the tile's height
+            let top = [[a, n], [b, n], [b, f], [a, n], [b, f], [a, f]]
+            let tuv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+            for k in 0..6 {
+                corner.push(top[k][0])
+                corner.push(top[k][1])
+                corner.push(1.0)
+                tile.push(float(i))
+                tile.push(float(j))
+                tile.push(0.0)
+                uv.push(tuv[k][0])
+                uv.push(tuv[k][1])
+            }
+            # front: the near edge, from the plane up to the top
+            let lift = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+            let xs = [a, b, b, a, b, a]
+            for k in 0..6 {
+                corner.push(xs[k])
+                corner.push(n)
+                corner.push(lift[k])
+                tile.push(float(i))
+                tile.push(float(j))
+                tile.push(1.0)
+                uv.push(0.5)
+                uv.push(0.5)
+            }
+        }
+    }
+    return [corner, tile, uv]
+}
+
+# Eight lanes (four rows of A, four columns of B), each a strip of 16 pieces along its length.
+pub fn lanes() -> [float] {
+    var out: [float] = []
+    let pieces = 16
+    for k in 0..8 {
+        for p in 0..pieces {
+            let s0 = float(p) / float(pieces)
+            let s1 = float(p + 1) / float(pieces)
+            let quad = [[s0, -1.0], [s1, -1.0], [s1, 1.0], [s0, -1.0], [s1, 1.0], [s0, 1.0]]
+            for q in quad {
+                out.push(float(k))
+                out.push(q[0])
+                out.push(q[1])
+            }
+        }
+    }
+    return out
+}
+
+# Compile the shaders and build the meshes on the canvas with this id.
+pub fn open(canvas_id: str, look: Look) -> Result<Scene, str> {
+    let gl = webgl.open(canvas_id)?
+    let tiles = gl.program(tiles_vertex(), tiles_fragment())?
+    let streams = gl.program(streams_vertex(), streams_fragment())?
+    let m = mesh(look.cols, look.rows)
+    let l = lanes()
+    return Ok(Scene {
+        gl: gl, tiles: tiles, streams: streams, look: look,
+        corner: gl.buffer(m[0]), tile: gl.buffer(m[1]), uv: gl.buffer(m[2]), count: m[0].len() / 3,
+        lane: gl.buffer(l), lanes: l.len() / 3,
+    })
+}
+
+fn uniforms(s: Scene, p: webgl.Program, t: float, size: [int]) {
+    let g = s.gl
+    g.uniform(p, "u_t", [t])
+    g.uniform(p, "u_cols", [float(s.look.cols)])
+    g.uniform(p, "u_rows", [float(s.look.rows)])
+    g.uniform(p, "u_tilt", [s.look.tilt])
+    g.uniform(p, "u_block", [s.look.block])
+    g.uniform(p, "u_focus", [s.look.focus_x, s.look.focus_y])
+    g.uniform(p, "u_size", [float(size[0]), float(size[1])])
+}
+
+# Draw the field as it is t seconds into the work.
+pub fn draw(s: Scene, t: float) {
+    let g = s.gl
+    let size = g.resize()
+    g.clear(0.059, 0.082, 0.078, 1.0)
+    g.depth_test(true)
+    g.blend("off")
+    g.use(s.tiles)
+    uniforms(s, s.tiles, t, size)
+    g.attribute(s.tiles, "a_corner", s.corner, 3)
+    g.attribute(s.tiles, "a_tile", s.tile, 3)
+    g.attribute(s.tiles, "a_uv", s.uv, 2)
+    g.draw("triangles", s.count)
+    g.depth_test(false)
+    g.blend("alpha")
+    g.use(s.streams)
+    uniforms(s, s.streams, t, size)
+    g.attribute(s.streams, "a_lane", s.lane, 3)
+    g.draw("triangles", s.lanes)
+}

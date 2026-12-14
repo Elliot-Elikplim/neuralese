@@ -1,0 +1,320 @@
+# std.der: reading ASN.1 DER (ITU-T X.690), the encoding of X.509 certificates and of many keys and signatures.
+#
+#   import std.der
+#   var r = der.Reader.new(data)
+#   let seq = r.sequence()?                    # an Element: tag, and where its contents are
+#   var inner = seq.reader()
+#   let n = inner.integer()?.small_int()?
+#
+# Only DER is accepted: single-byte tags, definite lengths in the shortest form, minimal INTEGERs, booleans 00 or
+# FF. Elements keep a reference to the buffer and positions into it, so reading does not copy.
+
+# Tags used here: BOOLEAN 0x01, INTEGER 0x02, BIT STRING 0x03, OCTET STRING 0x04, NULL 0x05, OBJECT IDENTIFIER
+# 0x06, UTF8String 0x0c, PrintableString 0x13, T61String 0x14, IA5String 0x16, UTCTime 0x17, GeneralizedTime 0x18,
+# BMPString 0x1e, SEQUENCE 0x30, SET 0x31. Reader has a method for each common one.
+
+# Context-specific tag [n]: constructed (explicit tagging, and implicit tagging of a constructed type) or primitive.
+pub fn context(n: int) -> int { return 0xa0 | n }
+pub fn context_primitive(n: int) -> int { return 0x80 | n }
+
+pub struct Element {
+    tag: int
+    buf: bytes
+    head: int     # where the tag byte is
+    start: int    # where the contents start
+    end: int      # one past the contents
+}
+
+pub struct Reader {
+    buf: bytes
+    pos: int
+    end: int
+}
+
+impl Reader {
+    # A reader over all of data.
+    pub fn new(data: bytes) -> Reader { return Reader { buf: data, pos: 0, end: len(data) } }
+
+    # Whether every element has been read.
+    pub fn done(self) -> bool { return self.pos >= self.end }
+
+    # The tag of the next element, or -1 at the end.
+    pub fn peek(self) -> int {
+        if self.pos >= self.end { return -1 }
+        return self.buf[self.pos]
+    }
+
+    # The next element.
+    pub fn next(var self) -> Result<Element, str> {
+        let b = self.buf
+        var at = self.pos
+        if at + 2 > self.end { return Err("DER: truncated element at byte " + str(at)) }
+        let tag = b[at]
+        if tag & 0x1f == 0x1f { return Err("DER: multi-byte tags are not supported (byte " + str(at) + ")") }
+        var n = b[at + 1]
+        at += 2
+        if n == 0x80 { return Err("DER: indefinite length at byte " + str(self.pos)) }
+        if n > 0x80 {
+            let k = n & 0x7f
+            if k > 4 { return Err("DER: length too long at byte " + str(self.pos)) }
+            if at + k > self.end { return Err("DER: truncated length at byte " + str(self.pos)) }
+            if b[at] == 0 { return Err("DER: length not in its shortest form at byte " + str(self.pos)) }
+            n = 0
+            for i in 0..k { n = n << 8 | b[at + i] }
+            at += k
+            if n < 0x80 { return Err("DER: length not in its shortest form at byte " + str(self.pos)) }
+        }
+        if n > self.end - at { return Err("DER: element at byte " + str(self.pos) + " runs past its container") }
+        let e = Element { tag: tag, buf: b, head: self.pos, start: at, end: at + n }
+        self.pos = at + n
+        return Ok(e)
+    }
+
+    # The next element, which must have the given tag.
+    pub fn expect(var self, tag: int) -> Result<Element, str> {
+        let at = self.pos
+        let e = self.next()?
+        if e.tag != tag { return Err("DER: expected tag " + hex2(tag) + " at byte " + str(at) + ", found " + hex2(e.tag)) }
+        return Ok(e)
+    }
+
+    # The next element if it has the given tag, else None and nothing is read.
+    pub fn optional(var self, tag: int) -> Result<Option<Element>, str> {
+        if self.peek() != tag { return Ok(None) }
+        return Ok(Some(self.next()?))
+    }
+
+    pub fn sequence(var self) -> Result<Element, str> { return self.expect(0x30) }
+    pub fn set(var self) -> Result<Element, str> { return self.expect(0x31) }
+    pub fn integer(var self) -> Result<Element, str> { return self.expect(0x02) }
+    pub fn bit_string(var self) -> Result<Element, str> { return self.expect(0x03) }
+    pub fn octet_string(var self) -> Result<Element, str> { return self.expect(0x04) }
+    pub fn oid(var self) -> Result<str, str> { return self.expect(0x06)?.oid() }
+    pub fn null(var self) -> Result<int, str> {
+        let e = self.expect(0x05)?
+        if e.size() != 0 { return Err("DER: NULL with contents at byte " + str(e.head)) }
+        return Ok(0)
+    }
+
+    # An error unless every element has been read.
+    pub fn finish(self) -> Result<int, str> {
+        if self.pos != self.end { return Err("DER: unexpected data at byte " + str(self.pos)) }
+        return Ok(0)
+    }
+}
+
+fn hex2(v: int) -> str {
+    let d = "0123456789abcdef"
+    return "0x" + d.slice(v >> 4, (v >> 4) + 1) + d.slice(v & 15, (v & 15) + 1)
+}
+
+impl Element {
+    # The number of content bytes.
+    pub fn size(self) -> int { return self.end - self.start }
+
+    # A copy of the contents.
+    pub fn content(self) -> bytes { return self.buf.slice(self.start, self.end) }
+
+    # A copy of the whole element: tag, length and contents.
+    pub fn raw(self) -> bytes { return self.buf.slice(self.head, self.end) }
+
+    # A reader over the contents of a constructed element.
+    pub fn reader(self) -> Reader { return Reader { buf: self.buf, pos: self.start, end: self.end } }
+
+    fn check_int(self) -> Result<int, str> {
+        if self.size() == 0 { return Err("DER: empty INTEGER at byte " + str(self.head)) }
+        if self.size() > 1 {
+            let a = self.buf[self.start]
+            let b = self.buf[self.start + 1]
+            if (a == 0 && b < 0x80) || (a == 0xff && b >= 0x80) {
+                return Err("DER: INTEGER not in its shortest form at byte " + str(self.head))
+            }
+        }
+        return Ok(0)
+    }
+
+    # A non-negative INTEGER as big-endian bytes without the leading zero byte; an error for a negative one.
+    pub fn unsigned_bytes(self) -> Result<bytes, str> {
+        let _ = self.check_int()?
+        if self.buf[self.start] >= 0x80 { return Err("DER: negative INTEGER at byte " + str(self.head)) }
+        if self.size() > 1 && self.buf[self.start] == 0 { return Ok(self.buf.slice(self.start + 1, self.end)) }
+        return Ok(self.content())
+    }
+
+    # The INTEGER's two's-complement contents, as written (for serial numbers, which are compared as bytes).
+    pub fn int_bytes(self) -> Result<bytes, str> {
+        let _ = self.check_int()?
+        return Ok(self.content())
+    }
+
+    # An INTEGER that fits in an int.
+    pub fn small_int(self) -> Result<int, str> {
+        let _ = self.check_int()?
+        if self.size() > 8 { return Err("DER: INTEGER too large at byte " + str(self.head)) }
+        var v = 0
+        if self.buf[self.start] >= 0x80 { v = -1 }
+        for i in self.start..self.end { v = v << 8 | self.buf[i] }
+        return Ok(v)
+    }
+
+    pub fn boolean(self) -> Result<bool, str> {
+        if self.size() != 1 { return Err("DER: BOOLEAN of the wrong size at byte " + str(self.head)) }
+        let v = self.buf[self.start]
+        if v == 0 { return Ok(false) }
+        if v == 0xff { return Ok(true) }
+        return Err("DER: BOOLEAN must be 00 or ff at byte " + str(self.head))
+    }
+
+    # The contents of a BIT STRING with no unused bits (keys and signatures).
+    pub fn bit_bytes(self) -> Result<bytes, str> {
+        if self.size() < 1 || self.buf[self.start] != 0 { return Err("DER: BIT STRING with unused bits at byte " + str(self.head)) }
+        return Ok(self.buf.slice(self.start + 1, self.end))
+    }
+
+    # The bits of a BIT STRING as an int, first bit lowest (bit 0 of KeyUsage is digitalSignature).
+    pub fn bit_flags(self) -> Result<int, str> {
+        if self.size() < 1 || self.size() > 8 { return Err("DER: BIT STRING of the wrong size at byte " + str(self.head)) }
+        let unused = self.buf[self.start]
+        if unused > 7 || (self.size() == 1 && unused != 0) { return Err("DER: bad BIT STRING at byte " + str(self.head)) }
+        var v = 0
+        for i in self.start + 1..self.end {
+            let byte = self.buf[i]
+            for j in 0..8 {
+                if byte & (0x80 >> j) != 0 { v = v | 1 << ((i - self.start - 1) * 8 + j) }
+            }
+        }
+        return Ok(v)
+    }
+
+    # An OBJECT IDENTIFIER in dotted form, such as "1.2.840.10045.2.1".
+    pub fn oid(self) -> Result<str, str> {
+        if self.size() == 0 { return Err("DER: empty OBJECT IDENTIFIER at byte " + str(self.head)) }
+        var parts: [str] = []
+        var v = 0
+        var first = true
+        var fresh = true
+        for i in self.start..self.end {
+            let c = self.buf[i]
+            if fresh && c == 0x80 { return Err("DER: OBJECT IDENTIFIER not in its shortest form at byte " + str(self.head)) }
+            if v > 0x00ff_ffff_ffff_ffff { return Err("DER: OBJECT IDENTIFIER component too large at byte " + str(self.head)) }
+            v = v << 7 | (c & 0x7f)
+            fresh = false
+            if c & 0x80 == 0 {
+                if first {
+                    if v < 40 {
+                        parts.push("0")
+                        parts.push(str(v))
+                    } else if v < 80 {
+                        parts.push("1")
+                        parts.push(str(v - 40))
+                    } else {
+                        parts.push("2")
+                        parts.push(str(v - 80))
+                    }
+                    first = false
+                } else {
+                    parts.push(str(v))
+                }
+                v = 0
+                fresh = true
+            }
+        }
+        if !fresh { return Err("DER: OBJECT IDENTIFIER ends mid-component at byte " + str(self.head)) }
+        var s = parts[0]
+        for i in 1..len(parts) { s = s + "." + parts[i] }
+        return Ok(s)
+    }
+
+    # A string type (UTF8String, PrintableString, IA5String, T61String taken as Latin-1, BMPString) as text.
+    pub fn text(self) -> Result<str, str> {
+        let c = self.content()
+        if self.tag == 0x1e {
+            if len(c) % 2 != 0 { return Err("DER: BMPString of odd length at byte " + str(self.head)) }
+            var s = ""
+            var i = 0
+            while i < len(c) {
+                s = s + chr(c[i] << 8 | c[i + 1])
+                i += 2
+            }
+            return Ok(s)
+        }
+        if self.tag == 0x14 {
+            var s = ""
+            for x in c { s = s + chr(x) }
+            return Ok(s)
+        }
+        match c.to_str() {
+            Some(s) => return Ok(s)
+            None => return Err("DER: string is not valid UTF-8 at byte " + str(self.head))
+        }
+    }
+
+    # A UTCTime or GeneralizedTime as seconds since 1970 (UTC). DER requires the Z form with seconds.
+    pub fn time(self) -> Result<int, str> {
+        let c = self.content()
+        var year = 0
+        var at = 0
+        if self.tag == 0x17 {
+            if len(c) != 13 { return Err("DER: UTCTime must be YYMMDDHHMMSSZ at byte " + str(self.head)) }
+            year = digits(c, 0, 2)?
+            if year < 50 { year += 2000 } else { year += 1900 }
+            at = 2
+        } else if self.tag == 0x18 {
+            if len(c) != 15 { return Err("DER: GeneralizedTime must be YYYYMMDDHHMMSSZ at byte " + str(self.head)) }
+            year = digits(c, 0, 4)?
+            at = 4
+        } else {
+            return Err("DER: expected a time at byte " + str(self.head))
+        }
+        if c[len(c) - 1] != 90 { return Err("DER: time must end in Z at byte " + str(self.head)) }
+        let month = digits(c, at, 2)?
+        let day = digits(c, at + 2, 2)?
+        let hour = digits(c, at + 4, 2)?
+        let minute = digits(c, at + 6, 2)?
+        let second = digits(c, at + 8, 2)?
+        if month < 1 || month > 12 || day < 1 || day > days_in(year, month) || hour > 23 || minute > 59 || second > 59 {
+            return Err("DER: time out of range at byte " + str(self.head))
+        }
+        return Ok(unix_seconds(year, month, day) + hour * 3600 + minute * 60 + second)
+    }
+}
+
+fn digits(c: bytes, at: int, n: int) -> Result<int, str> {
+    var v = 0
+    for i in at..at + n {
+        if c[i] < 48 || c[i] > 57 { return Err("DER: expected a digit in a time") }
+        v = v * 10 + c[i] - 48
+    }
+    return Ok(v)
+}
+
+fn days_in(year: int, month: int) -> int {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    return 31
+}
+
+# Days since 1970-01-01 times 86400 (Howard Hinnant's days_from_civil).
+fn unix_seconds(year: int, month: int, day: int) -> int {
+    var y = year
+    if month <= 2 { y -= 1 }
+    var era = y / 400
+    if y < 0 && y % 400 != 0 { era -= 1 }
+    let yoe = y - era * 400
+    var mp = month + 9
+    if month > 2 { mp = month - 3 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return (era * 146097 + doe - 719468) * 86400
+}
+
+# The one element that data holds; an error if anything follows it.
+pub fn read(data: bytes) -> Result<Element, str> {
+    var r = Reader.new(data)
+    let e = r.next()?
+    let _ = r.finish()?
+    return Ok(e)
+}

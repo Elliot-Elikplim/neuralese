@@ -1,0 +1,32 @@
+# A two-layer network that trains itself with its own backward pass.
+# Same program as ../nlz/programs/mlp_train.nlz.json, written in Neuralese.
+
+word softmax(x) -> y {
+    e = exp(x - maxr(x, axis=-1, keep=true))
+    y = e / sum(e, axis=-1, keep=true)
+}
+
+word sgd(w, g, lr) -> w2 {
+    w2 = w - g * lr
+}
+
+word cross_entropy(p, y, n) -> loss {
+    loss = -sum(sum(y * log(p), axis=-1), axis=0) / n
+}
+
+main(X: [32, 4], Y: [32, 3], W1: [4, 16], W2: [16, 3], lr: [], steps: []) -> (W1, W2, loss) {
+    n = shape(X, axis=0)
+    loss = 0
+    loop steps carry (W1, W2, loss) {
+        hp = X @ W1
+        h = relu(hp)
+        p = softmax(h @ W2)
+        loss = cross_entropy(p, Y, n)
+        dz = (p - Y) / n
+        gW2 = transpose(h) @ dz
+        dhp = (dz @ transpose(W2)) * (hp > 0)
+        gW1 = transpose(X) @ dhp
+        W1 = sgd(W1, gW1, lr)
+        W2 = sgd(W2, gW2, lr)
+    }
+}

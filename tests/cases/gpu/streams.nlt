@@ -1,0 +1,409 @@
+# Moved from tests/gpu/test_streams.py. Format: tests/runner/README.md.
+=== test_stream_and_graph_errors[let g = gpu.capture(gpu.default_stream("cuda"), fn() { })-not the default stream]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let g = gpu.capture(gpu.default_stream("cuda"), fn() { })
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+not the default stream
+=== test_stream_and_graph_errors[let s = gpu.stream("cuda:5")-there is no cuda:5; this machine has 1 GPU]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let s = gpu.stream("cuda:5")
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+there is no cuda:5; this machine has 1 GPU
+=== test_stream_and_graph_errors[let s = gpu.stream("cpu")-"cpu" is not a GPU: use "cuda" or "cuda:N"]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let s = gpu.stream("cpu")
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+"cpu" is not a GPU: use "cuda" or "cuda:N"
+=== test_stream_and_graph_errors[let e = gpu.event("cuda")\n    gpu.default_stream("cuda").wait(e)-s.wait: event 1 was never recorded]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let e = gpu.event("cuda")
+    gpu.default_stream("cuda").wait(e)
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+s.wait: event 1 was never recorded
+=== test_stream_and_graph_errors[let e = gpu.event("cuda")\n    print(e.ms_since(e))-e.ms_since: both events must be recorded first]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let e = gpu.event("cuda")
+    print(e.ms_since(e))
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+e.ms_since: both events must be recorded first
+=== test_stream_and_graph_errors[let g = gpu.capture(gpu.stream("cuda"), fn() { })\n    g.release()\n    g.replay()-g.replay: graph 1 was released or never made]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let g = gpu.capture(gpu.stream("cuda"), fn() { })
+    g.release()
+    g.replay()
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+g.replay: graph 1 was released or never made
+=== test_stream_and_graph_errors[let z: Tensor<f32> = Tensor.ones([3])\n    gpu.copy_f32(x, z)-gpu.copy: shape [3] cannot be copied into shape [4]]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let z: Tensor<f32> = Tensor.ones([3])
+    gpu.copy_f32(x, z)
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+gpu.copy: shape [3] cannot be copied into shape [4]
+=== test_stream_and_graph_errors[gpu.copy_f32(Tensor.ones([4]), x)-gpu.copy: the tensor copied into must be on a GPU]
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    gpu.copy_f32(Tensor.ones([4]), x)
+    print("after")
+}
+--- code
+101
+--- out-not
+after
+--- err-has
+gpu.copy: the tensor copied into must be on a GPU
+=== test_work_for_another_gpu_while_recording
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let x1: Tensor<f32> = Tensor.arange(4).f32().to("cuda:1")
+    let y1: Tensor<f32> = Tensor.ones([4]).to("cuda:1")
+    let g = gpu.capture(gpu.stream("cuda:0"), fn() { saxpy.launch(1, 4, 1.0, x1, y1) })
+}
+--- env
+FAKE_CUDA_DEVICES=2
+--- code
+101
+--- err-has
+launching kernel saxpy on cuda:1 while a graph records on cuda:0; a graph holds work for one GPU
+=== test_a_stream_of_another_gpu
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let s1 = gpu.stream("cuda:1")
+    let g = gpu.capture(gpu.stream("cuda:0"), fn() { saxpy.launch(1, 4, 1.0, x, y) })
+    g.replay_on(s1)
+}
+--- env
+FAKE_CUDA_DEVICES=2
+--- code
+101
+--- err-has
+g.replay: stream 1 is on cuda:1, not cuda:0
+=== test_work_goes_on_the_current_stream
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    let s = gpu.stream("cuda")
+    print(s.device(), s.id, gpu.current_stream("cuda").id)
+    gpu.on(s, fn() {
+        print(gpu.current_stream("cuda").id)
+        saxpy.launch(1, 4, 2.0, x, y)
+    })
+    print(gpu.current_stream("cuda").id, gpu.default_stream("cuda:0").id)
+    print(y.to("cpu").to_list())
+}
+--- env
+FAKE_CUDA_LOG=1
+--- out
+cuda:0 1 0
+1
+0 0
+[1.0, 3.0, 5.0, 7.0]
+--- code
+0
+--- err-has
+launch nlsk_saxpy grid 1 1 1 block 4 1 1 stream 1
+=== test_an_event_orders_two_streams
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let a = gpu.stream("cuda")
+    let b = gpu.stream("cuda")
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    let z: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    gpu.on(a, fn() { saxpy.launch(1, 4, 1.0, x, y) })
+    let e = gpu.event("cuda")
+    a.record(e)
+    b.wait(e)
+
+    gpu.on(b, fn() { saxpy.launch(1, 4, 1.0, y, z) })
+    b.sync()
+    print(z.to("cpu").to_list())
+}
+--- out
+[0.0, 1.0, 2.0, 3.0]
+--- code
+0
+=== test_without_the_event_the_second_stream_reads_too_early
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let a = gpu.stream("cuda")
+    let b = gpu.stream("cuda")
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    let z: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    gpu.on(a, fn() { saxpy.launch(1, 4, 1.0, x, y) })
+
+    gpu.on(b, fn() { saxpy.launch(1, 4, 1.0, y, z) })
+    b.sync()
+    print(z.to("cpu").to_list())
+}
+--- out
+[0.0, 0.0, 0.0, 0.0]
+--- code
+0
+=== test_events_done_sync_and_time
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(4).f32().to("cuda")
+    let y: Tensor<f32> = Tensor.ones([4]).to("cuda")
+    saxpy.launch(1, 4, 0.0, x, y)
+    let s = gpu.stream("cuda")
+    let e0 = gpu.event("cuda")
+    let e1 = gpu.event("cuda")
+    print(e1.done())
+    s.record(e0)
+    gpu.on(s, fn() {
+        saxpy.launch(1, 4, 1.0, x, y)
+        saxpy.launch(1, 4, 1.0, x, y)
+    })
+    s.record(e1)
+    print(e1.done())
+    e1.sync()
+    print(e1.done())
+    print(e1.ms_since(e0))
+    s.sync()
+    print(y.to("cpu").to_list())
+}
+--- out
+true
+false
+true
+1.5
+[1.0, 3.0, 5.0, 7.0]
+--- code
+0
+=== test_stream_sync_reports_a_failed_check
+fake: cuda
+--- src run
+import std.gpu
+
+@kernel
+fn boom(x: Tensor<f32>, i: int) {
+    x[i] = 1.0
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    let s = gpu.stream("cuda")
+    gpu.on(s, fn() { boom.launch(1, 1, x, 7) })
+    print("sent")
+    s.sync()
+    print("not reached")
+}
+--- out
+sent
+--- code
+101
+--- err-has
+panic at line 5: index 7 is out of range for x of 4 elements (in kernel boom)
+=== test_zeros_like
+fake: cuda
+--- src run
+import std.gpu
+
+fn main() {
+    let c: Tensor<f64> = Tensor.ones([2, 3]).f64()
+    print(gpu.zeros_like_f64(c).to_list())
+    let g = gpu.zeros_like_f32(Tensor.ones([3]).to("cuda"))
+    print(g.device(), g.to("cpu").to_list())
+}
+--- out
+[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+cuda:0 [0.0, 0.0, 0.0]
+--- code
+0

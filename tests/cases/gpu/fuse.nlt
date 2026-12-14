@@ -1,0 +1,1046 @@
+# Moved from tests/gpu/test_fuse.py: each program's expected output is what it printed under pytest, where the CPU's own
+# operations and the generated kernels (NLS_FUSE_CPU=1) were checked against each other.
+# Format: tests/runner/README.md.
+=== test_nan_inf_and_signed_zero[f32]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([4], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([4], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+    print((nan).to_list())
+    print((nan.maximum(1.0)).to_list())
+    print((nan.minimum(1.0)).to_list())
+    print((nan.relu()).to_list())
+    print((nan.clamp(-1.0, 1.0)).to_list())
+    print((nan.abs()).to_list())
+    print((nan * 0.0).to_list())
+    print((-nan).to_list())
+    print((nan / nan).to_list())
+    print((nan.sqrt()).to_list())
+    print((1.0 / nan).to_list())
+}
+--- out
+[nan, inf, -inf, 0.0, -0.0, 2.0, -3.0]
+[nan, inf, 1.0, 1.0, 1.0, 2.0, 1.0]
+[nan, 1.0, -inf, 0.0, -0.0, 1.0, -3.0]
+[nan, inf, 0.0, 0.0, 0.0, 2.0, 0.0]
+[nan, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]
+[nan, inf, inf, 0.0, 0.0, 2.0, 3.0]
+[nan, nan, nan, 0.0, -0.0, 0.0, -0.0]
+[nan, -inf, inf, -0.0, 0.0, -2.0, 3.0]
+[nan, nan, nan, nan, nan, 1.0, 1.0]
+[nan, inf, nan, 0.0, -0.0, 1.4142135381698608, nan]
+[nan, 0.0, -0.0, inf, -inf, 0.5, -0.3333333432674408]
+--- code
+0
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([4], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([4], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+    print((nan).to_list())
+    print((nan.maximum(1.0)).to_list())
+    print((nan.minimum(1.0)).to_list())
+    print((nan.relu()).to_list())
+    print((nan.clamp(-1.0, 1.0)).to_list())
+    print((nan.abs()).to_list())
+    print((nan * 0.0).to_list())
+    print((-nan).to_list())
+    print((nan / nan).to_list())
+    print((nan.sqrt()).to_list())
+    print((1.0 / nan).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+[nan, inf, -inf, 0.0, -0.0, 2.0, -3.0]
+[nan, inf, 1.0, 1.0, 1.0, 2.0, 1.0]
+[nan, 1.0, -inf, 0.0, -0.0, 1.0, -3.0]
+[nan, inf, 0.0, 0.0, 0.0, 2.0, 0.0]
+[nan, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]
+[nan, inf, inf, 0.0, 0.0, 2.0, 3.0]
+[nan, nan, nan, 0.0, -0.0, 0.0, -0.0]
+[nan, -inf, inf, -0.0, 0.0, -2.0, 3.0]
+[nan, nan, nan, nan, nan, 1.0, 1.0]
+[nan, inf, nan, 0.0, -0.0, 1.4142135381698608, nan]
+[nan, 0.0, -0.0, inf, -inf, 0.5, -0.3333333432674408]
+--- code
+0
+=== test_nan_inf_and_signed_zero[f64]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f64> = (Tensor.rand([4], 11).f64() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f64> = (Tensor.rand([4], 12).f64() - 0.5) * 6.0
+    let top: Tensor<f64> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f64()
+    let nan: Tensor<f64> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f64()  # nan, inf, -inf, 0, -0, ...
+    print((nan).to_list())
+    print((nan.maximum(1.0)).to_list())
+    print((nan.minimum(1.0)).to_list())
+    print((nan.relu()).to_list())
+    print((nan.clamp(-1.0, 1.0)).to_list())
+    print((nan.abs()).to_list())
+    print((nan * 0.0).to_list())
+    print((-nan).to_list())
+    print((nan / nan).to_list())
+    print((nan.sqrt()).to_list())
+    print((1.0 / nan).to_list())
+}
+--- out
+[nan, inf, -inf, 0.0, -0.0, 2.0, -3.0]
+[nan, inf, 1.0, 1.0, 1.0, 2.0, 1.0]
+[nan, 1.0, -inf, 0.0, -0.0, 1.0, -3.0]
+[nan, inf, 0.0, 0.0, 0.0, 2.0, 0.0]
+[nan, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]
+[nan, inf, inf, 0.0, 0.0, 2.0, 3.0]
+[nan, nan, nan, 0.0, -0.0, 0.0, -0.0]
+[nan, -inf, inf, -0.0, 0.0, -2.0, 3.0]
+[nan, nan, nan, nan, nan, 1.0, 1.0]
+[nan, inf, nan, 0.0, -0.0, 1.4142135623730951, nan]
+[nan, 0.0, -0.0, inf, -inf, 0.5, -0.3333333333333333]
+--- code
+0
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f64> = (Tensor.rand([4], 11).f64() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f64> = (Tensor.rand([4], 12).f64() - 0.5) * 6.0
+    let top: Tensor<f64> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f64()
+    let nan: Tensor<f64> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f64()  # nan, inf, -inf, 0, -0, ...
+    print((nan).to_list())
+    print((nan.maximum(1.0)).to_list())
+    print((nan.minimum(1.0)).to_list())
+    print((nan.relu()).to_list())
+    print((nan.clamp(-1.0, 1.0)).to_list())
+    print((nan.abs()).to_list())
+    print((nan * 0.0).to_list())
+    print((-nan).to_list())
+    print((nan / nan).to_list())
+    print((nan.sqrt()).to_list())
+    print((1.0 / nan).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+[nan, inf, -inf, 0.0, -0.0, 2.0, -3.0]
+[nan, inf, 1.0, 1.0, 1.0, 2.0, 1.0]
+[nan, 1.0, -inf, 0.0, -0.0, 1.0, -3.0]
+[nan, inf, 0.0, 0.0, 0.0, 2.0, 0.0]
+[nan, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]
+[nan, inf, inf, 0.0, 0.0, 2.0, 3.0]
+[nan, nan, nan, 0.0, -0.0, 0.0, -0.0]
+[nan, -inf, inf, -0.0, 0.0, -2.0, 3.0]
+[nan, nan, nan, nan, nan, 1.0, 1.0]
+[nan, inf, nan, 0.0, -0.0, 1.4142135623730951, nan]
+[nan, 0.0, -0.0, inf, -inf, 0.5, -0.3333333333333333]
+--- code
+0
+=== test_broadcasting_views_and_shapes
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([77], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([77], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+
+    let m: Tensor<f32> = x.reshape([11, 7])
+    let row: Tensor<f32> = y.reshape([11, 7]).slice(0, 0, 1)
+    let col: Tensor<f32> = y.reshape([11, 7]).slice(1, 2, 3)
+    let t: Tensor<f32> = m.transpose(0, 1)
+    print((m * row + col).to_list())
+    print((m - col * 2.0).maximum(row).shape())
+    print((t + 1.0).relu().to_list())
+    print((t * t.relu() - 0.5).to_list())
+    let cube: Tensor<f32> = Tensor.arange(2 * 3 * 4 * 5 * 6).f32().reshape([2, 3, 4, 5, 6])
+    let side: Tensor<f32> = Tensor.arange(4 * 1 * 6).f32().reshape([4, 1, 6])
+    print((cube + side * 0.5).sum())
+    let e: Tensor<f32> = Tensor.zeros([0, 3])
+    print((e + 1.0).shape())
+    print((e * row.slice(1, 0, 3)).shape())
+}
+--- out
+[5.549653053283691, -5.332557201385498, -3.665292739868164, 0.899907112121582, 7.696605682373047, 5.090576648712158, 2.5469393730163574, -4.573685169219971, 3.587937355041504, -5.291399002075195, -10.278504371643066, 3.195725440979004, -3.8206677436828613, -4.968423366546631, 2.961934804916382, 7.829351902008057, -9.783862113952637, -9.144746780395508, 5.392010688781738, -5.407276153564453, -3.0230889320373535, -3.6133008003234863, -6.80133056640625, 8.200047492980957, 10.007988929748535, 0.05602216720581055, 3.002560615539551, -6.220159530639648, -2.165508270263672, 6.557872295379639, 6.447427272796631, 10.837494850158691, -2.496494770050049, 5.945359230041504, -2.4337801933288574, 5.1894426345825195, -4.972083568572998, 9.333210945129395, -3.801886796951294, -2.220078229904175, -2.395911455154419, 3.5632803440093994, -2.7791554927825928, -7.2332844734191895, 6.003496170043945, -0.5255122184753418, -0.9311118125915527, -5.909121513366699, 3.2037315368652344, 2.6131229400634766, 1.0426526069641113, 2.985079288482666, 3.2878060340881348, -1.5271258354187012, -3.4427905082702637, 0.4372760057449341, -2.4728732109069824, 2.534139633178711, -11.82690715789795, -14.047686576843262, -5.563665390014648, 1.340761423110962, -4.070041656494141, -1.1856718063354492, -7.959965705871582, -0.9160694479942322, 2.73555064201355, -6.17866325378418, -3.393343210220337, 1.210160255432129, -2.9688515663146973, 2.8814663887023926, 2.2934885025024414, -0.9693748950958252, 3.081037998199463, 1.4482909440994263, -6.2050700187683105]
+[11, 7]
+[0.0, 5.9576096534729, 0.0, 1.669988989830017, 4.748772621154785, 0.0, 1.0007838010787964, 0.0, 2.2570018768310547, 1.0079834461212158, 4.400323867797852, 0.0, 2.320018768310547, 4.380759239196777, 0.0, 3.365870952606201, 0.0, 0.0, 2.191148281097412, 2.909181594848633, 0.0, 2.04066801071167, 0.0, 0.0, 0.0, 5.6621551513671875, 2.816920757293701, 5.083495616912842, 4.707430839538574, 2.7582857608795166, 0.0, 1.1099449396133423, 1.5714833736419678, 0.43774938583374023, 0.0, 0.0, 5.9194231033325195, 4.327987194061279, 0.0, 1.8623510599136353, 2.710184097290039, 0.0, 2.4975333213806152, 0.2691582441329956, 0.0, 0.0, 0.0, 0.0, 4.6121344566345215, 2.4640636444091797, 0.0, 1.270410180091858, 4.530797958374023, 4.893904685974121, 0.0, 0.0, 4.5128374099731445, 5.921422958374023, 0.0, 0.0, 2.4607410430908203, 3.2237701416015625, 2.607374668121338, 0.0, 2.5745675563812256, 0.6388483047485352, 1.1243317127227783, 0.0, 0.0, 0.0, 0.0, 3.722111940383911, 5.172508716583252, 2.1278975009918213, 0.0, 2.6647214889526367, 0.0]
+[-0.5, 24.07789421081543, -0.5, -0.0511147677898407, 13.553296089172363, -0.5, -0.49999937415122986, -0.5, 1.080053448677063, -0.4999362528324127, 11.062202453613281, -0.5, 1.2424495220184326, 10.929533004760742, -0.5, 5.097345352172852, -0.5, -0.5, 0.9188339710235596, 3.1449739933013916, -0.5, 0.5829896926879883, -0.5, -0.5, -0.5, 21.23569107055664, 2.8012006282806396, 16.174936294555664, 13.245043754577637, 2.5915687084198, -0.5, -0.487912118434906, -0.17340674996376038, -0.5, -0.5, -0.5, 23.70072364807129, 10.575498580932617, -0.5, 0.24364936351776123, 2.424730062484741, -0.5, 1.7426061630249023, -0.5, -0.5, -0.5, -0.5, -0.5, 12.547514915466309, 1.643481969833374, -0.5, -0.42687833309173584, 11.966534614562988, 14.662493705749512, -0.5, -0.5, 11.84002685546875, 23.72040367126465, -0.5, -0.5, 1.6337647438049316, 4.445153713226318, 2.083652973175049, -0.5, 1.9792630672454834, -0.5, -0.4845416247844696, -0.5, -0.5, -0.5, -0.5, 6.90989351272583, 16.909828186035156, 0.7721527814865112, -0.5, 2.2712972164154053, -0.5]
+262980.0
+[0, 3]
+[0, 3]
+--- code
+0
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([77], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([77], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+
+    let m: Tensor<f32> = x.reshape([11, 7])
+    let row: Tensor<f32> = y.reshape([11, 7]).slice(0, 0, 1)
+    let col: Tensor<f32> = y.reshape([11, 7]).slice(1, 2, 3)
+    let t: Tensor<f32> = m.transpose(0, 1)
+    print((m * row + col).to_list())
+    print((m - col * 2.0).maximum(row).shape())
+    print((t + 1.0).relu().to_list())
+    print((t * t.relu() - 0.5).to_list())
+    let cube: Tensor<f32> = Tensor.arange(2 * 3 * 4 * 5 * 6).f32().reshape([2, 3, 4, 5, 6])
+    let side: Tensor<f32> = Tensor.arange(4 * 1 * 6).f32().reshape([4, 1, 6])
+    print((cube + side * 0.5).sum())
+    let e: Tensor<f32> = Tensor.zeros([0, 3])
+    print((e + 1.0).shape())
+    print((e * row.slice(1, 0, 3)).shape())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+[5.549653053283691, -5.332557201385498, -3.665292739868164, 0.899907112121582, 7.696605682373047, 5.090576648712158, 2.5469393730163574, -4.573685169219971, 3.587937355041504, -5.291399002075195, -10.278504371643066, 3.195725440979004, -3.8206677436828613, -4.968423366546631, 2.961934804916382, 7.829351902008057, -9.783862113952637, -9.144746780395508, 5.392010688781738, -5.407276153564453, -3.0230889320373535, -3.6133008003234863, -6.80133056640625, 8.200047492980957, 10.007988929748535, 0.05602216720581055, 3.002560615539551, -6.220159530639648, -2.165508270263672, 6.557872295379639, 6.447427272796631, 10.837494850158691, -2.496494770050049, 5.945359230041504, -2.4337801933288574, 5.1894426345825195, -4.972083568572998, 9.333210945129395, -3.801886796951294, -2.220078229904175, -2.395911455154419, 3.5632803440093994, -2.7791554927825928, -7.2332844734191895, 6.003496170043945, -0.5255122184753418, -0.9311118125915527, -5.909121513366699, 3.2037315368652344, 2.6131229400634766, 1.0426526069641113, 2.985079288482666, 3.2878060340881348, -1.5271258354187012, -3.4427905082702637, 0.4372760057449341, -2.4728732109069824, 2.534139633178711, -11.82690715789795, -14.047686576843262, -5.563665390014648, 1.340761423110962, -4.070041656494141, -1.1856718063354492, -7.959965705871582, -0.9160694479942322, 2.73555064201355, -6.17866325378418, -3.393343210220337, 1.210160255432129, -2.9688515663146973, 2.8814663887023926, 2.2934885025024414, -0.9693748950958252, 3.081037998199463, 1.4482909440994263, -6.2050700187683105]
+[11, 7]
+[0.0, 5.9576096534729, 0.0, 1.669988989830017, 4.748772621154785, 0.0, 1.0007838010787964, 0.0, 2.2570018768310547, 1.0079834461212158, 4.400323867797852, 0.0, 2.320018768310547, 4.380759239196777, 0.0, 3.365870952606201, 0.0, 0.0, 2.191148281097412, 2.909181594848633, 0.0, 2.04066801071167, 0.0, 0.0, 0.0, 5.6621551513671875, 2.816920757293701, 5.083495616912842, 4.707430839538574, 2.7582857608795166, 0.0, 1.1099449396133423, 1.5714833736419678, 0.43774938583374023, 0.0, 0.0, 5.9194231033325195, 4.327987194061279, 0.0, 1.8623510599136353, 2.710184097290039, 0.0, 2.4975333213806152, 0.2691582441329956, 0.0, 0.0, 0.0, 0.0, 4.6121344566345215, 2.4640636444091797, 0.0, 1.270410180091858, 4.530797958374023, 4.893904685974121, 0.0, 0.0, 4.5128374099731445, 5.921422958374023, 0.0, 0.0, 2.4607410430908203, 3.2237701416015625, 2.607374668121338, 0.0, 2.5745675563812256, 0.6388483047485352, 1.1243317127227783, 0.0, 0.0, 0.0, 0.0, 3.722111940383911, 5.172508716583252, 2.1278975009918213, 0.0, 2.6647214889526367, 0.0]
+[-0.5, 24.07789421081543, -0.5, -0.0511147677898407, 13.553296089172363, -0.5, -0.49999937415122986, -0.5, 1.080053448677063, -0.4999362528324127, 11.062202453613281, -0.5, 1.2424495220184326, 10.929533004760742, -0.5, 5.097345352172852, -0.5, -0.5, 0.9188339710235596, 3.1449739933013916, -0.5, 0.5829896926879883, -0.5, -0.5, -0.5, 21.23569107055664, 2.8012006282806396, 16.174936294555664, 13.245043754577637, 2.5915687084198, -0.5, -0.487912118434906, -0.17340674996376038, -0.5, -0.5, -0.5, 23.70072364807129, 10.575498580932617, -0.5, 0.24364936351776123, 2.424730062484741, -0.5, 1.7426061630249023, -0.5, -0.5, -0.5, -0.5, -0.5, 12.547514915466309, 1.643481969833374, -0.5, -0.42687833309173584, 11.966534614562988, 14.662493705749512, -0.5, -0.5, 11.84002685546875, 23.72040367126465, -0.5, -0.5, 1.6337647438049316, 4.445153713226318, 2.083652973175049, -0.5, 1.9792630672454834, -0.5, -0.4845416247844696, -0.5, -0.5, -0.5, -0.5, 6.90989351272583, 16.909828186035156, 0.7721527814865112, -0.5, 2.2712972164154053, -0.5]
+262980.0
+[0, 3]
+[0, 3]
+--- code
+0
+=== test_shape_errors_name_the_operation_and_line
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([6], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([6], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+    let a: Tensor<f32> = x.reshape([2, 3])
+    let b: Tensor<f32> = y.reshape([3, 2])
+    print((a + 1.0) * b)
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 10: cannot multiply tensors of shapes [2, 3] and [3, 2]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f32> = (Tensor.rand([6], 11).f32() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f32> = (Tensor.rand([6], 12).f32() - 0.5) * 6.0
+    let top: Tensor<f32> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f32()
+    let nan: Tensor<f32> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f32()  # nan, inf, -inf, 0, -0, ...
+    let a: Tensor<f32> = x.reshape([2, 3])
+    let b: Tensor<f32> = y.reshape([3, 2])
+    print((a + 1.0) * b)
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 10: cannot multiply tensors of shapes [2, 3] and [3, 2]
+=== test_clamp_bounds_checked
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f64> = (Tensor.rand([3], 11).f64() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f64> = (Tensor.rand([3], 12).f64() - 0.5) * 6.0
+    let top: Tensor<f64> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f64()
+    let nan: Tensor<f64> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f64()  # nan, inf, -inf, 0, -0, ...
+    print((x + 1.0).clamp(2.0, 1.0))
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 8: clamp needs lo <= hi
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<f64> = (Tensor.rand([3], 11).f64() - 0.5) * 10.0  # exact operations, so the same bits both ways
+    let y: Tensor<f64> = (Tensor.rand([3], 12).f64() - 0.5) * 6.0
+    let top: Tensor<f64> = Tensor.from([0.0, 1.0, -1.0, 0.0, -0.0, 2.0, -3.0]).f64()
+    let nan: Tensor<f64> = top / Tensor.from([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).f64()  # nan, inf, -inf, 0, -0, ...
+    print((x + 1.0).clamp(2.0, 1.0))
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 8: clamp needs lo <= hi
+=== test_operands_evaluated_once_in_order
+--- src run
+
+fn noisy(t: Tensor<f32>, s: str) -> Tensor<f32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    let x: Tensor<f32> = Tensor.arange(5).f32()
+    print((noisy(x, "a") + noisy(x, "b") * 2.0 - noisy(x, "c").relu()).to_list())
+}
+--- out
+a
+b
+c
+[0.0, 2.0, 4.0, 6.0, 8.0]
+--- code
+0
+--- src run
+
+fn noisy(t: Tensor<f32>, s: str) -> Tensor<f32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    let x: Tensor<f32> = Tensor.arange(5).f32()
+    print((noisy(x, "a") + noisy(x, "b") * 2.0 - noisy(x, "c").relu()).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+a
+b
+c
+[0.0, 2.0, 4.0, 6.0, 8.0]
+--- code
+0
+=== test_integer_checks_match_the_cpu[i64-w * 4611686018427387904-integer overflow in tensor *]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((w * 4611686018427387904).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor *
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((w * 4611686018427387904).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor *
+=== test_integer_checks_match_the_cpu[i64-(w + 9223372036854775807) * 1-integer overflow in tensor +]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w + 9223372036854775807) * 1).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor +
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w + 9223372036854775807) * 1).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor +
+=== test_integer_checks_match_the_cpu[i64-(w * 0 - 9223372036854775807 - 1) - 1-integer overflow in tensor -]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1) - 1).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor -
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1) - 1).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor -
+=== test_integer_checks_match_the_cpu[i64-(w * 0 - 9223372036854775807 - 1) / -1-integer overflow in tensor /]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1) / -1).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor /
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1) / -1).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor /
+=== test_integer_checks_match_the_cpu[i64--(w * 0 - 9223372036854775807 - 1)-integer overflow in a tensor]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((-(w * 0 - 9223372036854775807 - 1)).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in a tensor
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((-(w * 0 - 9223372036854775807 - 1)).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in a tensor
+=== test_integer_checks_match_the_cpu[i64-(w * 0 - 9223372036854775807 - 1).abs()-integer overflow in a tensor]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1).abs()).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in a tensor
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print(((w * 0 - 9223372036854775807 - 1).abs()).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in a tensor
+=== test_integer_checks_match_the_cpu[i64-w / (y - y)-division by zero in a tensor]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((w / (y - y)).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: division by zero in a tensor
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i64> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i64()
+    let y: Tensor<i64> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i64()
+    let w: Tensor<i64> = x.abs() + 1
+    print((w / (y - y)).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: division by zero in a tensor
+=== test_integer_checks_match_the_cpu[i32-w * 2147483647 + 1-integer overflow in tensor *]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w * 2147483647 + 1).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor *
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w * 2147483647 + 1).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor *
+=== test_integer_checks_match_the_cpu[i32-(w + 2147483000) + 1000-integer overflow in tensor +]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print(((w + 2147483000) + 1000).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor +
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print(((w + 2147483000) + 1000).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: integer overflow in tensor +
+=== test_integer_checks_match_the_cpu[i32-w / (y * 0)-division by zero in a tensor]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w / (y * 0)).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: division by zero in a tensor
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w / (y * 0)).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: division by zero in a tensor
+=== test_integer_checks_match_the_cpu[i32-w + 3000000000-3000000000 does not fit in an i32]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w + 3000000000).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: 3000000000 does not fit in an i32
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w + 3000000000).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: 3000000000 does not fit in an i32
+=== test_integer_checks_match_the_cpu[i32-w.clamp(0, 3000000000)-clamp bounds do not fit in an i32]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w.clamp(0, 3000000000)).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: clamp bounds do not fit in an i32
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w.clamp(0, 3000000000)).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: clamp bounds do not fit in an i32
+=== test_integer_checks_match_the_cpu[i32-w.clamp(5, 1)-clamp needs lo <= hi]
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w.clamp(5, 1)).to_list())
+}
+--- out
+--- code
+101
+--- err-has
+panic at line 7: clamp needs lo <= hi
+--- src run
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+
+    let x: Tensor<i32> = ((Tensor.rand([5], 11) - 0.5) * 2000.0).i32()
+    let y: Tensor<i32> = ((Tensor.rand([5], 12) - 0.5) * 600.0).i32()
+    let w: Tensor<i32> = x.abs() + 1
+    print((w.clamp(5, 1)).to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+--- code
+101
+--- err-has
+panic at line 7: clamp needs lo <= hi
+=== test_update_operators[f32]
+--- src run
+
+struct Box { t: Tensor<f32> }
+
+fn noisy(t: Tensor<f32>, s: str) -> Tensor<f32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<f32> = Tensor.arange(3).f32()
+    let b: Tensor<f32> = Tensor.arange(6).f32().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).f32() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).f32(), Tensor.ones([3]).f32()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- out
+value read first
+field
+[0.0, 7.5, 15.0, 13.5, 21.0, 28.5]
+[0.0, 1.0, 2.0]
+[5.0, 6.0, 7.0]
+[0.5, 0.5, 0.5]
+[0.5, 0.5, 0.5]
+--- code
+0
+--- src run
+
+struct Box { t: Tensor<f32> }
+
+fn noisy(t: Tensor<f32>, s: str) -> Tensor<f32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<f32> = Tensor.arange(3).f32()
+    let b: Tensor<f32> = Tensor.arange(6).f32().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).f32() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).f32(), Tensor.ones([3]).f32()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+value read first
+field
+[0.0, 7.5, 15.0, 13.5, 21.0, 28.5]
+[0.0, 1.0, 2.0]
+[5.0, 6.0, 7.0]
+[0.5, 0.5, 0.5]
+[0.5, 0.5, 0.5]
+--- code
+0
+=== test_update_operators[f64]
+--- src run
+
+struct Box { t: Tensor<f64> }
+
+fn noisy(t: Tensor<f64>, s: str) -> Tensor<f64> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<f64> = Tensor.arange(3).f64()
+    let b: Tensor<f64> = Tensor.arange(6).f64().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).f64() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).f64(), Tensor.ones([3]).f64()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- out
+value read first
+field
+[0.0, 7.5, 15.0, 13.5, 21.0, 28.5]
+[0.0, 1.0, 2.0]
+[5.0, 6.0, 7.0]
+[0.5, 0.5, 0.5]
+[0.5, 0.5, 0.5]
+--- code
+0
+--- src run
+
+struct Box { t: Tensor<f64> }
+
+fn noisy(t: Tensor<f64>, s: str) -> Tensor<f64> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<f64> = Tensor.arange(3).f64()
+    let b: Tensor<f64> = Tensor.arange(6).f64().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).f64() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).f64(), Tensor.ones([3]).f64()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+value read first
+field
+[0.0, 7.5, 15.0, 13.5, 21.0, 28.5]
+[0.0, 1.0, 2.0]
+[5.0, 6.0, 7.0]
+[0.5, 0.5, 0.5]
+[0.5, 0.5, 0.5]
+--- code
+0
+=== test_update_operators[i32]
+--- src run
+
+struct Box { t: Tensor<i32> }
+
+fn noisy(t: Tensor<i32>, s: str) -> Tensor<i32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<i32> = Tensor.arange(3).i32()
+    let b: Tensor<i32> = Tensor.arange(6).i32().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).i32() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).i32(), Tensor.ones([3]).i32()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- out
+value read first
+field
+[0, 9, 15, 15, 21, 30]
+[0, 1, 2]
+[5, 6, 7]
+[0, 0, 0]
+[0, 0, 0]
+--- code
+0
+--- src run
+
+struct Box { t: Tensor<i32> }
+
+fn noisy(t: Tensor<i32>, s: str) -> Tensor<i32> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<i32> = Tensor.arange(3).i32()
+    let b: Tensor<i32> = Tensor.arange(6).i32().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).i32() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).i32(), Tensor.ones([3]).i32()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+value read first
+field
+[0, 9, 15, 15, 21, 30]
+[0, 1, 2]
+[5, 6, 7]
+[0, 0, 0]
+[0, 0, 0]
+--- code
+0
+=== test_update_operators[i64]
+--- src run
+
+struct Box { t: Tensor<i64> }
+
+fn noisy(t: Tensor<i64>, s: str) -> Tensor<i64> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<i64> = Tensor.arange(3).i64()
+    let b: Tensor<i64> = Tensor.arange(6).i64().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).i64() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).i64(), Tensor.ones([3]).i64()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- out
+value read first
+field
+[0, 9, 15, 15, 21, 30]
+[0, 1, 2]
+[5, 6, 7]
+[0, 0, 0]
+[0, 0, 0]
+--- code
+0
+--- src run
+
+struct Box { t: Tensor<i64> }
+
+fn noisy(t: Tensor<i64>, s: str) -> Tensor<i64> {
+    print(s)
+    return t
+}
+
+fn main() {
+    let gpu_mark: Tensor<f32> = Tensor.zeros([1]).to("cpu")
+    var a: Tensor<i64> = Tensor.arange(3).i64()
+    let b: Tensor<i64> = Tensor.arange(6).i64().reshape([2, 3])
+    let keep = a
+    a += b * 2
+    a -= noisy(b, "value read first") / 2
+    a *= 3
+    var box = Box { t: Tensor.ones([3]).i64() }
+    box.t += noisy(b.slice(0, 1, 2), "field") + 1
+    var ts = [Tensor.ones([3]).i64(), Tensor.ones([3]).i64()]
+    ts[1] /= 2
+    ts[0] += ts[1] - 1
+    print(a.to_list())
+    print(keep.to_list())
+    print(box.t.to_list())
+    print(ts[0].to_list())
+    print(ts[1].to_list())
+}
+--- env
+NLS_FUSE_CPU=1
+--- out
+value read first
+field
+[0, 9, 15, 15, 21, 30]
+[0, 1, 2]
+[5, 6, 7]
+[0, 0, 0]
+[0, 0, 0]
+--- code
+0

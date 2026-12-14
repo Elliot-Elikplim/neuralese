@@ -1,0 +1,40 @@
+# One epoch (or its first max_batches batches) of std.data's loader over a .nld file or directory, timed.
+#   loader <path> <mmap|pread> <batch> <shuffle 0|1> <workers> <epochs> <max_batches, 0 for all> <shard_shuffle>
+# Prints the time of each epoch in milliseconds, the rows it read, and the sum of column y (the row numbers) so
+# every configuration can be checked to read each row once.
+import std.data
+import std.os
+import std.time
+
+fn main() {
+    let a = os.args()
+    var d = data.open(a[1]).unwrap()
+    if a[2] == "pread" {
+        d.close()
+        d = data.open_read(a[1]).unwrap()
+    }
+    var o = data.options()
+    o.shuffle = int(a[4]) == 1
+    o.seed = 1
+    o.workers = int(a[5])
+    o.shard_shuffle = int(a[8])
+    let bs = int(a[3])
+    let ld = data.loader(d, bs, o).unwrap()
+    var n = ld.batches()
+    let maxb = int(a[7])
+    if maxb > 0 && maxb < n { n = maxb }
+    for epoch in 0..int(a[6]) {
+        let t0 = time.monotonic_ns()
+        ld.start(epoch)
+        var rows = 0
+        var ysum = 0
+        for i in 0..n {
+            let b = ld.batch(i).unwrap()
+            let x = b.f32("x").unwrap()
+            ysum = ysum + b.i64("y").unwrap().sum()
+            rows = rows + x.shape()[0]
+        }
+        print("epoch", epoch, float(time.monotonic_ns() - t0) / 1000000.0, rows, ysum)
+    }
+    ld.close()
+}

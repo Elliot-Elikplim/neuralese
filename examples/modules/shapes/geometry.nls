@@ -1,0 +1,21 @@
+pub struct Point { x: float, y: float }
+pub enum Shape {
+    Circle(Point, float)
+    Rect(Point, Point)
+}
+impl Point {
+    pub fn origin() -> Point { return Point { x: 0.0, y: 0.0 } }
+    pub fn dist(self, o: Point) -> float { return sqrt(sq(self.x - o.x) + sq(self.y - o.y)) }
+    fn secret(self) -> int { return 1 }
+}
+impl Shape {
+    pub fn area(self) -> float {
+        match self {
+            Circle(c, r) => return 3.0 * sq(r)
+            Rect(a, b) => return abs((b.x - a.x) * (b.y - a.y))
+        }
+    }
+}
+fn sq(v: float) -> float { return v * v }
+pub fn unit_circle() -> Shape { return Shape.Circle(Point.origin(), 1.0) }
+pub fn check(v: int) -> int { return 10 / v }

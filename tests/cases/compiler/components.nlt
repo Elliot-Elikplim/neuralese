@@ -1,0 +1,313 @@
+# Moved from tests/compiler/test_components.py. Format: tests/runner/README.md.
+=== test_components_have_no_native_build
+--- src error
+struct Todo { id: int, text: str, done: bool }
+
+component TodoPage(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on mount { draft = "" }
+    on change(todos) { print("changed") }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if left == 0 {
+                <p class="empty">All done</p>
+            } else if left == 1 {
+                <p>One left</p>
+            } else {
+                <p>{left} left</p>
+            }
+            for t in todos {
+                <TodoRow todo={t} on_toggle={fn() => toggle(t.id)} />
+            }
+        </main>
+    }
+}
+
+component TodoRow(todo: Todo, on_toggle: fn()) {
+    view {
+        <label>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+--- error type
+line 3: component TodoPage runs in the browser
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A m={1} /> }\n}-line 5: A has no prop 'm']
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A m={1} /> }
+}
+--- error
+line 5: A has no prop 'm'
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A N={1} /> }\n}-A has no prop 'N' (did you mean n?)]
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A N={1} /> }
+}
+--- error
+A has no prop 'N' (did you mean n?)
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A /> }\n}-line 5: <A> needs the prop 'n']
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A /> }
+}
+--- error
+line 5: <A> needs the prop 'n'
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A n={"x"} /> }\n}-line 5: expected an int, found a str]
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A n={"x"} /> }
+}
+--- error
+line 5: expected an int, found a str
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A n={1}>hi</A> }\n}-A takes no children (add a prop children: View]
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A n={1}>hi</A> }
+}
+--- error
+A takes no children (add a prop children: View
+=== test_component_errors[component A(n: int) {\n    view { <p>{n}</p> }\n}\ncomponent B() {\n    view { <A n={1} on:click={fn() => print(1)} /> }\n}-A is a component: pass]
+--- src error nonl
+component A(n: int) {
+    view { <p>{n}</p> }
+}
+component B() {
+    view { <A n={1} on:click={fn() => print(1)} /> }
+}
+--- error
+A is a component: pass
+=== test_component_errors[component A(n: int) {\n    fn f() { n = 2 }\n    view { <p /> }\n}-line 2: 'n' is a prop and cannot]
+--- src error nonl
+component A(n: int) {
+    fn f() { n = 2 }
+    view { <p /> }
+}
+--- error
+line 2: 'n' is a prop and cannot
+=== test_component_errors[component A() {\n    let k = 3\n    fn f() { k = 4 }\n    view { <p /> }\n}-'k' is worked out from]
+--- src error nonl
+component A() {
+    let k = 3
+    fn f() { k = 4 }
+    view { <p /> }
+}
+--- error
+'k' is worked out from
+=== test_component_errors[component A() {\n    state on = true\n    view { <p>{on}</p> }\n}-not a bool (use if to choose]
+--- src error nonl
+component A() {
+    state on = true
+    view { <p>{on}</p> }
+}
+--- error
+not a bool (use if to choose
+=== test_component_errors[component A() {\n    view { <dvi>x</dvi> }\n}-line 2: unknown element <dvi>]
+--- src error nonl
+component A() {
+    view { <dvi>x</dvi> }
+}
+--- error
+line 2: unknown element <dvi>
+=== test_component_errors[component A() {\n    view { <input>x</input> }\n}-<input> cannot have children]
+--- src error nonl
+component A() {
+    view { <input>x</input> }
+}
+--- error
+<input> cannot have children
+=== test_component_errors[component A() {\n    view { <b on:clik={fn() => print(1)}>x</b> }\n}-unknown event on:clik]
+--- src error nonl
+component A() {
+    view { <b on:clik={fn() => print(1)}>x</b> }
+}
+--- error
+unknown event on:clik
+=== test_component_errors[component A() {\n    view { <b onClick={1}>x</b> }\n}-events are written on:click, not onClick]
+--- src error nonl
+component A() {
+    view { <b onClick={1}>x</b> }
+}
+--- error
+events are written on:click, not onClick
+=== test_component_errors[component A() {\n    view { <b className="x">x</b> }\n}-write class, not className]
+--- src error nonl
+component A() {
+    view { <b className="x">x</b> }
+}
+--- error
+write class, not className
+=== test_component_errors[component A() {\n    view { <b class={1}>x</b> }\n}-class takes a str, not an int]
+--- src error nonl
+component A() {
+    view { <b class={1}>x</b> }
+}
+--- error
+class takes a str, not an int
+=== test_component_errors[component A() {\n    view { <b on:click={1}>x</b> }\n}-on:click takes fn() returning nothing]
+--- src error nonl
+component A() {
+    view { <b on:click={1}>x</b> }
+}
+--- error
+on:click takes fn() returning nothing
+=== test_component_errors[component A() {\n    state s = ""\n    view { <input on:input={fn(v: int) => s = ""} /> }\n}-expected a fn(str), found a fn(int)]
+--- src error nonl
+component A() {
+    state s = ""
+    view { <input on:input={fn(v: int) => s = ""} /> }
+}
+--- error
+expected a fn(str), found a fn(int)
+=== test_component_errors[component A() {\n    view { <Missing /> }\n}-unknown component 'Missing']
+--- src error nonl
+component A() {
+    view { <Missing /> }
+}
+--- error
+unknown component 'Missing'
+=== test_component_errors[struct T { x: int }\ncomponent A() {\n    view { <T /> }\n}-line 3: T is a type, not a component]
+--- src error nonl
+struct T { x: int }
+component A() {
+    view { <T /> }
+}
+--- error
+line 3: T is a type, not a component
+=== test_component_errors[component A() {\n    on change(zz) { }\n    view { <p /> }\n}-on change needs a state or prop name]
+--- src error nonl
+component A() {
+    on change(zz) { }
+    view { <p /> }
+}
+--- error
+on change needs a state or prop name
+=== test_component_errors[component A() {\n    view { <p /> }\n}\ncomponent A() {\n    view { <p /> }\n}-defined twice]
+--- src error nonl
+component A() {
+    view { <p /> }
+}
+component A() {
+    view { <p /> }
+}
+--- error
+defined twice
+=== test_component_errors[component A(children: str) {\n    view { <p /> }\n}-its type is View]
+--- src error nonl
+component A(children: str) {
+    view { <p /> }
+}
+--- error
+its type is View
+=== test_component_errors[component A() {\n    state s = 1\n    state s = 2\n    view { <p /> }\n}-already has a state]
+--- src error nonl
+component A() {
+    state s = 1
+    state s = 2
+    view { <p /> }
+}
+--- error
+already has a state
+=== test_component_errors[component A() {\n    state xs = [1]\n    view { for x in 3 { <p /> } }\n}-needs a list or a range]
+--- src error nonl
+component A() {
+    state xs = [1]
+    view { for x in 3 { <p /> } }
+}
+--- error
+needs a list or a range
+=== test_component_errors[component A() {\n    view {\n        <p>{ <b /> }</p>\n    }\n}-markup cannot go inside { }]
+--- src error nonl
+component A() {
+    view {
+        <p>{ <b /> }</p>
+    }
+}
+--- error
+markup cannot go inside { }
+=== test_component_errors[component A() {\n    view { <p><b></p> }\n}-expected </b> to close <b>]
+--- src error nonl
+component A() {
+    view { <p><b></p> }
+}
+--- error
+expected </b> to close <b>
+=== test_component_errors[component A() {\n    view { <p> }\n}-<p> on line 2 is not closed]
+--- src error nonl
+component A() {
+    view { <p> }
+}
+--- error
+<p> on line 2 is not closed
+=== test_component_errors[component A() {\n    var x = 1\n    view { <p /> }\n}-a component keeps changing values in 'state']
+--- src error nonl
+component A() {
+    var x = 1
+    view { <p /> }
+}
+--- error
+a component keeps changing values in 'state'
+=== test_component_errors[component A() {\n    state x = 1\n}-component A has no view]
+--- src error nonl
+component A() {
+    state x = 1
+}
+--- error
+component A has no view
+=== test_component_errors[component a() {\n    view { <p /> }\n}-a component's name starts with a capital letter]
+--- src error nonl
+component a() {
+    view { <p /> }
+}
+--- error
+a component's name starts with a capital letter
+=== test_component_errors[component A() {\n    view { <b title="a" title="b" /> }\n}-<b> has title twice]
+--- src error nonl
+component A() {
+    view { <b title="a" title="b" /> }
+}
+--- error
+<b> has title twice

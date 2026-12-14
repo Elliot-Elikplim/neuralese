@@ -1,0 +1,249 @@
+# Moved from tests/gpu/test_kernel_features.py. Format: tests/runner/README.md.
+=== test_cpu_barrier_divergence
+--- src run
+
+@kernel
+fn k(y: Tensor<f32>) {
+    let t = thread_id(0)
+    if t == 0 {
+        barrier()
+    } else {
+        barrier()
+    }
+    y[t] = 1.0
+}
+fn main() {
+    let y: Tensor<f32> = Tensor.zeros([4])
+    k.launch(1, 4, y)
+}
+--- code
+101
+--- err-has
+barrier
+(in kernel k)
+=== test_cpu_failed_check_in_device_function
+--- src run
+
+@device
+fn div(a: i32, b: i32) -> i32 { return a / b }
+@kernel
+fn k(y: Tensor<i32>) { y[0] = div(1, i32(thread_id(0))) }
+fn main() {
+    let y: Tensor<i32> = Tensor.zeros([1]).i32()
+    k.launch(1, 2, y)
+}
+--- code
+101
+--- err-has
+panic at line 3: division by zero (in device function div)
+=== test_cpu_shared_index_out_of_range
+--- src run
+
+@kernel
+fn k(y: Tensor<f32>) {
+    let tile: Shared<f32> = shared(4)
+    tile[thread_id(0) + 1] = 1.0
+}
+fn main() {
+    let y: Tensor<f32> = Tensor.zeros([4])
+    k.launch(1, 4, y)
+}
+--- code
+101
+--- err-has
+panic at line 5:
+tile
+(in kernel k)
+=== test_kernel_errors[    if true { let t: Shared<f32> = shared(4) }-declared at the top of the kernel's body]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    if true { let t: Shared<f32> = shared(4) }
+}
+fn main() {}
+--- error
+declared at the top of the kernel's body
+=== test_kernel_errors[    let t: Shared<f32> = shared(13000)-at most 49152 bytes]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let t: Shared<f32> = shared(13000)
+}
+fn main() {}
+--- error
+at most 49152 bytes
+=== test_kernel_errors[    var t: Shared<f32> = shared(4)-declared with let]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    var t: Shared<f32> = shared(4)
+}
+fn main() {}
+--- error
+declared with let
+=== test_kernel_errors[    let t: Shared<f32> = shared(0)-at least one element]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let t: Shared<f32> = shared(0)
+}
+fn main() {}
+--- error
+at least one element
+=== test_kernel_errors[    let n = 4\n    let t: Shared<f32> = shared(n)-a whole number written out]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let n = 4
+    let t: Shared<f32> = shared(n)
+}
+fn main() {}
+--- error
+a whole number written out
+=== test_kernel_errors[    let t: Shared<f32> = shared(4)\n    let u = t-used by its elements]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let t: Shared<f32> = shared(4)
+    let u = t
+}
+fn main() {}
+--- error
+used by its elements
+=== test_kernel_errors[    let b = barrier()-a statement of its own]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let b = barrier()
+}
+fn main() {}
+--- error
+a statement of its own
+=== test_kernel_errors[    barrier(1)-barrier\\(\\) takes nothing]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    barrier(1)
+}
+fn main() {}
+--- error
+barrier() takes nothing
+=== test_kernel_errors[    y[0] = sinh(1.0)-a kernel cannot call sinh]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    y[0] = sinh(1.0)
+}
+fn main() {}
+--- error
+a kernel cannot call sinh
+=== test_kernel_errors[    y[0] = pow(2.0)-pow\\(\\) takes two values]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    y[0] = pow(2.0)
+}
+fn main() {}
+--- error
+pow() takes two values
+=== test_kernel_errors[    let a: i32 = 2\n    y[0] = f32(pow(a, a))-pow\\(\\) needs floats, found i32]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    let a: i32 = 2
+    y[0] = f32(pow(a, a))
+}
+fn main() {}
+--- error
+pow() needs floats, found i32
+=== test_kernel_errors[    y[0] = tanh(true)-tanh\\(\\) needs a number, found bool]
+--- src error
+@kernel
+fn k(y: Tensor<f32>) {
+    y[0] = tanh(true)
+}
+fn main() {}
+--- error
+tanh() needs a number, found bool
+=== test_device_function_errors[@device\nfn f(x: f32) -> f32 { barrier()\n return x }\n-not in @device functions]
+--- src error
+@device
+fn f(x: f32) -> f32 { barrier()
+ return x }
+fn main() {}
+--- error
+not in @device functions
+=== test_device_function_errors[@device\nfn f(x: f32) -> f32 { let t: Shared<f32> = shared(4)\n return x }\n-not in @device functions]
+--- src error
+@device
+fn f(x: f32) -> f32 { let t: Shared<f32> = shared(4)
+ return x }
+fn main() {}
+--- error
+not in @device functions
+=== test_device_function_errors[@device\nfn f(x: f32) -> f32 { if x > 0.0 { return x } }\n-can reach its end without returning]
+--- src error
+@device
+fn f(x: f32) -> f32 { if x > 0.0 { return x } }
+fn main() {}
+--- error
+can reach its end without returning
+=== test_device_function_errors[@device\nfn f(x: f32) { }\n-returns a value]
+--- src error
+@device
+fn f(x: f32) { }
+fn main() {}
+--- error
+returns a value
+=== test_device_function_errors[@device\nfn f(x: f32) -> f32 { return g(x) }\n@device\nfn g(x: f32) -> f32 { return f(x) }\n-cannot call themselves]
+--- src error
+@device
+fn f(x: f32) -> f32 { return g(x) }
+@device
+fn g(x: f32) -> f32 { return f(x) }
+fn main() {}
+--- error
+cannot call themselves
+=== test_device_function_errors[@device\nfn f(x: int) -> int { return x }\nfn h() -> int { return f(1) }\n-is a @device function]
+--- src error
+@device
+fn f(x: int) -> int { return x }
+fn h() -> int { return f(1) }
+fn main() {}
+--- error
+is a @device function
+=== test_cpu_many_blocks_with_barriers
+--- src run
+
+@kernel
+fn sums(x: Tensor<f32>, y: Tensor<f32>, n: int) {
+    let tile: Shared<f32> = shared(128)
+    let t = thread_id(0)
+    var s: f32 = 0.0
+    var j = t
+    while j < n {
+        s += x[block_id(0) * n + j]
+        j += block_dim(0)
+    }
+    tile[t] = s
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { y[block_id(0)] = tile[0] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.ones([64 * 300])
+    let y: Tensor<f32> = Tensor.zeros([64])
+    sums.launch(64, 128, x, y, 300)
+    print(y.min())
+    print(y.max())
+}
+--- out
+300.0
+300.0
+--- code
+0

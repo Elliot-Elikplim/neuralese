@@ -1,0 +1,142 @@
+# std.http's production server, router and https, as programs. The tests that need other processes (Go and OpenSSL
+# peers, signals, worker restarts) are in tests/std/test_http_server.py and tests/std/test_tls_server.py.
+=== test_router_cors_and_hardened_headers
+--- src run
+import std.http
+
+fn show(r: http.Response) {
+    let h = r.headers
+    print(str(r.status) + " " + h.get("access-control-allow-origin", "-") + " " + h.get("access-control-allow-methods", "-")
+          + " " + h.get("vary", "-") + " [" + r.body.trim() + "]")
+}
+
+fn main() {
+    var app = http.router()
+    app.get("/items/:id", fn(r: http.Request, p: {str: str}) => http.text(200, "item " + r.params["id"]))
+    app.delete("/items/:id", fn(r: http.Request, p: {str: str}) => http.text(200, "gone " + p["id"]))
+    app.cors(["https://site.example"])
+    var pre = http.request_for("OPTIONS", "/items/4")
+    pre.headers["origin"] = "https://site.example"
+    pre.headers["access-control-request-method"] = "DELETE"
+    show(app.handle(pre))
+    pre.headers["origin"] = "https://evil.example"
+    show(app.handle(pre))
+    var get = http.request_for("GET", "/items/9?full=1")
+    get.headers["origin"] = "https://site.example"
+    show(app.handle(get))
+    print(get.param("full").unwrap_or("-"))
+    show(app.handle(http.request_for("GET", "/items/9")))
+    show(app.handle(http.request_for("POST", "/items/9")))
+    let h = http.hardened(http.text(200, "x"), true)
+    print(h.headers["x-content-type-options"], h.headers["x-frame-options"], h.headers.has("strict-transport-security"))
+    print(http.hardened(http.text(200, "x"), false).headers.has("strict-transport-security"))
+}
+--- out
+204 https://site.example GET, DELETE, HEAD origin, access-control-request-method, access-control-request-headers []
+403 - - - [origin not allowed]
+200 https://site.example - origin [item 9]
+1
+200 - - - [item 9]
+405 - - - [method not allowed]
+nosniff DENY true
+false
+=== test_https_round_trip_between_serve_tls_and_the_client
+--- file cert.pem
+-----BEGIN CERTIFICATE-----
+MIIBqDCCAU2gAwIBAgIUe135sKd/xgmoPdC12QTDCzR1VVIwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNDAzMDQ0MVoYDzIxMjYxMTIw
+MDMwNDQxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASCsgBdPvdnj1LbPrZYFveEVb911opBk4UaZXRTpKZ8VyjjKr36f4aN
+p+0XGnYV7E59tsF1G+T0KgvkYhaxHk0Go3sweTAdBgNVHQ4EFgQUtluuXsxe3RpV
+/BksIgakBoFu9aQwHwYDVR0jBBgwFoAUtluuXsxe3RpV/BksIgakBoFu9aQwFAYD
+VR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYB
+BQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAO8mL0/xYr2OQplgPrGblhSnSC5u4BV/
+fr1e64+vOJdiAiEAis6UZResSfLDuHi4d4DHuESKNYdb6QTjW5AJodwFzQo=
+-----END CERTIFICATE-----
+--- file key.pem
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYvfAWKzwHt2VITgv
+bsnFE3HLEMLTE4gbLC6KxmpSAMKhRANCAASCsgBdPvdnj1LbPrZYFveEVb911opB
+k4UaZXRTpKZ8VyjjKr36f4aNp+0XGnYV7E59tsF1G+T0KgvkYhaxHk0G
+-----END PRIVATE KEY-----
+--- src run
+import std.http
+import std.net
+import std.os
+import std.tls
+
+fn main() {
+    let probe = net.listen(0).unwrap()
+    let port = probe.port()
+    probe.close()
+    var cfg = http.config()
+    cfg.port = port
+    cfg.access_log = false
+    let tc = tls.server_config_files("$WORK/cert.pem", "$WORK/key.pem").unwrap()
+    var app = http.router()
+    app.get("/hello", fn(r: http.Request, p: {str: str}) => http.text(200, "hello over tls\n"))
+    app.post("/echo", fn(r: http.Request, p: {str: str}) => http.text(201, r.body))
+    let server = task(fn() { let _ = http.serve_tls(cfg, tc, fn(req) => app.handle(req)) })
+    os.sleep_ms(100)                       # the server task opens the port while this one waits
+    let base = "https://localhost:" + str(port)
+    let a = http.get(base + "/hello").unwrap()
+    print(a.status, a.body.trim(), a.headers["connection"])
+    var big = "0123456789"
+    while big.len() < 70000 { big += big }
+    let b = http.post(base + "/echo", "text/plain", big.slice(0, 70000)).unwrap()
+    print(b.status, b.body.len())
+    print(http.get(base + "/missing").unwrap().status)
+    print(http.get("https://127.0.0.1:" + str(port) + "/hello").is_err())
+    exit(0)
+}
+--- env
+SSL_CERT_FILE=$WORK/cert.pem
+--- out
+200 hello over tls close
+201 70000
+404
+true
+=== test_tls_server_config_errors
+--- file cert.pem
+-----BEGIN CERTIFICATE-----
+MIIBqDCCAU2gAwIBAgIUe135sKd/xgmoPdC12QTDCzR1VVIwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNDAzMDQ0MVoYDzIxMjYxMTIw
+MDMwNDQxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASCsgBdPvdnj1LbPrZYFveEVb911opBk4UaZXRTpKZ8VyjjKr36f4aN
+p+0XGnYV7E59tsF1G+T0KgvkYhaxHk0Go3sweTAdBgNVHQ4EFgQUtluuXsxe3RpV
+/BksIgakBoFu9aQwHwYDVR0jBBgwFoAUtluuXsxe3RpV/BksIgakBoFu9aQwFAYD
+VR0RBA0wC4IJbG9jYWxob3N0MAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYB
+BQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAO8mL0/xYr2OQplgPrGblhSnSC5u4BV/
+fr1e64+vOJdiAiEAis6UZResSfLDuHi4d4DHuESKNYdb6QTjW5AJodwFzQo=
+-----END CERTIFICATE-----
+--- file key.pem
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYvfAWKzwHt2VITgv
+bsnFE3HLEMLTE4gbLC6KxmpSAMKhRANCAASCsgBdPvdnj1LbPrZYFveEVb911opB
+k4UaZXRTpKZ8VyjjKr36f4aNp+0XGnYV7E59tsF1G+T0KgvkYhaxHk0G
+-----END PRIVATE KEY-----
+--- file other.pem
+-----BEGIN EC PARAMETERS-----
+BggqhkjOPQMBBw==
+-----END EC PARAMETERS-----
+--- src run
+import std.tls
+
+fn main() {
+    print(tls.server_config_files("$WORK/cert.pem", "$WORK/key.pem").is_ok())
+    for k in ["$WORK/cert.pem", "$WORK/other.pem"] {
+        match tls.server_config_files("$WORK/cert.pem", k) {
+            Ok(_) => print("ok")
+            Err(e) => print(e)
+        }
+    }
+    match tls.server_config_files("$WORK/cert.pem", "$WORK/missing.pem") {
+        Ok(_) => print("ok")
+        Err(e) => print(e.starts_with("tls: "))
+    }
+}
+--- out
+true
+tls: no EC PRIVATE KEY or PRIVATE KEY block in the key file
+tls: no EC PRIVATE KEY or PRIVATE KEY block in the key file
+true

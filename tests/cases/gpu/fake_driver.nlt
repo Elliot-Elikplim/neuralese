@@ -1,0 +1,140 @@
+# The host side of GPU programs (src/neuralese/runtime/nls_gpu.h) against tests/gpu/fake_cuda.c, a stand-in for the
+# driver that keeps "device" memory on the host, so these run on every machine. Moved from tests/gpu/test_gpu.py.
+# Format: tests/runner/README.md.
+=== test_saxpy_matches_cpu
+fake: cuda
+--- src run at=examples/gpu/saxpy.nls
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    if gpu.count() == 0 {
+        print("no GPU: " + gpu.why())
+        return
+    }
+    let d = gpu.device(0).unwrap()
+    print(d.name + ", compute " + d.capability + ", " + str(d.memory / (1 << 20)) + " MiB, driver " + gpu.driver_version())
+
+    let n = 1_000_000
+    let x: Tensor<f32> = Tensor.arange(n).f32() / 1000.0
+    let y: Tensor<f32> = Tensor.full([n], 2.0)
+    let want = x * 3.0 + y
+
+    let xg = x.to("cuda")
+    let yg = y.to("cuda")
+    let threads = 256
+    saxpy.launch((n + threads - 1) / threads, threads, 3.0, xg, yg)
+    let got = yg.to("cpu")
+
+    print("same as the CPU: " + str(got.allclose(want)))
+    print("y[999999] = " + str(got.at(999_999)))
+}
+--- env
+FAKE_CUDA_LOG=1
+--- out
+Fake GPU, compute 12.0, 8192 MiB, driver 12.8
+same as the CPU: true
+y[999999] = 3001.9970703125
+--- err-has
+launch nlsk_saxpy grid 3907 1 1 block 256 1 1
+=== test_no_gpu
+fake: cuda
+--- src run
+import std.gpu
+
+fn main() {
+    if gpu.count() == 0 {
+        print("no GPU: " + gpu.why())
+        return
+    }
+    print("found one")
+}
+--- env
+FAKE_CUDA_NONE=1
+--- out
+no GPU: the NVIDIA driver found no GPU
+=== test_failed_check_at_sync
+fake: cuda
+--- src run
+
+import std.gpu
+
+@kernel
+fn boom(x: Tensor<f32>, i: int) {
+    x[i] = 1.0
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    boom.launch(1, [1, 1], x, 7)
+    print("launched")
+    gpu.sync()
+    print(1)
+}
+--- out
+launched
+--- code
+101
+--- err-has
+panic at line 6: index 7 is out of range for x of 4 elements (in kernel boom)
+=== test_driver_error
+fake: cuda
+--- src run
+
+import std.gpu
+
+@kernel
+fn boom(x: Tensor<f32>, i: int) {
+    x[i] = 1.0
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    boom.launch(1, [1, 1], x, 7)
+    print("launched")
+}
+--- env
+FAKE_CUDA_OOM=1
+--- code
+101
+--- err-has
+panic at line 10: GPU error while allocating 16 bytes on cuda:0: out of memory
+=== test_matmul_cublas_fails
+fake: cublas
+--- src run
+fn main() {
+    let a: Tensor<f32> = Tensor.zeros([2, 2]).to("cuda")
+    let c = a.matmul(a)
+}
+--- env
+FAKE_CUBLAS_FAIL=1
+--- code
+101
+--- err-has
+cuBLAS could not multiply on cuda:0: the GPU stopped while running it (status 13)
+=== test_matmul_library
+fake: cublas
+--- src run
+import std.gpu
+fn main() { print(gpu.matmul_library()) }
+--- out
+cuBLAS
+--- src run
+import std.gpu
+fn main() { print(gpu.matmul_library()) }
+--- env
+NLS_CUBLAS=off
+--- out
+std.gpu
+=== test_matmul_library_without_cublas
+fake: cuda
+--- src run
+import std.gpu
+fn main() { print(gpu.matmul_library()) }
+--- out
+std.gpu

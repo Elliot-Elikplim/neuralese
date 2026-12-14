@@ -1,0 +1,532 @@
+# Moved from tests/selfhost/test_lexer.py. Each expected output is the Python compiler's (tests/selfhost/dump.py).
+=== test_tokens_match[fn main() { print(1) }\n]
+--- src nlsc=tokens
+fn main() { print(1) }
+--- out
+kw	1	1	fn	-
+name	1	4	main	-
+op	1	8	(	-
+op	1	9	)	-
+op	1	11	{	-
+name	1	13	print	-
+op	1	18	(	-
+int	1	19	1	i:1
+op	1	20	)	-
+op	1	22	}	-
+nl	1	23	\n	-
+eof	2	1		-
+=== test_tokens_match[let x = 0xff + 0XAB_CD + 0b1010 + 0B1 + 0o17 + 0O7_7 + 1_000_000\n]
+--- src nlsc=tokens
+let x = 0xff + 0XAB_CD + 0b1010 + 0B1 + 0o17 + 0O7_7 + 1_000_000
+--- out
+kw	1	1	let	-
+name	1	5	x	-
+op	1	7	=	-
+int	1	9	0xff	i:255
+op	1	14	+	-
+int	1	16	0XAB_CD	i:43981
+op	1	24	+	-
+int	1	26	0b1010	i:10
+op	1	33	+	-
+int	1	35	0B1	i:1
+op	1	39	+	-
+int	1	41	0o17	i:15
+op	1	46	+	-
+int	1	48	0O7_7	i:63
+op	1	54	+	-
+int	1	56	1_000_000	i:1000000
+nl	1	65	\n	-
+eof	2	1		-
+=== test_tokens_match[let a = 0xffff_ffff_ffff_ffff\nlet b = 0x8000_0000_0000_0000\nlet c = 0b1111111111111111111111111111111111111111111111111111111111111111\n]
+--- src nlsc=tokens
+let a = 0xffff_ffff_ffff_ffff
+let b = 0x8000_0000_0000_0000
+let c = 0b1111111111111111111111111111111111111111111111111111111111111111
+--- out
+kw	1	1	let	-
+name	1	5	a	-
+op	1	7	=	-
+int	1	9	0xffff_ffff_ffff_ffff	i:-1
+nl	1	30	\n	-
+kw	2	1	let	-
+name	2	5	b	-
+op	2	7	=	-
+int	2	9	0x8000_0000_0000_0000	i:-9223372036854775808
+nl	2	30	\n	-
+kw	3	1	let	-
+name	3	5	c	-
+op	3	7	=	-
+int	3	9	0b1111111111111111111111111111111111111111111111111111111111111111	i:-1
+nl	3	75	\n	-
+eof	4	1		-
+=== test_tokens_match[let a = 0o1777777777777777777777\n]
+--- src nlsc=tokens
+let a = 0o1777777777777777777777
+--- out
+kw	1	1	let	-
+name	1	5	a	-
+op	1	7	=	-
+int	1	9	0o1777777777777777777777	i:-1
+nl	1	33	\n	-
+eof	2	1		-
+=== test_tokens_match[let big = 99999999999999999999999 + 007 + 0_0\n]
+--- src nlsc=tokens
+let big = 99999999999999999999999 + 007 + 0_0
+--- out
+kw	1	1	let	-
+name	1	5	big	-
+op	1	9	=	-
+int	1	11	99999999999999999999999	i:99999999999999999999999
+op	1	35	+	-
+int	1	37	007	i:7
+op	1	41	+	-
+int	1	43	0_0	i:0
+nl	1	46	\n	-
+eof	2	1		-
+=== test_tokens_match[let f = 1.5 + 2.0e10 + 3e-5 + 4E+2 + 1_0.2_5 + 1_e5 + 1e400 + 0.1\n]
+--- src nlsc=tokens
+let f = 1.5 + 2.0e10 + 3e-5 + 4E+2 + 1_0.2_5 + 1_e5 + 1e400 + 0.1
+--- out
+kw	1	1	let	-
+name	1	5	f	-
+op	1	7	=	-
+float	1	9	1.5	f:1.5
+op	1	13	+	-
+float	1	15	2.0e10	f:20000000000.0
+op	1	22	+	-
+float	1	24	3e-5	f:3e-05
+op	1	29	+	-
+float	1	31	4E+2	f:400.0
+op	1	36	+	-
+float	1	38	1_0.2_5	f:10.25
+op	1	46	+	-
+float	1	48	1_e5	f:100000.0
+op	1	53	+	-
+float	1	55	1e400	f:inf
+op	1	61	+	-
+float	1	63	0.1	f:0.1
+nl	1	66	\n	-
+eof	2	1		-
+=== test_tokens_match[let r = 1..5\nlet s = 1.e5\nlet t = 1.5e\n]
+--- src nlsc=tokens
+let r = 1..5
+let s = 1.e5
+let t = 1.5e
+--- out
+kw	1	1	let	-
+name	1	5	r	-
+op	1	7	=	-
+int	1	9	1	i:1
+op	1	10	..	-
+int	1	12	5	i:5
+nl	1	13	\n	-
+kw	2	1	let	-
+name	2	5	s	-
+op	2	7	=	-
+int	2	9	1	i:1
+op	2	10	.	-
+name	2	11	e5	-
+nl	2	13	\n	-
+kw	3	1	let	-
+name	3	5	t	-
+op	3	7	=	-
+float	3	9	1.5	f:1.5
+name	3	12	e	-
+nl	3	13	\n	-
+eof	4	1		-
+=== test_tokens_match[let s = "a\\tb\\n\\r\\0\\"q\\" \\\\ \\u{e9}\\u{1F600}\\u{41}"\n]
+--- src nlsc=tokens
+let s = "a\tb\n\r\0\"q\" \\ \u{e9}\u{1F600}\u{41}"
+--- out
+kw	1	1	let	-
+name	1	5	s	-
+op	1	7	=	-
+str	1	9	"a\\tb\\n\\r\\0\\"q\\" \\\\ \\u{e9}\\u{1F600}\\u{41}"	s:a\tb\n\r\x00"q" \\ é😀A
+nl	1	51	\n	-
+eof	2	1		-
+=== test_tokens_match[let s = "\xe9" + x\nlet t = "\u65e5\u672c\u8a9e" + y # \xfcn\xefcode comment\n  z\n]
+--- src nlsc=tokens
+let s = "é" + x
+let t = "日本語" + y # ünïcode comment
+  z
+--- out
+kw	1	1	let	-
+name	1	5	s	-
+op	1	7	=	-
+str	1	9	"é"	s:é
+op	1	13	+	-
+name	1	15	x	-
+nl	1	16	\n	-
+kw	2	1	let	-
+name	2	5	t	-
+op	2	7	=	-
+str	2	9	"日本語"	s:日本語
+op	2	15	+	-
+name	2	17	y	-
+nl	2	36	\n	-
+name	3	3	z	-
+nl	3	4	\n	-
+eof	4	1		-
+=== test_tokens_match[let b = b"GET /\\r\\n\\x00\\xff\\xAb \xe9 \\t\\\\ \\""\n]
+--- src nlsc=tokens
+let b = b"GET /\r\n\x00\xff\xAb é \t\\ \""
+--- out
+kw	1	1	let	-
+name	1	5	b	-
+op	1	7	=	-
+bytes	1	9	b"GET /\\r\\n\\x00\\xff\\xAb é \\t\\\\ \\""	b:474554202f0d0a00ffab20c3a920095c2022
+nl	1	43	\n	-
+eof	2	1		-
+=== test_tokens_match[x >>>= 1; y <<= 2; z >>= 3; w = a >>> b << c >> d\n]
+--- src nlsc=tokens
+x >>>= 1; y <<= 2; z >>= 3; w = a >>> b << c >> d
+--- out
+name	1	1	x	-
+op	1	3	>>>=	-
+int	1	8	1	i:1
+op	1	9	;	-
+name	1	11	y	-
+op	1	13	<<=	-
+int	1	17	2	i:2
+op	1	18	;	-
+name	1	20	z	-
+op	1	22	>>=	-
+int	1	26	3	i:3
+op	1	27	;	-
+name	1	29	w	-
+op	1	31	=	-
+name	1	33	a	-
+op	1	35	>>>	-
+name	1	39	b	-
+op	1	41	<<	-
+name	1	44	c	-
+op	1	46	>>	-
+name	1	49	d	-
+nl	1	50	\n	-
+eof	2	1		-
+=== test_tokens_match[a -> b => c .. d == e != f <= g >= h && i || j += k -= l *= m /= n %= o &= p |= q ^= r\n]
+--- src nlsc=tokens
+a -> b => c .. d == e != f <= g >= h && i || j += k -= l *= m /= n %= o &= p |= q ^= r
+--- out
+name	1	1	a	-
+op	1	3	->	-
+name	1	6	b	-
+op	1	8	=>	-
+name	1	11	c	-
+op	1	13	..	-
+name	1	16	d	-
+op	1	18	==	-
+name	1	21	e	-
+op	1	23	!=	-
+name	1	26	f	-
+op	1	28	<=	-
+name	1	31	g	-
+op	1	33	>=	-
+name	1	36	h	-
+op	1	38	&&	-
+name	1	41	i	-
+op	1	43	||	-
+name	1	46	j	-
+op	1	48	+=	-
+name	1	51	k	-
+op	1	53	-=	-
+name	1	56	l	-
+op	1	58	*=	-
+name	1	61	m	-
+op	1	63	/=	-
+name	1	66	n	-
+op	1	68	%=	-
+name	1	71	o	-
+op	1	73	&=	-
+name	1	76	p	-
+op	1	78	|=	-
+name	1	81	q	-
+op	1	83	^=	-
+name	1	86	r	-
+nl	1	87	\n	-
+eof	2	1		-
+=== test_tokens_match[- + * / % < > = ! ( ) { } [ ] , . : ; @ ? & | ^ ~\n]
+--- src nlsc=tokens
+- + * / % < > = ! ( ) { } [ ] , . : ; @ ? & | ^ ~
+--- out
+op	1	1	-	-
+op	1	3	+	-
+op	1	5	*	-
+op	1	7	/	-
+op	1	9	%	-
+op	1	11	<	-
+op	1	13	>	-
+op	1	15	=	-
+op	1	17	!	-
+op	1	19	(	-
+op	1	21	)	-
+op	1	23	{	-
+op	1	25	}	-
+op	1	27	[	-
+op	1	29	]	-
+op	1	31	,	-
+op	1	33	.	-
+op	1	35	:	-
+op	1	37	;	-
+op	1	39	@	-
+op	1	41	?	-
+op	1	43	&	-
+op	1	45	|	-
+op	1	47	^	-
+op	1	49	~	-
+nl	1	50	\n	-
+eof	2	1		-
+=== test_tokens_match[if\telse\r\nwhile for in return break continue true false let var fn struct enum impl trait match\n]
+--- src nlsc=tokens escaped
+if	else\r
+while for in return break continue true false let var fn struct enum impl trait match
+--- out
+kw	1	1	if	-
+kw	1	4	else	-
+nl	1	9	\n	-
+kw	2	1	while	-
+kw	2	7	for	-
+kw	2	11	in	-
+kw	2	14	return	-
+kw	2	21	break	-
+kw	2	27	continue	-
+kw	2	36	true	-
+kw	2	41	false	-
+kw	2	47	let	-
+kw	2	51	var	-
+kw	2	55	fn	-
+kw	2	58	struct	-
+kw	2	65	enum	-
+kw	2	70	impl	-
+kw	2	75	trait	-
+kw	2	81	match	-
+nl	2	86	\n	-
+eof	3	1		-
+=== test_tokens_match[import pub as extern bfoo b _x x_1 B\n]
+--- src nlsc=tokens
+import pub as extern bfoo b _x x_1 B
+--- out
+kw	1	1	import	-
+kw	1	8	pub	-
+kw	1	12	as	-
+kw	1	15	extern	-
+name	1	22	bfoo	-
+name	1	27	b	-
+name	1	29	_x	-
+name	1	32	x_1	-
+name	1	36	B	-
+nl	1	37	\n	-
+eof	2	1		-
+=== test_tokens_match[]
+--- src nlsc=tokens
+--- out
+eof	1	1		-
+=== test_tokens_match[# only a comment]
+--- src nlsc=tokens nonl
+# only a comment
+--- out
+eof	1	17		-
+=== test_tokens_match[\n\n\n]
+--- src nlsc=tokens
+
+
+
+--- out
+nl	1	1	\n	-
+nl	2	1	\n	-
+nl	3	1	\n	-
+eof	4	1		-
+=== test_tokens_match[let x = 1 $ 2\n]
+--- src nlsc=tokens
+let x = 1 $ 2
+--- out
+error	1	11	line 1: unexpected character '$'
+=== test_tokens_match[let x = 'a'\n]
+--- src nlsc=tokens
+let x = 'a'
+--- out
+error	1	9	line 1: unexpected character "'"
+=== test_tokens_match[let s = "\xe9" \xe9\n]
+--- src nlsc=tokens
+let s = "é" é
+--- out
+error	1	13	line 1: unexpected character 'é'
+=== test_tokens_match[let s = "abc\n]
+--- src nlsc=tokens
+let s = "abc
+--- out
+error	1	9	line 1: unexpected character '"'
+=== test_tokens_match[let s = "abc\\]
+--- src nlsc=tokens nonl
+let s = "abc\
+--- out
+error	1	9	line 1: unexpected character '"'
+=== test_tokens_match[let x = \x01\n]
+--- src nlsc=tokens escaped
+let x = \x01
+--- out
+error	1	9	line 1: unexpected character '\x01'
+=== test_tokens_match[let x = \xa0\n]
+--- src nlsc=tokens
+let x =  
+--- out
+error	1	9	line 1: unexpected character '\xa0'
+=== test_tokens_match[let x = \u200b\n]
+--- src nlsc=tokens
+let x = ​
+--- out
+error	1	9	line 1: unexpected character '\u200b'
+=== test_tokens_match[let x = \u2028\n]
+--- src nlsc=tokens
+let x =  
+--- out
+error	1	9	line 1: unexpected character '\u2028'
+=== test_tokens_match[let x = `\n]
+--- src nlsc=tokens
+let x = `
+--- out
+error	1	9	line 1: unexpected character '`'
+=== test_tokens_match[let s = "\\q"\n]
+--- src nlsc=tokens
+let s = "\q"
+--- out
+error	1	9	line 1: unknown escape \q
+=== test_tokens_match[let s = "ab\\u{d800}"\n]
+--- src nlsc=tokens
+let s = "ab\u{d800}"
+--- out
+error	1	11	line 1: \u{d800} is not a Unicode character
+=== test_tokens_match[let s = "ab\\u{110000}"\n]
+--- src nlsc=tokens
+let s = "ab\u{110000}"
+--- out
+error	1	11	line 1: \u{110000} is not a Unicode character
+=== test_tokens_match[let s = "ab\\u{}"\n]
+--- src nlsc=tokens
+let s = "ab\u{}"
+--- out
+error	1	11	line 1: \u needs one to six hex digits in braces, as in \u{e9}
+=== test_tokens_match[let s = "ab\\u{1234567}"\n]
+--- src nlsc=tokens
+let s = "ab\u{1234567}"
+--- out
+error	1	11	line 1: \u needs one to six hex digits in braces, as in \u{e9}
+=== test_tokens_match[let s = "ab\\u{zz}"\n]
+--- src nlsc=tokens
+let s = "ab\u{zz}"
+--- out
+error	1	11	line 1: \u needs one to six hex digits in braces, as in \u{e9}
+=== test_tokens_match[let s = "ab\\u12"\n]
+--- src nlsc=tokens
+let s = "ab\u12"
+--- out
+error	1	11	line 1: \u needs one to six hex digits in braces, as in \u{e9}
+=== test_tokens_match[let s = "\xe9\\u{12" + "}"\n]
+--- src nlsc=tokens
+let s = "é\u{12" + "}"
+--- out
+error	1	10	line 1: \u needs one to six hex digits in braces, as in \u{e9}
+=== test_tokens_match[let b = b"\\u{41}"\n]
+--- src nlsc=tokens
+let b = b"\u{41}"
+--- out
+error	1	11	line 1: unknown escape \u in a byte string
+=== test_tokens_match[let b = b"\\x4"\n]
+--- src nlsc=tokens
+let b = b"\x4"
+--- out
+error	1	11	line 1: \x needs two hex digits, as in \x0a
+=== test_tokens_match[let b = b"\xe9\\xzz"\n]
+--- src nlsc=tokens
+let b = b"é\xzz"
+--- out
+error	1	12	line 1: \x needs two hex digits, as in \x0a
+=== test_tokens_match[let x = 0x_ff\n]
+--- src nlsc=tokens
+let x = 0x_ff
+--- out
+error	1	9	line 1: misplaced _ in 0x_ff: put it only between digits
+=== test_tokens_match[let x = 0xff_\n]
+--- src nlsc=tokens
+let x = 0xff_
+--- out
+error	1	9	line 1: misplaced _ in 0xff_: put it only between digits
+=== test_tokens_match[let x = 0x__\n]
+--- src nlsc=tokens
+let x = 0x__
+--- out
+error	1	9	line 1: misplaced _ in 0x__: put it only between digits
+=== test_tokens_match[let x = 1__0\n]
+--- src nlsc=tokens
+let x = 1__0
+--- out
+error	1	9	line 1: misplaced _ in 1__0: put it only between digits
+=== test_tokens_match[let x = 10_\n]
+--- src nlsc=tokens
+let x = 10_
+--- out
+error	1	9	line 1: misplaced _ in 10_: put it only between digits
+=== test_tokens_match[let x = 1__0.5\n]
+--- src nlsc=tokens
+let x = 1__0.5
+--- out
+error	1	9	line 1: misplaced _ in 1__0.5: put it only between digits
+=== test_tokens_match[let x = 1_.5\n]
+--- src nlsc=tokens
+let x = 1_.5
+--- out
+error	1	9	line 1: misplaced _ in 1_.5: put it only between digits
+=== test_tokens_match[let x = 1._5\n]
+--- src nlsc=tokens
+let x = 1._5
+--- out
+kw	1	1	let	-
+name	1	5	x	-
+op	1	7	=	-
+int	1	9	1	i:1
+op	1	10	.	-
+name	1	11	_5	-
+nl	1	13	\n	-
+eof	2	1		-
+=== test_tokens_match[let x = 1.5_\n]
+--- src nlsc=tokens
+let x = 1.5_
+--- out
+error	1	9	line 1: misplaced _ in 1.5_: put it only between digits
+=== test_tokens_match[let x = 0x1_0000_0000_0000_0000\n]
+--- src nlsc=tokens
+let x = 0x1_0000_0000_0000_0000
+--- out
+error	1	9	line 1: 0x1_0000_0000_0000_0000 does not fit in 64 bits
+=== test_tokens_match[let x = 0b10000000000000000000000000000000000000000000000000000000000000000\n]
+--- src nlsc=tokens
+let x = 0b10000000000000000000000000000000000000000000000000000000000000000
+--- out
+error	1	9	line 1: 0b10000000000000000000000000000000000000000000000000000000000000000 does not fit in 64 bits
+=== test_tokens_match[let x = 0o2000000000000000000000\n]
+--- src nlsc=tokens
+let x = 0o2000000000000000000000
+--- out
+error	1	9	line 1: 0o2000000000000000000000 does not fit in 64 bits
+=== test_tokens_match[let x = 0x\n]
+--- src nlsc=tokens
+let x = 0x
+--- out
+kw	1	1	let	-
+name	1	5	x	-
+op	1	7	=	-
+int	1	9	0	i:0
+name	1	10	x	-
+nl	1	11	\n	-
+eof	2	1		-
+=== test_tokens_match[let x = 0b2\n]
+--- src nlsc=tokens
+let x = 0b2
+--- out
+kw	1	1	let	-
+name	1	5	x	-
+op	1	7	=	-
+int	1	9	0	i:0
+name	1	10	b2	-
+nl	1	12	\n	-
+eof	2	1		-

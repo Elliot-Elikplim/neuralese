@@ -1,0 +1,697 @@
+# Moved from tests/compiler/test_bytes.py. Format: tests/runner/README.md.
+=== test_literals_print_and_index
+--- src
+
+fn main() {
+
+let b = b"hi\x00\xff\n\t\"\\é"
+print(b, len(b), b.len(), b[0], b[3], b[len(b) - 1])
+print(str(b"") == "b\"\"", str(b"a\rb"))
+let e = b""
+print(e, e.len())
+}
+--- out
+b"hi\x00\xff\n\t\"\\\xc3\xa9" 10 10 104 255 169
+true b"a\rb"
+b"" 0
+=== test_a_literal_is_a_new_buffer_each_time
+--- src
+
+fn main() {
+
+var all: [bytes] = []
+for i in 0..3 {
+    let b = b"ab"
+    b.push(48 + i)
+    all.push(b)
+}
+print(all)
+}
+--- out
+[b"ab0", b"ab1", b"ab2"]
+=== test_bytes_are_shared_references
+--- src
+fn change(b: bytes) { b.push(33) }
+fn main() {
+
+let a = b"xyz"
+let b = a
+b[0] = 65
+let c = a.copy()
+c[1] = 66
+print(a, b, c, a == b, a == c)
+change(a)
+print(a)
+}
+--- out
+b"Ayz" b"Ayz" b"ABz" true false
+b"Ayz!"
+=== test_assign_and_compound_assign_elements
+--- src
+
+fn main() {
+
+let b = bytes.zeros(4)
+b[0] = 255
+b[1] += 7
+b[1] *= 3
+b[2] = b[1] - 1
+b[3] -= 0
+print(b, b.to_list())
+}
+--- out
+b"\xff\x15\x14\x00" [255, 21, 20, 0]
+=== test_for_loop_and_growth_during_loop
+--- src
+
+fn main() {
+
+let b = b"abc"
+var s = 0
+for x in b { s += x }
+print(s)
+var n = 0
+for x in b {
+    if b.len() < 6 { b.push(x) }
+    n += 1
+}
+print(n, b)
+}
+--- out
+294
+6 b"abcabc"
+=== test_conversions
+--- src
+
+fn main() {
+
+print(bytes("héllo"), bytes([0, 1, 255]), bytes(b"q"))
+print(b"caf\xc3\xa9".to_str(), b"\xff".to_str(), b"\xc0\x80".to_str(), b"\xed\xa0\x80".to_str())
+print(b"\xf4\x90\x80\x80".to_str(), b"\xe2\x82".to_str(), b"\xf0\x9f\x98\x80".to_str())
+print(b"\x00\x10\xab\xff".hex(), bytes.from_hex("00ABcd"), bytes.from_hex(""))
+print(bytes.from_hex("abc"), bytes.from_hex("zz"), bytes.from_hex("0g"))
+let back = bytes.from_hex(bytes("any text").hex()).unwrap().to_str().unwrap()
+print(back)
+}
+--- out
+b"h\xc3\xa9llo" b"\x00\x01\xff" b"q"
+Some("café") None None None
+None None Some("😀")
+0010abff Some(b"\x00\xab\xcd") Some(b"")
+None None None
+any text
+=== test_search_and_compare
+--- src
+
+fn main() {
+
+let b = b"GET /index HTTP/1.1\r\n\r\nbody"
+print(b.find(b"\r\n\r\n"), b.find(b"nope"), b.find(b""), b.find_byte(32), b.find_byte(0), b.find_byte(300))
+print(b.starts_with(b"GET "), b.starts_with(b"POST"), b.ends_with(b"body"), b.ends_with(b""), b"".find(b"a"))
+print(b"abc" == b"abc", b"abc" != b"abd", b"abc" < b"abd", b"ab" < b"abc", b"b" > b"abc", b"" <= b"")
+print(b"abc".eq(b"abc"), b"abc".cmp(b"abd"), b"abd".cmp(b"abc"), b"abc".cmp(b"abc"))
+print(b"secret".ct_eq(b"secret"), b"secret".ct_eq(b"secreT"), b"secret".ct_eq(b"secre"))
+}
+--- out
+Some(19) None Some(0) Some(3) None None
+true false true true None
+true true true true true true
+true -1 1 0
+true false false
+=== test_editing
+--- src
+
+fn main() {
+
+let b = bytes.with_capacity(2)
+print(b, b.len())
+b.extend(b"abc")
+b.extend(b)
+b.extend_str("!é")
+print(b, b.len())
+print(b.slice(1, 4), b.slice(0, 0), b.slice(9, 9))
+b.remove_front(3)
+print(b)
+b.copy_from(1, b"XY")
+print(b)
+b.resize(3)
+print(b)
+b.resize(5)
+print(b)
+b.fill(7)
+print(b, b.pop(), b)
+b.clear()
+print(b, b.len())
+b.remove_front(0)
+b.copy_from(0, b"")
+print(b)
+}
+--- out
+b"" 0
+b"abcabc!\xc3\xa9" 9
+b"bca" b"" b""
+b"abc!\xc3\xa9"
+b"aXY!\xc3\xa9"
+b"aXY"
+b"aXY\x00\x00"
+b"\x07\x07\x07\x07" 7 b"\x07\x07\x07\x07"
+b"" 0
+b""
+=== test_integer_fields
+--- src
+
+fn main() {
+
+let b = bytes.with_capacity(0)
+b.push_uint_be(1, 1)
+b.push_uint_be(2, 772)
+b.push_uint_be(3, 65536)
+b.push_uint_le(4, 16909060)
+b.push_uint_le(8, -1)
+b.push_uint_be(8, 9223372036854775807)
+print(b.hex())
+print(b.uint_be(0, 1), b.uint_be(1, 2), b.uint_be(3, 3), b.uint_le(6, 4), b.uint_be(6, 4), b.uint_le(10, 8))
+print(b.uint_be(18, 8), b.uint_le(18, 8))
+let z = bytes.zeros(8)
+z.put_uint_le(0, 4, 4294967295)
+z.put_uint_be(4, 2, 258)
+print(z.hex(), z.uint_le(0, 8))
+z.put_uint_be(0, 8, -2)
+print(z.hex(), z.uint_be(0, 8))
+}
+--- out
+01030401000004030201ffffffffffffffff7fffffffffffffff
+1 772 65536 16909060 67305985 -1
+9223372036854775807 -129
+ffffffff01020000 2207613190143
+fffffffffffffffe -2
+=== test_bytes_in_containers_generics_and_enums
+--- src
+import std.lists
+struct Pair { k: bytes, v: [bytes] }
+fn biggest<T: Ord>(a: T, b: T) -> T { if a > b { return a }
+ return b }
+fn first<T>(xs: [T]) -> Option<T> { if len(xs) == 0 { return None }
+ return Some(xs[0]) }
+
+fn main() {
+
+var m: {str: bytes} = {}
+m["a"] = b"1"
+m["b"] = b"22"
+m["a"].push(50)
+var xs = [b"z", b"a", b"m"]
+let o: Option<bytes> = Some(b"x")
+let r: Result<bytes, str> = Ok(b"y")
+let p = Pair { k: b"key", v: [b"v1"] }
+print(m, m.values(), lists.sorted(xs), lists.contains(xs, b"a"), lists.index_of(xs, b"m"), o, r, p)
+print(biggest(b"abc", b"abd"), first(m.values()).unwrap())
+}
+--- out
+{"a": b"12", "b": b"22"} [b"12", b"22"] [b"a", b"m", b"z"] true Some(2) Some(b"x") Ok(b"y") Pair { k: b"key", v: [b"v1"] }
+b"abd" b"12"
+=== test_closures_capture_bytes
+--- src
+
+fn main() {
+
+let buf = b""
+let add = fn(x: int) { buf.push(x) }
+add(65)
+add(66)
+let size = fn() => buf.len()
+print(buf, size())
+}
+--- out
+b"AB" 2
+=== test_traits_on_bytes
+--- src
+
+trait Sum { fn total(self) -> int }
+impl Sum for bytes {
+    fn total(self) -> int {
+        var t = 0
+        for x in self { t += x }
+        return t
+    }
+}
+fn main() { print(b"\x01\x02\x03".total()) }
+--- out
+6
+=== test_large_buffer
+--- src
+
+fn main() {
+
+let b = bytes.with_capacity(0)
+for i in 0..1000000 { b.push(i % 251) }
+var s = 0
+for x in b { s += x }
+let c = b.slice(500000, 1000000)
+print(b.len(), s, c.len(), c[0], b.find(bytes([249, 250, 0, 1])))
+}
+--- out
+1000000 124998120 500000 8 Some(249)
+=== test_panics[let b = b"ab"\nprint(b[2])-4-index 2 out of range for bytes of length 2]
+--- src run
+
+fn main() {
+let b = b"ab"
+print(b[2])
+}
+--- code
+101
+--- err-has
+panic at line 4: index 2 out of range for bytes of length 2
+--- src asan
+
+fn main() {
+let b = b"ab"
+print(b[2])
+}
+--- code
+101
+--- err-has
+panic at line 4: index 2 out of range for bytes of length 2
+=== test_panics[let b = b"ab"\nb[-1] = 0-4-index -1 out of range for bytes of length 2]
+--- src run
+
+fn main() {
+let b = b"ab"
+b[-1] = 0
+}
+--- code
+101
+--- err-has
+panic at line 4: index -1 out of range for bytes of length 2
+--- src asan
+
+fn main() {
+let b = b"ab"
+b[-1] = 0
+}
+--- code
+101
+--- err-has
+panic at line 4: index -1 out of range for bytes of length 2
+=== test_panics[let b = b"ab"\nb[0] = 256-4-256 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+let b = b"ab"
+b[0] = 256
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+let b = b"ab"
+b[0] = 256
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+=== test_panics[let b = b"\\xff"\nb[0] += 1-4-256 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+let b = b"\xff"
+b[0] += 1
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+let b = b"\xff"
+b[0] += 1
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+=== test_panics[let b = b""\nb.push(-1)-4--1 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+let b = b""
+b.push(-1)
+}
+--- code
+101
+--- err-has
+panic at line 4: -1 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+let b = b""
+b.push(-1)
+}
+--- code
+101
+--- err-has
+panic at line 4: -1 does not fit in a byte (0 to 255)
+=== test_panics[let b = b""\nprint(b.pop())-4-pop from empty bytes]
+--- src run
+
+fn main() {
+let b = b""
+print(b.pop())
+}
+--- code
+101
+--- err-has
+panic at line 4: pop from empty bytes
+--- src asan
+
+fn main() {
+let b = b""
+print(b.pop())
+}
+--- code
+101
+--- err-has
+panic at line 4: pop from empty bytes
+=== test_panics[print(bytes([1, 999]))-3-999 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+print(bytes([1, 999]))
+}
+--- code
+101
+--- err-has
+panic at line 3: 999 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+print(bytes([1, 999]))
+}
+--- code
+101
+--- err-has
+panic at line 3: 999 does not fit in a byte (0 to 255)
+=== test_panics[print(b"abc".slice(2, 5))-3-slice 2..5 out of range for bytes of length 3]
+--- src run
+
+fn main() {
+print(b"abc".slice(2, 5))
+}
+--- code
+101
+--- err-has
+panic at line 3: slice 2..5 out of range for bytes of length 3
+--- src asan
+
+fn main() {
+print(b"abc".slice(2, 5))
+}
+--- code
+101
+--- err-has
+panic at line 3: slice 2..5 out of range for bytes of length 3
+=== test_panics[print(bytes.zeros(-1))-3-bytes.zeros(-1): the length is negative]
+--- src run
+
+fn main() {
+print(bytes.zeros(-1))
+}
+--- code
+101
+--- err-has
+panic at line 3: bytes.zeros(-1): the length is negative
+--- src asan
+
+fn main() {
+print(bytes.zeros(-1))
+}
+--- code
+101
+--- err-has
+panic at line 3: bytes.zeros(-1): the length is negative
+=== test_panics[let b = b"abc"\nb.remove_front(4)-4-remove_front 0..4 out of range for bytes of length 3]
+--- src run
+
+fn main() {
+let b = b"abc"
+b.remove_front(4)
+}
+--- code
+101
+--- err-has
+panic at line 4: remove_front 0..4 out of range for bytes of length 3
+--- src asan
+
+fn main() {
+let b = b"abc"
+b.remove_front(4)
+}
+--- code
+101
+--- err-has
+panic at line 4: remove_front 0..4 out of range for bytes of length 3
+=== test_panics[let b = b"abc"\nb.copy_from(2, b"xy")-4-copy_from: 2 bytes at 2 do not fit in bytes of length 3]
+--- src run
+
+fn main() {
+let b = b"abc"
+b.copy_from(2, b"xy")
+}
+--- code
+101
+--- err-has
+panic at line 4: copy_from: 2 bytes at 2 do not fit in bytes of length 3
+--- src asan
+
+fn main() {
+let b = b"abc"
+b.copy_from(2, b"xy")
+}
+--- code
+101
+--- err-has
+panic at line 4: copy_from: 2 bytes at 2 do not fit in bytes of length 3
+=== test_panics[print(b"abc".uint_be(1, 4))-3-4 bytes at 1 do not fit in bytes of length 3]
+--- src run
+
+fn main() {
+print(b"abc".uint_be(1, 4))
+}
+--- code
+101
+--- err-has
+panic at line 3: 4 bytes at 1 do not fit in bytes of length 3
+--- src asan
+
+fn main() {
+print(b"abc".uint_be(1, 4))
+}
+--- code
+101
+--- err-has
+panic at line 3: 4 bytes at 1 do not fit in bytes of length 3
+=== test_panics[print(b"abc".uint_le(0, 9))-3-an integer field is 1 to 8 bytes wide, not 9]
+--- src run
+
+fn main() {
+print(b"abc".uint_le(0, 9))
+}
+--- code
+101
+--- err-has
+panic at line 3: an integer field is 1 to 8 bytes wide, not 9
+--- src asan
+
+fn main() {
+print(b"abc".uint_le(0, 9))
+}
+--- code
+101
+--- err-has
+panic at line 3: an integer field is 1 to 8 bytes wide, not 9
+=== test_panics[let b = bytes.zeros(2)\nb.put_uint_be(0, 1, 256)-4-256 does not fit in 1 unsigned bytes]
+--- src run
+
+fn main() {
+let b = bytes.zeros(2)
+b.put_uint_be(0, 1, 256)
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in 1 unsigned bytes
+--- src asan
+
+fn main() {
+let b = bytes.zeros(2)
+b.put_uint_be(0, 1, 256)
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in 1 unsigned bytes
+=== test_panics[let b = bytes.zeros(2)\nb.push_uint_le(2, -1)-4--1 does not fit in 2 unsigned bytes]
+--- src run
+
+fn main() {
+let b = bytes.zeros(2)
+b.push_uint_le(2, -1)
+}
+--- code
+101
+--- err-has
+panic at line 4: -1 does not fit in 2 unsigned bytes
+--- src asan
+
+fn main() {
+let b = bytes.zeros(2)
+b.push_uint_le(2, -1)
+}
+--- code
+101
+--- err-has
+panic at line 4: -1 does not fit in 2 unsigned bytes
+=== test_panics[let b = bytes.zeros(2)\nb.resize(-3)-4-resize(-3): the length is negative]
+--- src run
+
+fn main() {
+let b = bytes.zeros(2)
+b.resize(-3)
+}
+--- code
+101
+--- err-has
+panic at line 4: resize(-3): the length is negative
+--- src asan
+
+fn main() {
+let b = bytes.zeros(2)
+b.resize(-3)
+}
+--- code
+101
+--- err-has
+panic at line 4: resize(-3): the length is negative
+=== test_type_errors[\nfn main() {\nlet b: bytes = "text"\n}\n-expected a bytes, found a str]
+--- src error
+
+fn main() {
+let b: bytes = "text"
+}
+--- error type
+expected a bytes, found a str
+=== test_type_errors[\nfn main() {\nlet b = b"a"\nb[0] = "x"\n}\n-expected an int, found a str]
+--- src error
+
+fn main() {
+let b = b"a"
+b[0] = "x"
+}
+--- error type
+expected an int, found a str
+=== test_type_errors[\nfn main() {\nprint(b"a" + b"b")\n}\n-cannot apply + to bytes and bytes]
+--- src error
+
+fn main() {
+print(b"a" + b"b")
+}
+--- error type
+cannot apply + to bytes and bytes
+=== test_type_errors[\nfn main() {\nprint(b"a" == "a")\n}\n-cannot compare bytes with str using ==]
+--- src error
+
+fn main() {
+print(b"a" == "a")
+}
+--- error type
+cannot compare bytes with str using ==
+=== test_type_errors[\nfn main() {\nprint(bytes(1.5))\n}\n-bytes() takes a str, bytes or [int], not float]
+--- src error
+
+fn main() {
+print(bytes(1.5))
+}
+--- error type
+bytes() takes a str, bytes or [int], not float
+=== test_type_errors[\nfn main() {\nprint(bytes(["a"]))\n}\n-bytes() takes a str, bytes or [int], not [str]]
+--- src error
+
+fn main() {
+print(bytes(["a"]))
+}
+--- error type
+bytes() takes a str, bytes or [int], not [str]
+=== test_type_errors[\nfn main() {\nb"a".nope()\n}\n-bytes have no method 'nope']
+--- src error
+
+fn main() {
+b"a".nope()
+}
+--- error type
+bytes have no method 'nope'
+=== test_type_errors[\nfn main() {\nb"a".push(1, 2)\n}\n-.push() takes 1 argument, got 2]
+--- src error
+
+fn main() {
+b"a".push(1, 2)
+}
+--- error type
+.push() takes 1 argument, got 2
+=== test_type_errors[\nfn main() {\nprint(bytes.zeros())\n}\n-bytes.zeros() takes 1 argument, got 0]
+--- src error
+
+fn main() {
+print(bytes.zeros())
+}
+--- error type
+bytes.zeros() takes 1 argument, got 0
+=== test_type_errors[\nfn main() {\nlet m: {bytes: int} = {}\n}\n-map keys must be int, str or bool, not bytes]
+--- src error
+
+fn main() {
+let m: {bytes: int} = {}
+}
+--- error type
+map keys must be int, str or bool, not bytes
+=== test_type_errors[struct bytes { x: int }\nfn main() { }-'bytes' is a built-in type]
+--- src error nonl
+struct bytes { x: int }
+fn main() { }
+--- error type
+'bytes' is a built-in type
+=== test_type_errors[trait T { fn len(self) -> int }\nimpl T for bytes { fn len(self) -> int { return 0 } }\nfn main() { }-bytes already has a method named 'len']
+--- src error nonl
+trait T { fn len(self) -> int }
+impl T for bytes { fn len(self) -> int { return 0 } }
+fn main() { }
+--- error type
+bytes already has a method named 'len'
+=== test_type_errors[\nfn main() {\nlet f = bytes\n}\n-bytes is built in and cannot be passed as a value]
+--- src error
+
+fn main() {
+let f = bytes
+}
+--- error type
+bytes is built in and cannot be passed as a value
+=== test_syntax_errors[fn main() { let b = b"\\xg0" }-\\x needs two hex digits]
+--- src error nonl
+fn main() { let b = b"\xg0" }
+--- error syntax
+\\x needs two hex digits
+=== test_syntax_errors[fn main() { let b = b"\\x1" }-\\x needs two hex digits]
+--- src error nonl
+fn main() { let b = b"\x1" }
+--- error syntax
+\\x needs two hex digits
+=== test_syntax_errors[fn main() { let b = b"\\u{41}" }-unknown escape \\u in a byte string]
+--- src error nonl
+fn main() { let b = b"\u{41}" }
+--- error syntax
+unknown escape \u in a byte string

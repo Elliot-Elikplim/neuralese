@@ -1,0 +1,33 @@
+# Moved from tests/std/test_strings.py. Format: tests/runner/README.md.
+=== test_parse_int_range
+--- src
+import std.strings
+fn main() {
+    print(strings.parse_int("9223372036854775807"), strings.parse_int("9223372036854775808"))
+    print(strings.parse_int("-9223372036854775808"), strings.parse_int("-9223372036854775809"))
+    print(strings.parse_int("9999999999999999999"), strings.parse_int("000000000000000000042"))
+    print(strings.parse_int(" -7 "), strings.parse_int("+5"), strings.parse_int("-"), strings.parse_int("1x"))
+}
+--- out
+Some(9223372036854775807) None
+Some(-9223372036854775808) None
+None Some(42)
+Some(-7) Some(5) None None
+=== test_join_repeat_reverse
+--- src
+import std.strings
+fn main() {
+    print(strings.join([], ", "), strings.join(["a"], ", "), strings.join(["a", "", "c"], "-"), strings.join(["x", "y"], ""))
+    print(strings.repeat("ab", 3), strings.repeat("ab", 0), strings.reverse("héllo"), strings.reverse(""))
+    print(strings.pad_left("7", 3, "0"), strings.pad_right("é", 3, "."))
+    # 300,000 parts: joining by repeated += copies the text built so far each time and would not finish here
+    var parts: [str] = []
+    for i in 0..300000 { parts.push("abcdefgh") }
+    let big = strings.join(parts, ",")
+    print(big.len(), strings.repeat("xy", 1000000).len(), strings.reverse(strings.repeat("ab", 200000)).slice(0, 4))
+}
+--- out
+ a a--c xy
+ababab  olléh 
+007 é..
+2699999 2000000 baba

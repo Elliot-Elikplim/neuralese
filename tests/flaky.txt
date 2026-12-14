@@ -1,0 +1,10 @@
+# Tests known to fail now and then for reasons outside the code under test (thread scheduling, timing, load).
+# CI reruns a failed test once; one that then passes is reported in the job summary as flaky instead of failing the
+# run, and marked "new" until it is listed here. Fix the test when you can and remove its line.
+# A sanitizer report (AddressSanitizer, LeakSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer) is never rerun.
+#
+# One pytest node id per line; text after # is a note.
+
+# Chunk counts depend on thread scheduling. Failed on CI before #17 and #19 widened the bound per heap; 200 local runs
+# since then, also with the CPU loaded, stayed at least 24 chunks under it.
+tests/runtime/test_alloc_threads.py::test_blocks_cross_threads_intact[1-7]

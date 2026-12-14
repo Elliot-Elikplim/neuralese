@@ -1,0 +1,9 @@
+# The smallest useful program: a softmax over 5 numbers.
+word softmax(x) -> y {
+    e = exp(x - maxr(x, axis=-1, keep=true))
+    y = e / sum(e, axis=-1, keep=true)
+}
+
+main(x: [5]) -> p {
+    p = softmax(x * 2)
+}

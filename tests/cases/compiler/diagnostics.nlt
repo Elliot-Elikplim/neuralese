@@ -1,0 +1,692 @@
+# Moved from tests/compiler/test_diagnostics.py. Format: tests/runner/README.md.
+=== test_panics[let x = 9223372036854775807\nprint(x + 1)-4-integer overflow in +]
+--- src run
+
+fn main() {
+let x = 9223372036854775807
+print(x + 1)
+}
+--- code
+101
+--- err-has
+panic at line 4: integer overflow in +
+--- src asan
+
+fn main() {
+let x = 9223372036854775807
+print(x + 1)
+}
+--- code
+101
+--- err-has
+panic at line 4: integer overflow in +
+=== test_panics[let z = 0\nprint(10 / z)-4-division by zero]
+--- src run
+
+fn main() {
+let z = 0
+print(10 / z)
+}
+--- code
+101
+--- err-has
+panic at line 4: division by zero
+--- src asan
+
+fn main() {
+let z = 0
+print(10 / z)
+}
+--- code
+101
+--- err-has
+panic at line 4: division by zero
+=== test_panics[let xs = [1, 2]\nprint(xs[2])-4-index 2 out of range for a list of 2]
+--- src run
+
+fn main() {
+let xs = [1, 2]
+print(xs[2])
+}
+--- code
+101
+--- err-has
+panic at line 4: index 2 out of range for a list of 2
+--- src asan
+
+fn main() {
+let xs = [1, 2]
+print(xs[2])
+}
+--- code
+101
+--- err-has
+panic at line 4: index 2 out of range for a list of 2
+=== test_panics[var xs: [int] = []\nlet y = xs.pop()-4-pop from an empty list]
+--- src run
+
+fn main() {
+var xs: [int] = []
+let y = xs.pop()
+}
+--- code
+101
+--- err-has
+panic at line 4: pop from an empty list
+--- src asan
+
+fn main() {
+var xs: [int] = []
+let y = xs.pop()
+}
+--- code
+101
+--- err-has
+panic at line 4: pop from an empty list
+=== test_panics[print(int("12a"))-3-cannot convert "12a" to int]
+--- src run
+
+fn main() {
+print(int("12a"))
+}
+--- code
+101
+--- err-has
+panic at line 3: cannot convert "12a" to int
+--- src asan
+
+fn main() {
+print(int("12a"))
+}
+--- code
+101
+--- err-has
+panic at line 3: cannot convert "12a" to int
+=== test_panics[print(int(1e30))-3-float too large for int]
+--- src run
+
+fn main() {
+print(int(1e30))
+}
+--- code
+101
+--- err-has
+panic at line 3: float too large for int
+--- src asan
+
+fn main() {
+print(int(1e30))
+}
+--- code
+101
+--- err-has
+panic at line 3: float too large for int
+=== test_panics[let m = {"a": 1}\nprint(m["b"])-4-key "b" is not in the map]
+--- src run
+
+fn main() {
+let m = {"a": 1}
+print(m["b"])
+}
+--- code
+101
+--- err-has
+panic at line 4: key "b" is not in the map
+--- src asan
+
+fn main() {
+let m = {"a": 1}
+print(m["b"])
+}
+--- code
+101
+--- err-has
+panic at line 4: key "b" is not in the map
+=== test_panics[let o: Option<int> = None\nprint(o.unwrap())-4-unwrap on None]
+--- src run
+
+fn main() {
+let o: Option<int> = None
+print(o.unwrap())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap on None
+--- src asan
+
+fn main() {
+let o: Option<int> = None
+print(o.unwrap())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap on None
+=== test_panics[let r: Result<int, str> = Err("boom")\nprint(r.unwrap())-4-unwrap on Err("boom")]
+--- src run
+
+fn main() {
+let r: Result<int, str> = Err("boom")
+print(r.unwrap())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap on Err("boom")
+--- src asan
+
+fn main() {
+let r: Result<int, str> = Err("boom")
+print(r.unwrap())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap on Err("boom")
+=== test_panics[let r: Result<int, [int]> = Err([1, 2])\nprint(r.expect("loading"))-4-loading: [1, 2]]
+--- src run
+
+fn main() {
+let r: Result<int, [int]> = Err([1, 2])
+print(r.expect("loading"))
+}
+--- code
+101
+--- err-has
+panic at line 4: loading: [1, 2]
+--- src asan
+
+fn main() {
+let r: Result<int, [int]> = Err([1, 2])
+print(r.expect("loading"))
+}
+--- code
+101
+--- err-has
+panic at line 4: loading: [1, 2]
+=== test_panics[let r: Result<int, str> = Ok(3)\nprint(r.unwrap_err())-4-unwrap_err on Ok(3)]
+--- src run
+
+fn main() {
+let r: Result<int, str> = Ok(3)
+print(r.unwrap_err())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap_err on Ok(3)
+--- src asan
+
+fn main() {
+let r: Result<int, str> = Ok(3)
+print(r.unwrap_err())
+}
+--- code
+101
+--- err-has
+panic at line 4: unwrap_err on Ok(3)
+=== test_panics[panic("stop " + str(4))-3-stop 4]
+--- src run
+
+fn main() {
+panic("stop " + str(4))
+}
+--- code
+101
+--- err-has
+panic at line 3: stop 4
+--- src asan
+
+fn main() {
+panic("stop " + str(4))
+}
+--- code
+101
+--- err-has
+panic at line 3: stop 4
+=== test_panics[print("abc".slice(2, 5))-3-slice 2..5 out of range for a str of 3 bytes]
+--- src run
+
+fn main() {
+print("abc".slice(2, 5))
+}
+--- code
+101
+--- err-has
+panic at line 3: slice 2..5 out of range for a str of 3 bytes
+--- src asan
+
+fn main() {
+print("abc".slice(2, 5))
+}
+--- code
+101
+--- err-has
+panic at line 3: slice 2..5 out of range for a str of 3 bytes
+=== test_panics[print(chr(-1))-3-chr(-1) is not a Unicode character]
+--- src run
+
+fn main() {
+print(chr(-1))
+}
+--- code
+101
+--- err-has
+panic at line 3: chr(-1) is not a Unicode character
+--- src asan
+
+fn main() {
+print(chr(-1))
+}
+--- code
+101
+--- err-has
+panic at line 3: chr(-1) is not a Unicode character
+=== test_type_errors[\nfn main() {\nlet x = 1\nx = 2\n}\n-'x' cannot be changed (declare it with var)]
+--- src error
+
+fn main() {
+let x = 1
+x = 2
+}
+--- error type
+'x' cannot be changed (declare it with var)
+=== test_type_errors[\nfn main() {\nlet x: int = "a"\n}\n-expected an int, found a str]
+--- src error
+
+fn main() {
+let x: int = "a"
+}
+--- error type
+expected an int, found a str
+=== test_type_errors[\nfn main() {\nprint(y)\n}\n-unknown name 'y']
+--- src error
+
+fn main() {
+print(y)
+}
+--- error type
+unknown name 'y'
+=== test_type_errors[\nfn main() {\nlet x = 1.5\nvar y = 1\ny = x\n}\n-expected an int, found a float]
+--- src error
+
+fn main() {
+let x = 1.5
+var y = 1
+y = x
+}
+--- error type
+expected an int, found a float
+=== test_type_errors[\nfn main() {\nprint(1 + "a")\n}\n-cannot apply + to int and str]
+--- src error
+
+fn main() {
+print(1 + "a")
+}
+--- error type
+cannot apply + to int and str
+=== test_type_errors[\nfn main() {\nlet xs = []\n}\n-an empty list needs a type]
+--- src error
+
+fn main() {
+let xs = []
+}
+--- error type
+an empty list needs a type
+=== test_type_errors[\nfn main() {\nfoo()\n}\n-unknown function 'foo']
+--- src error
+
+fn main() {
+foo()
+}
+--- error type
+unknown function 'foo'
+=== test_type_errors[\nfn main() {\nbreak\n}\n-break outside a loop]
+--- src error
+
+fn main() {
+break
+}
+--- error type
+break outside a loop
+=== test_type_errors[fn f() -> int { if true { return 1 } }\nfn main() { }-can reach its end without returning]
+--- src error nonl
+fn f() -> int { if true { return 1 } }
+fn main() { }
+--- error type
+can reach its end without returning
+=== test_type_errors[struct A { b: B }\nstruct B { a: A }\nfn main() { }-contains itself]
+--- src error nonl
+struct A { b: B }
+struct B { a: A }
+fn main() { }
+--- error type
+contains itself
+=== test_type_errors[struct P { x: int, y: int }\nfn main() {\nlet p = P { x: 1 }\n}\n-P needs a value for y]
+--- src error
+struct P { x: int, y: int }
+fn main() {
+let p = P { x: 1 }
+}
+--- error type
+P needs a value for y
+=== test_type_errors[struct P { x: int }\nfn main() {\nlet p = P { x: 1 }\np.x = 2\n}\n-'p' cannot be changed]
+--- src error
+struct P { x: int }
+fn main() {
+let p = P { x: 1 }
+p.x = 2
+}
+--- error type
+'p' cannot be changed
+=== test_type_errors[fn helper() { }-a program needs fn main()]
+--- src error nonl
+fn helper() { }
+--- error type
+a program needs fn main()
+=== test_type_errors[\nfn main() {\n1 + 2\n}\n-computed and then thrown away]
+--- src error
+
+fn main() {
+1 + 2
+}
+--- error type
+computed and then thrown away
+=== test_type_errors[enum S { A(int)  B  C(str) }\nfn main() { let s = S.B\nmatch s { A(x) => print(x)\n B => print(1) } }-match does not cover C]
+--- src error nonl
+enum S { A(int)  B  C(str) }
+fn main() { let s = S.B
+match s { A(x) => print(x)
+ B => print(1) } }
+--- error type
+match does not cover C
+=== test_type_errors[enum S { A(int)  B  C(str) }\nfn main() { let s = S.B\nmatch s { A(x, y) => print(x)\n _ => print(1) } }-A holds 1 value, 2 names]
+--- src error nonl
+enum S { A(int)  B  C(str) }
+fn main() { let s = S.B
+match s { A(x, y) => print(x)
+ _ => print(1) } }
+--- error type
+A holds 1 value, 2 names
+=== test_type_errors[enum S { A(int)  B  C(str) }\nfn main() { let s = S.B\nmatch s { D => print(1)\n _ => print(1) } }-S has no variant 'D']
+--- src error nonl
+enum S { A(int)  B  C(str) }
+fn main() { let s = S.B
+match s { D => print(1)
+ _ => print(1) } }
+--- error type
+S has no variant 'D'
+=== test_type_errors[enum S { A(int)  B  C(str) }\nfn main() { let s = S.B\nmatch s { _ => print(1)\n B => print(2) } }-can never be reached]
+--- src error nonl
+enum S { A(int)  B  C(str) }
+fn main() { let s = S.B
+match s { _ => print(1)
+ B => print(2) } }
+--- error type
+can never be reached
+=== test_type_errors[enum S { A(int)  B  C(str) }\nfn main() { let s = S.A("x") }-expected an int, found a str]
+--- src error nonl
+enum S { A(int)  B  C(str) }
+fn main() { let s = S.A("x") }
+--- error type
+expected an int, found a str
+=== test_type_errors[fn main() { let n = 3\nmatch n { 1 => print(1) } }-needs a _ case]
+--- src error nonl
+fn main() { let n = 3
+match n { 1 => print(1) } }
+--- error type
+needs a _ case
+=== test_type_errors[fn main() { let n = 3\nmatch n { "a" => print(1)\n _ => print(2) } }-a str pattern cannot match an int]
+--- src error nonl
+fn main() { let n = 3
+match n { "a" => print(1)
+ _ => print(2) } }
+--- error type
+a str pattern cannot match an int
+=== test_type_errors[struct P { x: int }\nimpl P {\n fn get(self) -> int { return self.x }\n fn inc(var self) { self.x += 1 }\n fn new() -> P { return P { x: 0 } }\n}\nfn main() { let p = P.new()\np.inc() }-'p' cannot be changed]
+--- src error nonl
+struct P { x: int }
+impl P {
+ fn get(self) -> int { return self.x }
+ fn inc(var self) { self.x += 1 }
+ fn new() -> P { return P { x: 0 } }
+}
+fn main() { let p = P.new()
+p.inc() }
+--- error type
+'p' cannot be changed
+=== test_type_errors[struct P { x: int }\nimpl P {\n fn get(self) -> int { return self.x }\n fn inc(var self) { self.x += 1 }\n fn new() -> P { return P { x: 0 } }\n}\nfn main() { let p = P.new()\nprint(p.nope()) }-P has no method 'nope']
+--- src error nonl
+struct P { x: int }
+impl P {
+ fn get(self) -> int { return self.x }
+ fn inc(var self) { self.x += 1 }
+ fn new() -> P { return P { x: 0 } }
+}
+fn main() { let p = P.new()
+print(p.nope()) }
+--- error type
+P has no method 'nope'
+=== test_type_errors[struct P { x: int }\nimpl P {\n fn get(self) -> int { return self.x }\n fn inc(var self) { self.x += 1 }\n fn new() -> P { return P { x: 0 } }\n}\nfn main() { print(P.get()) }-P.get needs a value]
+--- src error nonl
+struct P { x: int }
+impl P {
+ fn get(self) -> int { return self.x }
+ fn inc(var self) { self.x += 1 }
+ fn new() -> P { return P { x: 0 } }
+}
+fn main() { print(P.get()) }
+--- error type
+P.get needs a value
+=== test_type_errors[fn main() { var m: {str: int} = {}\nm[1] = 2 }-expected a str, found an int]
+--- src error nonl
+fn main() { var m: {str: int} = {}
+m[1] = 2 }
+--- error type
+expected a str, found an int
+=== test_type_errors[fn main() { var m: {float: int} = {} }-map keys must be int, str or bool]
+--- src error nonl
+fn main() { var m: {float: int} = {} }
+--- error type
+map keys must be int, str or bool
+=== test_type_errors[fn main() { let m = {} }-an empty map needs a type]
+--- src error nonl
+fn main() { let m = {} }
+--- error type
+an empty map needs a type
+=== test_type_errors[fn main() { var m = {"a": 1}\nm.push(1) }-maps have no method 'push']
+--- src error nonl
+fn main() { var m = {"a": 1}
+m.push(1) }
+--- error type
+maps have no method 'push'
+=== test_type_errors[enum T { A(T) }\nfn main() { }-enum T contains itself]
+--- src error nonl
+enum T { A(T) }
+fn main() { }
+--- error type
+enum T contains itself
+=== test_type_errors[struct P { x: int }\nfn big<T>(a: T, b: T) -> T {\n if a > b { return a }\n return b }\nfn main() { print(big(P { x: 1 }, P { x: 2 })) }-line 3: T is not known to implement Ord, which > needs; add the bound T: Ord]
+--- src error nonl
+struct P { x: int }
+fn big<T>(a: T, b: T) -> T {
+ if a > b { return a }
+ return b }
+fn main() { print(big(P { x: 1 }, P { x: 2 })) }
+--- error type
+line 3: T is not known to implement Ord, which > needs; add the bound T: Ord
+=== test_type_errors[enum Option { A }\nfn main() { }-Option is built in]
+--- src error nonl
+enum Option { A }
+fn main() { }
+--- error type
+Option is built in
+=== test_type_errors[fn main() { let x = None }-cannot tell what T is in None]
+--- src error nonl
+fn main() { let x = None }
+--- error type
+cannot tell what T is in None
+=== test_type_errors[fn main() { let r = Ok(1) }-cannot tell what E is in Ok(...)]
+--- src error nonl
+fn main() { let r = Ok(1) }
+--- error type
+cannot tell what E is in Ok(...)
+=== test_type_errors[fn f() -> int { let x: Option<int> = None\n return x? }\nfn main() { }-f must return an Option]
+--- src error nonl
+fn f() -> int { let x: Option<int> = None
+ return x? }
+fn main() { }
+--- error type
+f must return an Option
+=== test_type_errors[fn f() -> Result<int, int> { let x: Result<int, str> = Ok(1)\n return Ok(x?) }\nfn main() { }-? cannot pass on the error type str]
+--- src error nonl
+fn f() -> Result<int, int> { let x: Result<int, str> = Ok(1)
+ return Ok(x?) }
+fn main() { }
+--- error type
+? cannot pass on the error type str
+=== test_type_errors[struct B<T> { v: T }\nfn main() { let b: B = B { v: 1 } }-B needs type arguments: B<T>]
+--- src error nonl
+struct B<T> { v: T }
+fn main() { let b: B = B { v: 1 } }
+--- error type
+B needs type arguments: B<T>
+=== test_type_errors[struct B<T> { v: T }\nstruct A { b: B<A> }\nfn main() { }-struct A contains itself (A -> B<A> -> A)]
+--- src error nonl
+struct B<T> { v: T }
+struct A { b: B<A> }
+fn main() { }
+--- error type
+struct A contains itself (A -> B<A> -> A)
+=== test_type_errors[fn main() { let x: Option<int> = Some("s") }-expected an int, found a str]
+--- src error nonl
+fn main() { let x: Option<int> = Some("s") }
+--- error type
+expected an int, found a str
+=== test_type_errors[struct S<T> { v: T }\nfn main() { var s = S.new() }-S has no variant or method 'new']
+--- src error nonl
+struct S<T> { v: T }
+fn main() { var s = S.new() }
+--- error type
+S has no variant or method 'new'
+=== test_type_errors[fn main() { var n = 0\nlet f = fn() { n += 1 } }-a closure cannot change 'n']
+--- src error nonl
+fn main() { var n = 0
+let f = fn() { n += 1 } }
+--- error type
+a closure cannot change 'n'
+=== test_type_errors[fn main() { for i in 0..2 { let f = fn() { break } } }-break outside a loop]
+--- src error nonl
+fn main() { for i in 0..2 { let f = fn() { break } } }
+--- error type
+break outside a loop
+=== test_type_errors[fn main() { let f = fn(x) => x }-the type of 'x' is not known here]
+--- src error nonl
+fn main() { let f = fn(x) => x }
+--- error type
+the type of 'x' is not known here
+=== test_type_errors[fn main() { let x = 3\nprint(x(1)) }-an int cannot be called]
+--- src error nonl
+fn main() { let x = 3
+print(x(1)) }
+--- error type
+an int cannot be called
+=== test_type_errors[fn id<T>(x: T) -> T { return x }\nfn main() { let f = id }-id is generic: use it where its type is known]
+--- src error nonl
+fn id<T>(x: T) -> T { return x }
+fn main() { let f = id }
+--- error type
+id is generic: use it where its type is known
+=== test_type_errors[fn main() { let f = fn(x: int) -> int { if x > 0 { return 1 } } }-this closure can reach its end without]
+--- src error nonl
+fn main() { let f = fn(x: int) -> int { if x > 0 { return 1 } } }
+--- error type
+this closure can reach its end without
+=== test_type_errors[fn main() { let f = fn(x: int) => x\nprint(f(1, 2)) }-this function takes 1 argument, got 2]
+--- src error nonl
+fn main() { let f = fn(x: int) => x
+print(f(1, 2)) }
+--- error type
+this function takes 1 argument, got 2
+=== test_type_errors[fn main() { let f: fn(int) -> str = fn(x) => x + 1 }-expected a str, found an int]
+--- src error nonl
+fn main() { let f: fn(int) -> str = fn(x) => x + 1 }
+--- error type
+expected a str, found an int
+=== test_type_errors[fn main() { print(len) }-len is built in and cannot be passed as a value]
+--- src error nonl
+fn main() { print(len) }
+--- error type
+len is built in and cannot be passed as a value
+=== test_bad_unicode_escapes[\\u41-\\u needs one to six hex digits in braces]
+--- src error nonl
+fn main() {
+  print("a\u41")
+}
+--- error syntax
+\\u needs one to six hex digits in braces
+=== test_bad_unicode_escapes[\\u{}-\\u needs one to six hex digits in braces]
+--- src error nonl
+fn main() {
+  print("a\u{}")
+}
+--- error syntax
+\\u needs one to six hex digits in braces
+=== test_bad_unicode_escapes[\\u{12g}-\\u needs one to six hex digits in braces]
+--- src error nonl
+fn main() {
+  print("a\u{12g}")
+}
+--- error syntax
+\\u needs one to six hex digits in braces
+=== test_bad_unicode_escapes[\\u{1234567}-\\u needs one to six hex digits in braces]
+--- src error nonl
+fn main() {
+  print("a\u{1234567}")
+}
+--- error syntax
+\\u needs one to six hex digits in braces
+=== test_bad_unicode_escapes[\\u{110000}-\\u{110000} is not a Unicode character]
+--- src error nonl
+fn main() {
+  print("a\u{110000}")
+}
+--- error syntax
+\\u{110000} is not a Unicode character
+=== test_bad_unicode_escapes[\\u{d800}-\\u{d800} is not a Unicode character]
+--- src error nonl
+fn main() {
+  print("a\u{d800}")
+}
+--- error syntax
+\\u{d800} is not a Unicode character
+=== test_underscore_cannot_be_read
+--- src error nonl
+fn main() {
+  let _ = 1
+  print(_)
+}
+--- error type
+line 3: unknown name '_'
+=== test_syntax_errors[fn main() {\n  let x = \n}-2]
+--- src error nonl
+fn main() {
+  let x = 
+}
+--- error syntax
+line 2:
+=== test_syntax_errors[fn main() {\n  print(1 2)\n}-2]
+--- src error nonl
+fn main() {
+  print(1 2)
+}
+--- error syntax
+line 2:
+=== test_syntax_errors[fn main() {\n  let s = "abc\n}-2]
+--- src error nonl
+fn main() {
+  let s = "abc
+}
+--- error syntax
+line 2:

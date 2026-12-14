@@ -1,0 +1,147 @@
+# Draws the tile field once, as SVG, for the pictures the hero shows before WebGL starts and when it cannot run
+# (no WebGL, reduced motion with no WebGL, Save-Data). The same camera and the same work as the shaders in
+# site/field.nls, at one moment, worked out on the CPU.
+#
+#   neuralese run site/tools/poster.nls site/public
+#
+# writes field-poster-wide.svg (1440 by 900) and field-poster-narrow.svg (390 by 176).
+
+import std.fs
+import std.os
+import std.strings
+
+struct Look { w: float, h: float, cols: int, rows: int, tilt: float, fx: float, fy: float, block: float }
+
+struct Rgb { r: float, g: float, b: float }
+
+fn mix(a: Rgb, b: Rgb, k: float) -> Rgb {
+    return Rgb { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k }
+}
+
+fn hex2(x: float) -> str {
+    var n = int(x * 255.0 + 0.5)
+    if n < 0 { n = 0 }
+    if n > 255 { n = 255 }
+    let d = "0123456789abcdef"
+    return d.slice(n / 16, n / 16 + 1) + d.slice(n % 16, n % 16 + 1)
+}
+
+fn css(c: Rgb) -> str { return "#" + hex2(c.r) + hex2(c.g) + hex2(c.b) }
+
+fn rgb(r: int, g: int, b: int) -> Rgb { return Rgb { r: float(r) / 255.0, g: float(g) / 255.0, b: float(b) / 255.0 } }
+
+fn ffloor(x: float) -> float {
+    let i = float(int(x))
+    if i > x { return i - 1.0 }
+    return i
+}
+
+fn num(x: float) -> str {
+    # one decimal is plenty at these sizes, and keeps the files small
+    let n = int(ffloor(x * 10.0 + 0.5))
+    var s = str(n / 10)
+    if n < 0 && n / 10 == 0 { s = "-0" }
+    var r = n % 10
+    if r < 0 { r = -r }
+    if r == 0 { return s }
+    return s + "." + str(r)
+}
+
+struct Point { x: float, y: float }
+
+fn project(l: Look, x: float, v: float, z: float) -> Point {
+    let s = sin(l.tilt)
+    let c = cos(l.tilt)
+    let d = float(l.rows) * 1.9
+    let zz = d + v * s - z * c
+    var f = l.w
+    if l.h > f { f = l.h }
+    f = f * 1.15
+    return Point { x: l.w * l.fx + f * x / zz, y: l.h * l.fy - f * (v * c + z * s) / zz }
+}
+
+fn poly(ps: [Point], fill: str) -> str {
+    var d = "M" + num(ps[0].x) + " " + num(ps[0].y)
+    for i in 1..ps.len() { d += "L" + num(ps[i].x) + " " + num(ps[i].y) }
+    return "<path d=\"" + d + "Z\" fill=\"" + fill + "\"/>"
+}
+
+fn draw(l: Look, t: float) -> str {
+    let bg = rgb(15, 21, 20)
+    let idle = rgb(21, 29, 27)
+    let done = rgb(43, 58, 55)
+    let line = rgb(38, 48, 46)
+    let ember = rgb(226, 104, 60)
+    let cols = float(l.cols)
+    let rows = float(l.rows)
+    let blocks = (cols / 4.0) * (rows / 4.0)
+    let p = t / l.block
+    let pc = p - ffloor(p / blocks) * blocks
+    let active = ffloor(pc)
+    let frac = pc - active
+    let k = 8.0
+    var step = frac * k - ffloor(frac * k)
+    step = step * 3.0
+    if step > 1.0 { step = 1.0 }
+    let kfrac = (ffloor(frac * k) + step) / k
+    let s = sin(l.tilt)
+    let d = rows * 1.9
+    var out: [str] = []
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + num(l.w) + " " + num(l.h) +
+        "\"><rect width=\"100%\" height=\"100%\" fill=\"" + css(bg) + "\"/>")
+    let gap = 0.06
+    for i in 0..l.rows {
+        let v = float(l.rows - 1 - i) - rows / 2.0
+        for j in 0..l.cols {
+            let x = float(j) - cols / 2.0
+            let b = ffloor(float(i) / 4.0) * (cols / 4.0) + ffloor(float(j) / 4.0)
+            var glow = 0.0
+            var h = 0.0
+            var dn = 0.0
+            if b < active {
+                let age = pc - (b + 1.0)
+                glow = exp(-age * 1.1) * 0.7
+                h = 0.55 * (0.25 + 0.75 * exp(-age * 0.6))
+                dn = 1.0
+            } else if b == active {
+                glow = 0.6 + 0.4 * kfrac
+                h = 0.55 * kfrac
+                dn = kfrac * 0.99
+            }
+            var fade = (d + v * s - (d - rows / 2.0 * s)) / (rows * s)
+            if fade < 0.0 { fade = 0.0 }
+            if fade > 1.0 { fade = 1.0 }
+            fade = 1.0 - 0.6 * fade
+            let a = x + gap
+            let bb = x + 1.0 - gap
+            let n = v + gap
+            let fv = v + 1.0 - gap
+            if h > 0.001 {
+                let front = [project(l, a, n, 0.0), project(l, bb, n, 0.0), project(l, bb, n, h), project(l, a, n, h)]
+                let fc = mix(idle, ember, glow * 0.55)
+                out.push(poly(front, css(mix(bg, Rgb { r: fc.r * 0.85, g: fc.g * 0.85, b: fc.b * 0.85 }, fade))))
+            }
+            let top = [project(l, a, n, h), project(l, bb, n, h), project(l, bb, fv, h), project(l, a, fv, h)]
+            var edge = line
+            if glow > 0.05 { edge = mix(line, ember, glow) }
+            out.push(poly(top, css(mix(bg, edge, fade))))
+            let fill = mix(mix(idle, done, dn), ember, glow)
+            let inner = [project(l, a + 0.04, n + 0.04, h), project(l, bb - 0.04, n + 0.04, h),
+                         project(l, bb - 0.04, fv - 0.04, h), project(l, a + 0.04, fv - 0.04, h)]
+            out.push(poly(inner, css(mix(bg, fill, fade))))
+        }
+    }
+    out.push("</svg>\n")
+    return strings.join(out, "")
+}
+
+fn main() {
+    let args = os.args()
+    var dir = "."
+    if args.len() > 1 { dir = args[1] }
+    let wide = Look { w: 1440.0, h: 900.0, cols: 36, rows: 24, tilt: 0.9425, fx: 0.68, fy: 0.6, block: 1.4 }
+    let narrow = Look { w: 390.0, h: 176.0, cols: 16, rows: 12, tilt: 1.0472, fx: 0.5, fy: 0.5, block: 1.4 }
+    fs.write(dir + "/field-poster-wide.svg", draw(wide, 44.2)).unwrap()
+    fs.write(dir + "/field-poster-narrow.svg", draw(narrow, 44.2)).unwrap()
+    print("wrote the two posters to " + dir)
+}

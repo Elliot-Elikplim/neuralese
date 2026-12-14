@@ -1,0 +1,40 @@
+# String building benchmark: n short pieces appended to one string with +=, the same with s = s + ..., and the same
+# pieces collected in a list and joined once. Prints "name milliseconds" lines, best of three runs each, and the
+# length of the text built. Run by run.py next to the same work in Python (bench.py) and C (bench.c).
+import std.os
+import std.strings
+
+fn ms(t0: int) -> float { return float(os.clock_ns() - t0) / 1000000.0 }
+
+fn main() {
+    let n = int(os.args()[1])
+    var best = [1.0e18, 1.0e18, 1.0e18]
+    var size = 0
+    for run in 0..3 {
+        var t0 = os.clock_ns()
+        var s = ""
+        for i in 0..n { s += "item " + str(i) + "\n" }
+        var t = ms(t0)
+        if t < best[0] { best[0] = t }
+        size = s.len()
+
+        t0 = os.clock_ns()
+        var u = ""
+        for i in 0..n { u = u + "item " + str(i) + "\n" }
+        t = ms(t0)
+        if t < best[1] { best[1] = t }
+        if u != s { print("mismatch") }
+
+        t0 = os.clock_ns()
+        var parts: [str] = []
+        for i in 0..n { parts.push("item " + str(i) + "\n") }
+        let j = strings.join(parts, "")
+        t = ms(t0)
+        if t < best[2] { best[2] = t }
+        if j != s { print("mismatch") }
+    }
+    print("append " + str(best[0]))
+    print("plus " + str(best[1]))
+    print("join " + str(best[2]))
+    print("size " + str(size))
+}

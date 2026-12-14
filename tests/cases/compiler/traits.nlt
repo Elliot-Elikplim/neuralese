@@ -1,0 +1,529 @@
+# Moved from tests/compiler/test_traits.py. Format: tests/runner/README.md.
+=== test_show_eq_ord_defaults_and_generic_impls
+--- src
+trait Show {
+    fn show(self) -> str
+    fn shout(self) -> str { return self.show() + "!" }
+}
+struct Point { x: int, y: int }
+impl Show for Point {
+    fn show(self) -> str { return "(" + str(self.x) + ", " + str(self.y) + ")" }
+}
+impl Eq for Point {
+    fn eq(self, other: Point) -> bool { return self.x == other.x && self.y == other.y }
+}
+impl Ord for Point {
+    fn cmp(self, other: Point) -> int {
+        if self.x != other.x { return self.x.cmp(other.x) }
+        return self.y.cmp(other.y)
+    }
+}
+impl Show for int {
+    fn show(self) -> str { return "#" + str(self) }
+}
+fn describe<T: Show>(x: T) -> str { return x.shout() }
+fn biggest<T: Ord>(xs: [T]) -> T {
+    var b = xs[0]
+    for x in xs { if x > b { b = x } }
+    return b
+}
+struct Box<T> { v: T }
+impl Show for Box<T: Show> {
+    fn show(self) -> str { return "Box(" + self.v.show() + ")" }
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    let q = Point { x: 1, y: 3 }
+    print(p.show(), p.shout(), 5.show(), describe(p), describe(7))
+    print(p == q, p != q, p < q, p >= q, p == Point { x: 1, y: 2 })
+    print(biggest([p, q, Point { x: 0, y: 9 }]), biggest([3, 9, 2]), biggest(["b", "c", "a"]))
+    print(1.eq(1), 2.cmp(5), "b".cmp("a"), 1.5.cmp(1.5), true.eq(false), "x".eq("x"))
+    let b = Box { v: p }
+    print(b.show(), describe(Box { v: 3 }), describe(Box { v: Box { v: q } }))
+}
+--- out
+(1, 2) (1, 2)! #5 (1, 2)! #7!
+false true true false true
+Point { x: 1, y: 3 } 9 c
+true -1 1 0 false true
+Box((1, 2)) Box(#3)! Box(Box((1, 3)))!
+=== test_bounds_var_self_enums_and_hash_keys
+--- src
+trait Add2 {
+    fn plus(self, other: Self) -> Self
+}
+struct V { x: float, name: str }
+impl Add2 for V {
+    fn plus(self, other: V) -> V { return V { x: self.x + other.x, name: self.name + other.name } }
+}
+impl Add2 for str {
+    fn plus(self, other: str) -> str { return self + other }
+}
+fn total<T: Add2>(xs: [T]) -> T {
+    var acc = xs[0]
+    for i in 1..xs.len() { acc = acc.plus(xs[i]) }
+    return acc
+}
+trait Counter { fn bump(var self) }
+struct C { n: int }
+impl Counter for C { fn bump(var self) { self.n += 1 } }
+fn bump_all<T: Counter>(ys: [T]) -> [T] {
+    var xs = ys
+    for i in 0..xs.len() { xs[i].bump() }
+    return xs
+}
+enum Color { Red  Green  Rgb(int, int, int) }
+impl Eq for Color {
+    fn eq(self, other: Color) -> bool {
+        return self.code() == other.code()
+    }
+}
+impl Color {
+    fn code(self) -> int {
+        match self {
+            Red => return 1
+            Green => return 2
+            Rgb(r, g, b) => return r * 65536 + g * 256 + b
+        }
+    }
+}
+struct Bag<K: Hash> { m: {K: int} }
+impl Bag<K> {
+    fn add(var self, k: K) { self.m[k] = self.m.get(k, 0) + 1 }
+}
+fn uniq<T: Eq>(xs: [T]) -> [T] {
+    var out: [T] = []
+    for x in xs {
+        var seen = false
+        for y in out { if y == x { seen = true } }
+        if !seen { out.push(x) }
+    }
+    return out
+}
+fn main() {
+    print(total([V { x: 1.5, name: "a" }, V { x: 2.0, name: "b" }]), total(["x", "y", "z"]))
+    print(bump_all([C { n: 1 }, C { n: 5 }]))
+    print(Color.Red == Color.Red, Color.Rgb(0, 0, 1) == Color.Red, Color.Green != Color.Rgb(0, 0, 2))
+    print(uniq([Color.Red, Color.Green, Color.Rgb(0, 0, 1)]), uniq(["a", "b", "a"]))
+    var b: Bag<str> = Bag { m: {} }
+    b.add("q")
+    b.add("q")
+    print(b.m)
+}
+--- out
+V { x: 3.5, name: "ab" } xyz
+[C { n: 2 }, C { n: 6 }]
+true true false
+[Color.Red, Color.Green] ["a", "b"]
+{"q": 2}
+=== test_static_methods_and_supertraits
+--- src
+trait Monoid {
+    fn empty() -> Self
+    fn combine(self, other: Self) -> Self
+    fn twice(self) -> Self { return self.combine(self) }
+}
+impl Monoid for int {
+    fn empty() -> int { return 0 }
+    fn combine(self, other: int) -> int { return self + other }
+}
+impl Monoid for str {
+    fn empty() -> str { return "" }
+    fn combine(self, other: str) -> str { return self + other }
+}
+struct V { x: float, y: float }
+impl Monoid for V {
+    fn empty() -> V { return V { x: 0.0, y: 0.0 } }
+    fn combine(self, other: V) -> V { return V { x: self.x + other.x, y: self.y + other.y } }
+}
+fn concat<T: Monoid>(xs: [T]) -> T {
+    var acc = T.empty()
+    for x in xs { acc = acc.combine(x) }
+    return acc
+}
+struct Pair<A, B> { a: A, b: B }
+impl Monoid for Pair<A: Monoid, B: Monoid> {
+    fn empty() -> Pair<A, B> { return Pair { a: A.empty(), b: B.empty() } }
+    fn combine(self, other: Self) -> Self { return Pair { a: self.a.combine(other.a), b: self.b.combine(other.b) } }
+}
+trait Named: Eq {
+    fn name(self) -> str
+    fn same(self, other: Self) -> str {
+        if self == other { return self.name() + " is " + other.name() }
+        return self.name() + " is not " + other.name()
+    }
+}
+struct Dog { n: str }
+impl Eq for Dog { fn eq(self, other: Dog) -> bool { return self.n == other.n } }
+impl Named for Dog { fn name(self) -> str { return self.n } }
+fn first_dup<T: Named>(xs: [T]) -> str {
+    for i in 0..xs.len() { for j in 0..i { if xs[i] == xs[j] { return xs[i].name() } } }
+    return "none"
+}
+struct Ver { major: int, minor: int }
+impl Eq for Ver { fn eq(self, o: Ver) -> bool { return self.cmp(o) == 0 } }
+impl Ord for Ver {
+    fn cmp(self, o: Ver) -> int {
+        let c = self.major.cmp(o.major)
+        if c != 0 { return c }
+        return self.minor.cmp(o.minor)
+    }
+}
+fn main() {
+    print(concat([1, 2, 3]), concat(["a", "b"]), concat([V { x: 1.0, y: 2.0 }, V { x: 0.5, y: 0.5 }]))
+    print(int.empty(), 4.twice(), V.empty(), concat([Pair { a: 1, b: "x" }, Pair { a: 2, b: "y" }]))
+    let ps: [Pair<int, str>] = []
+    print(concat(ps))
+    let d = Dog { n: "rex" }
+    print(d.same(Dog { n: "rex" }), d.same(Dog { n: "fido" }), first_dup([d, Dog { n: "a" }, Dog { n: "a" }]))
+    print(Ver { major: 1, minor: 2 } < Ver { major: 1, minor: 10 }, Ver { major: 2, minor: 0 } == Ver { major: 2, minor: 0 })
+}
+--- out
+6 ab V { x: 1.5, y: 2.5 }
+0 8 V { x: 0.0, y: 0.0 } Pair { a: 3, b: "xy" }
+Pair { a: 0, b: "" }
+rex is rex rex is not fido a
+true true
+=== test_lists_with_user_types
+--- src
+import std.lists
+struct Card { rank: int, suit: str }
+impl Eq for Card { fn eq(self, o: Card) -> bool { return self.rank == o.rank && self.suit == o.suit } }
+impl Ord for Card {
+    fn cmp(self, o: Card) -> int {
+        let c = self.rank.cmp(o.rank)
+        if c != 0 { return c }
+        return self.suit.cmp(o.suit)
+    }
+}
+fn main() {
+    let cs = [Card { rank: 3, suit: "h" }, Card { rank: 1, suit: "s" }, Card { rank: 3, suit: "c" }]
+    print(lists.sorted(cs))
+    print(lists.max(cs), lists.contains(cs, Card { rank: 1, suit: "s" }), lists.index_of(cs, Card { rank: 3, suit: "c" }))
+    print(lists.sorted_by_key(cs, fn(c) => c.suit))
+}
+--- out
+[Card { rank: 1, suit: "s" }, Card { rank: 3, suit: "c" }, Card { rank: 3, suit: "h" }]
+Some(Card { rank: 3, suit: "h" }) true Some(2)
+[Card { rank: 3, suit: "c" }, Card { rank: 3, suit: "h" }, Card { rank: 1, suit: "s" }]
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Show for P { }\nfn main() { }-line 3: impl Show for P is missing fn show(self) -> str]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Show for P { }
+fn main() { }
+--- error
+line 3: impl Show for P is missing fn show(self) -> str
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Show for P { fn show(self) -> int { return 1 } }\nfn main() { }-line 3: show does not match trait Show: it must be fn show(self) -> str]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Show for P { fn show(self) -> int { return 1 } }
+fn main() { }
+--- error
+line 3: show does not match trait Show: it must be fn show(self) -> str
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Show for P { fn show(var self) -> str { return "" } }\nfn main() { }-line 3: show must take self, as trait Show declares it]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Show for P { fn show(var self) -> str { return "" } }
+fn main() { }
+--- error
+line 3: show must take self, as trait Show declares it
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Show for P { fn show(self) -> str { return "" }\n fn extra(self) { } }\nfn main() { }-line 4: extra is not a method of trait Show]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Show for P { fn show(self) -> str { return "" }
+ fn extra(self) { } }
+fn main() { }
+--- error
+line 4: extra is not a method of trait Show
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Nope for P { }\nfn main() { }-line 3: unknown trait 'Nope']
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Nope for P { }
+fn main() { }
+--- error
+line 3: unknown trait 'Nope'
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Show for P { fn show(self) -> str { return "" } }\nimpl Show for P { fn show(self) -> str { return "" } }\nfn main() { }-line 4: P implements Show twice]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Show for P { fn show(self) -> str { return "" } }
+impl Show for P { fn show(self) -> str { return "" } }
+fn main() { }
+--- error
+line 4: P implements Show twice
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Num for P { }\nfn main() { }-line 3: Num cannot be implemented; only float and int have it]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Num for P { }
+fn main() { }
+--- error
+line 3: Num cannot be implemented; only float and int have it
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn f<T: Show>(x: T) -> str { return x.show() }\nfn main() { print(f(P { x: 1 })) }-line 4: P does not implement Show, which f needs for T; add impl Show for P { fn show(self) -> str }]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn f<T: Show>(x: T) -> str { return x.show() }
+fn main() { print(f(P { x: 1 })) }
+--- error
+line 4: P does not implement Show, which f needs for T; add impl Show for P { fn show(self) -> str }
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn f<T: Show>(x: T) -> str { return x.nope() }\nfn main() { }-line 3: T has no method 'nope' (its bounds: Show)]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn f<T: Show>(x: T) -> str { return x.nope() }
+fn main() { }
+--- error
+line 3: T has no method 'nope' (its bounds: Show)
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn f<T>(x: T) -> T { return x + x }\nfn main() { }-line 3: T is not known to implement Num, which + needs; add the bound T: Num]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn f<T>(x: T) -> T { return x + x }
+fn main() { }
+--- error
+line 3: T is not known to implement Num, which + needs; add the bound T: Num
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn f<T>(x: T) -> T { return -x }\nfn main() { }-line 3: T is not known to implement Num, which negation needs; add the bound T: Num]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn f<T>(x: T) -> T { return -x }
+fn main() { }
+--- error
+line 3: T is not known to implement Num, which negation needs; add the bound T: Num
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn f<T: Num>(x: T) -> T { return x + x }\nfn main() { print(f(P { x: 1 })) }-line 4: P does not implement Num, which f needs for T (only float and int implement Num)]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn f<T: Num>(x: T) -> T { return x + x }
+fn main() { print(f(P { x: 1 })) }
+--- error
+line 4: P does not implement Num, which f needs for T (only float and int implement Num)
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn main() { print(P { x: 1 } == P { x: 1 }) }-line 3: P does not implement Eq, which == needs; add impl Eq for P { fn eq(self, other: P) -> bool }]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn main() { print(P { x: 1 } == P { x: 1 }) }
+--- error
+line 3: P does not implement Eq, which == needs; add impl Eq for P { fn eq(self, other: P) -> bool }
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn main() { print(P { x: 1 } < P { x: 1 }) }-line 3: P does not implement Ord, which < needs; add impl Ord for P { fn cmp(self, other: P) -> int }]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn main() { print(P { x: 1 } < P { x: 1 }) }
+--- error
+line 3: P does not implement Ord, which < needs; add impl Ord for P { fn cmp(self, other: P) -> int }
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Ord for P { fn cmp(self, o: P) -> int { return 0 } }\nfn main() { }-line 3: Ord requires Eq, so P needs impl Eq for P as well]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Ord for P { fn cmp(self, o: P) -> int { return 0 } }
+fn main() { }
+--- error
+line 3: Ord requires Eq, so P needs impl Eq for P as well
+=== test_trait_errors[impl int { fn hi(self) { } }\nfn main() { }-line 1: methods cannot be added to int directly; declare a trait and write impl Trait for int]
+--- src error nonl
+impl int { fn hi(self) { } }
+fn main() { }
+--- error
+line 1: methods cannot be added to int directly; declare a trait and write impl Trait for int
+=== test_trait_errors[trait Size { fn len(self) -> int }\nimpl Size for str { fn len(self) -> int { return 1 } }\nfn main() { }-line 2: str already has a method named 'len']
+--- src error nonl
+trait Size { fn len(self) -> int }
+impl Size for str { fn len(self) -> int { return 1 } }
+fn main() { }
+--- error
+line 2: str already has a method named 'len'
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nstruct Box<T> { v: T }\nimpl Show for Box<T: Show> { fn show(self) -> str { return self.v.show() } }\nfn f<T: Show>(x: T) -> str { return x.show() }\nfn main() { print(f(Box { v: 1 })) }-line 6: Box<int> does not implement Show, which f needs for T: impl Show for Box<T> needs T: Show, and int does not implement Show]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+struct Box<T> { v: T }
+impl Show for Box<T: Show> { fn show(self) -> str { return self.v.show() } }
+fn f<T: Show>(x: T) -> str { return x.show() }
+fn main() { print(f(Box { v: 1 })) }
+--- error
+line 6: Box<int> does not implement Show, which f needs for T: impl Show for Box<T> needs T: Show, and int does not implement Show
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nstruct S<T: Ord> { v: T }\nfn main() { let s = S { v: P { x: 1 } } }-line 4: P does not implement Ord, which S needs for T]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+struct S<T: Ord> { v: T }
+fn main() { let s = S { v: P { x: 1 } } }
+--- error
+line 4: P does not implement Ord, which S needs for T
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nfn main() { let m: {P: int} = {} }-line 3: map keys must be int, str or bool, not P]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+fn main() { let m: {P: int} = {} }
+--- error
+line 3: map keys must be int, str or bool, not P
+=== test_trait_errors[fn f<K>(k: K) { let m: {K: int} = {} }\nfn main() { }-line 1: map keys must be int, str or bool, not K; add the bound K: Hash]
+--- src error nonl
+fn f<K>(k: K) { let m: {K: int} = {} }
+fn main() { }
+--- error
+line 1: map keys must be int, str or bool, not K; add the bound K: Hash
+=== test_trait_errors[trait A { fn a(self) }\ntrait A { fn b(self) }\nfn main() { }-line 2: trait 'A' is defined twice]
+--- src error nonl
+trait A { fn a(self) }
+trait A { fn b(self) }
+fn main() { }
+--- error
+line 2: trait 'A' is defined twice
+=== test_trait_errors[trait P { fn a(self) }\nstruct P { }\nfn main() { }-line 1: 'P' is already a type]
+--- src error nonl
+trait P { fn a(self) }
+struct P { }
+fn main() { }
+--- error
+line 1: 'P' is already a type
+=== test_trait_errors[trait A: B { }\nfn main() { }-line 1: unknown trait 'B']
+--- src error nonl
+trait A: B { }
+fn main() { }
+--- error
+line 1: unknown trait 'B'
+=== test_trait_errors[trait A: B { }\ntrait B: A { }\nfn main() { }-line 1: trait A requires itself through B]
+--- src error nonl
+trait A: B { }
+trait B: A { }
+fn main() { }
+--- error
+line 1: trait A requires itself through B
+=== test_trait_errors[trait A: Eq { fn eq(self, o: Self) -> bool }\nfn main() { }-line 1: trait A and the trait it requires, Eq, both declare 'eq']
+--- src error nonl
+trait A: Eq { fn eq(self, o: Self) -> bool }
+fn main() { }
+--- error
+line 1: trait A and the trait it requires, Eq, both declare 'eq'
+=== test_trait_errors[trait A { fn go(self) }\ntrait B { fn go(self) }\nfn f<T: A + B>(x: T) { x.go() }\nfn main() { }-line 3: go is declared by both A and B, so T.go is ambiguous]
+--- src error nonl
+trait A { fn go(self) }
+trait B { fn go(self) }
+fn f<T: A + B>(x: T) { x.go() }
+fn main() { }
+--- error
+line 3: go is declared by both A and B, so T.go is ambiguous
+=== test_trait_errors[trait M { fn zero() -> Self }\nfn f<T: M>(x: T) -> T { return x.zero() }\nfn main() { }-T.zero belongs to the type: call it as T.zero(...)]
+--- src error nonl
+trait M { fn zero() -> Self }
+fn f<T: M>(x: T) -> T { return x.zero() }
+fn main() { }
+--- error
+T.zero belongs to the type: call it as T.zero(...)
+=== test_trait_errors[trait M { fn zero() -> Self }\nfn f<T>() -> T { return T.zero() }\nfn main() { }-line 2: T has no method 'zero' (its bounds: none)]
+--- src error nonl
+trait M { fn zero() -> Self }
+fn f<T>() -> T { return T.zero() }
+fn main() { }
+--- error
+line 2: T has no method 'zero' (its bounds: none)
+=== test_trait_errors[fn main() { let x: Self = 1 }-Self names the type an impl or trait is for, and can only be used inside one]
+--- src error nonl
+fn main() { let x: Self = 1 }
+--- error
+Self names the type an impl or trait is for, and can only be used inside one
+=== test_trait_errors[trait Show { fn show(self) -> str }\nstruct P { x: int }\nimpl Eq for int { fn eq(self, o: int) -> bool { return true } }\nfn main() { }-line 3: impl Eq for int: only traits declared in this module can be added to int]
+--- src error nonl
+trait Show { fn show(self) -> str }
+struct P { x: int }
+impl Eq for int { fn eq(self, o: int) -> bool { return true } }
+fn main() { }
+--- error
+line 3: impl Eq for int: only traits declared in this module can be added to int
+=== test_trait_errors[fn main() { print(true.cmp(false)) }-line 1: bool has no method 'cmp']
+--- src error nonl
+fn main() { print(true.cmp(false)) }
+--- error
+line 1: bool has no method 'cmp'
+=== test_trait_errors[trait T<X> { fn a(self) }\nfn main() { }-a trait takes no type parameters]
+--- src error nonl
+trait T<X> { fn a(self) }
+fn main() { }
+--- error
+a trait takes no type parameters
+=== test_trait_errors[trait T { fn a(self) }\nimpl T<int> for int { fn a(self) { } }\nfn main() { }-a trait takes no type arguments]
+--- src error nonl
+trait T { fn a(self) }
+impl T<int> for int { fn a(self) { } }
+fn main() { }
+--- error
+a trait takes no type arguments
+=== test_traits_across_modules
+--- src at=$WORK/main.nls
+import geo.shapes
+struct Circle { r: float }
+impl shapes.Area for Circle { fn area(self) -> float { return 3.0 * self.r * self.r } }
+fn biggest<T: shapes.Area>(a: T, b: T) -> float {
+    if a.area() > b.area() { return a.area() }
+    return b.area()
+}
+fn main() {
+    let s = shapes.Sq { side: 2.0 }
+    print(s.area(), s.describe(), Circle { r: 1.0 }.describe())
+    print(shapes.total([s, shapes.Sq { side: 1.0 }]), shapes.total([Circle { r: 2.0 }]), biggest(s, s))
+}
+--- dir geo
+--- file geo/shapes.nls
+pub trait Area {
+    fn area(self) -> float
+    fn describe(self) -> str { return "area " + str(self.area()) }
+}
+pub struct Sq { side: float }
+impl Area for Sq { fn area(self) -> float { return self.side * self.side } }
+pub fn total<T: Area>(xs: [T]) -> float {
+    var t = 0.0
+    for x in xs { t += x.area() }
+    return t
+}
+trait Hidden { fn h(self) }
+--- out
+4.0 area 4.0 area 3.0
+5.0 12.0 4.0
+=== test_module_trait_errors[files0-import geo.shapes\nimpl Eq for shapes.Sq { fn eq(self, o: shapes.Sq) -> bool { return true } }\nfn main() { }-impl Eq for shapes.Sq: a trait can only be implemented in the module that declares the trait or the type]
+--- src error at=$WORK/main.nls nonl
+import geo.shapes
+impl Eq for shapes.Sq { fn eq(self, o: shapes.Sq) -> bool { return true } }
+fn main() { }
+--- dir geo
+--- file geo/shapes.nls
+pub struct Sq { side: float }
+--- error
+impl Eq for shapes.Sq: a trait can only be implemented in the module that declares the trait or the type
+=== test_module_trait_errors[files1-import geo.shapes\nimpl shapes.Hidden for int { fn h(self) { } }\nfn main() { }-shapes.Hidden is private to shapes; mark it pub to use it here]
+--- src error at=$WORK/main.nls nonl
+import geo.shapes
+impl shapes.Hidden for int { fn h(self) { } }
+fn main() { }
+--- dir geo
+--- file geo/shapes.nls
+trait Hidden { fn h(self) }
+--- error
+shapes.Hidden is private to shapes; mark it pub to use it here
+=== test_module_trait_errors[files2-import geo.shapes\nimpl shapes.Area for int { fn area(self) -> float { return 1.0 } }\nfn main() { }-impl geo.shapes.Area for int: only traits declared in this module can be added to int]
+--- src error at=$WORK/main.nls nonl
+import geo.shapes
+impl shapes.Area for int { fn area(self) -> float { return 1.0 } }
+fn main() { }
+--- dir geo
+--- file geo/shapes.nls
+pub trait Area { fn area(self) -> float }
+--- error
+impl geo.shapes.Area for int: only traits declared in this module can be added to int
+=== test_module_trait_errors[files3-import geo.shapes\nfn f<T: shapes.Nope>(x: T) { }\nfn main() { }-module shapes has no trait 'Nope']
+--- src error at=$WORK/main.nls nonl
+import geo.shapes
+fn f<T: shapes.Nope>(x: T) { }
+fn main() { }
+--- dir geo
+--- file geo/shapes.nls
+pub trait Area { fn area(self) -> float }
+--- error
+module shapes has no trait 'Nope'

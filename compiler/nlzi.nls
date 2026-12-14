@@ -1,0 +1,419 @@
+# The NLZ reference interpreter (`neuralese run kernel.nls --interp`, decision 0039): runs an NLZ version 0 program
+# one instruction at a time on Tensor<f32> values, with any shapes and nothing compiled. It is the definition the
+# other backends (the C of compiler/kc.nls, std.kplan) are checked against, so it does each operation the plain way:
+# NumPy's broadcasting through the tensor runtime, and every element in float32.
+#
+# A value is a Tensor<f32>; a number in an instruction is a tensor with no axes. Collectives run as a group of one,
+# where each one is a copy, as in the native backend.
+
+import std.json
+
+pub struct Words { by_name: {str: json.Json} }
+
+fn err_at(op: str, msg: str) -> str { return op + ": " + msg }
+
+fn scalar(x: float) -> Tensor<f32> {
+    let t: Tensor<f32> = Tensor.full([], x)
+    return t
+}
+
+# x rounded to float32.
+fn f32r(x: float) -> float { return scalar(x).item() }
+
+fn ints(j: json.Json, what: str) -> Result<[int], str> {
+    var r: [int] = []
+    match j.as_list() {
+        Some(xs) => {
+            for x in xs {
+                match x.as_int() {
+                    Some(n) => r.push(n)
+                    None => return Err(what + " must be a list of integers")
+                }
+            }
+        }
+        None => return Err(what + " must be a list of integers")
+    }
+    return Ok(r)
+}
+
+fn attr_int(attrs: {str: json.Json}, key: str, d: int) -> Result<int, str> {
+    if !attrs.has(key) { return Ok(d) }
+    match attrs[key].as_int() {
+        Some(n) => return Ok(n)
+        None => return Err(key + " must be an integer")
+    }
+}
+
+fn attr_bool(attrs: {str: json.Json}, key: str) -> bool {
+    if !attrs.has(key) { return false }
+    return attrs[key].as_bool().unwrap_or(false)
+}
+
+# The shape both shapes broadcast to, NumPy's way.
+fn broadcast(a: [int], b: [int]) -> Result<[int], str> {
+    var n = a.len()
+    if b.len() > n { n = b.len() }
+    var r: [int] = []
+    for i in 0..n {
+        var x = 1
+        var y = 1
+        if i >= n - a.len() { x = a[i - (n - a.len())] }
+        if i >= n - b.len() { y = b[i - (n - b.len())] }
+        if x != y && x != 1 && y != 1 {
+            return Err("shapes " + str(a) + " and " + str(b) + " do not broadcast")
+        }
+        if x == 1 { r.push(y) } else { r.push(x) }
+    }
+    return Ok(r)
+}
+
+# The elements of t broadcast to shape, in order.
+fn flat(t: Tensor<f32>, shape: [int]) -> [float] {
+    var lead: [int] = []
+    for i in 0..shape.len() - t.ndim() { lead.push(1) }
+    var s = lead
+    for d in t.shape() { s.push(d) }
+    return t.reshape(s).expand(shape).contiguous().to_list()
+}
+
+fn from_flat(xs: [float], shape: [int]) -> Tensor<f32> {
+    if xs.len() == 0 {
+        let z: Tensor<f32> = Tensor.zeros(shape)
+        return z
+    }
+    let t: Tensor<f32> = Tensor.from(xs)
+    return t.reshape(shape)
+}
+
+fn norm_axis(axis: int, ndim: int, op: str) -> Result<int, str> {
+    var a = axis
+    if a < 0 { a = a + ndim }
+    if a < 0 || a >= ndim { return Err(err_at(op, "axis " + str(axis) + " is out of range for " + str(ndim) + " axes")) }
+    return Ok(a)
+}
+
+# frexp's exponent: x = m * 2^e with 0.5 <= |m| < 1, for x that is not 0.
+fn exponent(x: float) -> int {
+    var e = int(floor(log(abs(x)) / log(2.0))) + 1
+    while pow(2.0, float(e - 1)) > abs(x) { e = e - 1 }
+    while pow(2.0, float(e)) <= abs(x) { e = e + 1 }
+    return e
+}
+
+# Round half to even.
+fn rint(v: float) -> float {
+    let r = floor(v + 0.5)
+    if r - v == 0.5 && r - 2.0 * floor(r / 2.0) == 1.0 { return r - 1.0 }
+    return r
+}
+
+# One scale for the whole tensor, s = max(amax(x), 1e-12) / mx; x / s clamped to mx and rounded to a float with mbits
+# mantissa bits and exponents from emin (subnormals below), nearest even; then times s (tensorwise FP8 quantization).
+fn fp8(x: Tensor<f32>, mbits: int, emin: int, mx: float) -> Tensor<f32> {
+    var amax = 0.0
+    if x.numel() > 0 { amax = x.abs().max() }
+    var big = amax
+    if big < 1e-12 { big = 1e-12 }
+    let s = f32r(f32r(big) / mx)
+    let t = (x / s).clamp(0.0 - mx, mx)
+    var out: [float] = []
+    for v in t.contiguous().to_list() {
+        if v == 0.0 {
+            out.push(v)
+        } else {
+            var e = exponent(v) - 1
+            if e < emin { e = emin }
+            let q = pow(2.0, float(e - mbits))
+            out.push(rint(v / q) * q)
+        }
+    }
+    return from_flat(out, x.shape()) * s
+}
+
+fn scan(a0: Tensor<f32>, b0: Tensor<f32>, axis: int) -> Result<Tensor<f32>, str> {
+    let shape = broadcast(a0.shape(), b0.shape())?
+    let ax = norm_axis(axis, shape.len(), "scan")?
+    let a = from_flat(flat(a0, shape), shape)
+    let b = from_flat(flat(b0, shape), shape)
+    let out: Tensor<f32> = Tensor.zeros(shape)
+    var rest: [int] = []
+    for i in 0..shape.len() {
+        if i != ax { rest.push(shape[i]) }
+    }
+    var h: Tensor<f32> = Tensor.zeros(rest)
+    for t in 0..shape[ax] {
+        h = a.select(ax, t) * h + b.select(ax, t)
+        out.select(ax, t).copy_(h)
+    }
+    return Ok(out)
+}
+
+# np.take(x, idx, axis): the result's shape is x's with the axis replaced by idx's shape.
+fn gather(x: Tensor<f32>, idx: Tensor<f32>, axis: int) -> Result<Tensor<f32>, str> {
+    let xs = x.shape()
+    let ax = norm_axis(axis, xs.len(), "gather")?
+    var outer = 1
+    for i in 0..ax { outer = outer * xs[i] }
+    var inner = 1
+    for i in ax + 1..xs.len() { inner = inner * xs[i] }
+    let n = xs[ax]
+    let data = x.contiguous().to_list()
+    let ids = idx.contiguous().to_list()
+    var out: [float] = []
+    for o in 0..outer {
+        for f in ids {
+            var k = int(f)
+            if k < 0 { k = k + n }    # NumPy's take counts a negative index from the end
+            if k < 0 || k >= n { return Err(err_at("gather", "index " + str(k) + " is out of range for size " + str(n))) }
+            let base = (o * n + k) * inner
+            for j in 0..inner { out.push(data[base + j]) }
+        }
+    }
+    var shape: [int] = []
+    for i in 0..ax { shape.push(xs[i]) }
+    for d in idx.shape() { shape.push(d) }
+    for i in ax + 1..xs.len() { shape.push(xs[i]) }
+    return Ok(from_flat(out, shape))
+}
+
+fn elementwise2(a: Tensor<f32>, b: Tensor<f32>, op: str) -> Result<Tensor<f32>, str> {
+    let shape = broadcast(a.shape(), b.shape())?
+    let xs = flat(a, shape)
+    let ys = flat(b, shape)
+    var out: [float] = []
+    for i in 0..xs.len() {
+        if op == "gt" {
+            if xs[i] > ys[i] { out.push(1.0) } else { out.push(0.0) }
+        }
+    }
+    return Ok(from_flat(out, shape))
+}
+
+fn where3(c: Tensor<f32>, a: Tensor<f32>, b: Tensor<f32>) -> Result<Tensor<f32>, str> {
+    let shape = broadcast(broadcast(c.shape(), a.shape())?, b.shape())?
+    let cs = flat(c, shape)
+    let xs = flat(a, shape)
+    let ys = flat(b, shape)
+    var out: [float] = []
+    for i in 0..cs.len() {
+        if cs[i] != 0.0 { out.push(xs[i]) } else { out.push(ys[i]) }
+    }
+    return Ok(from_flat(out, shape))
+}
+
+fn value(a: json.Json, env: {str: Tensor<f32>}) -> Result<Tensor<f32>, str> {
+    match a.as_str() {
+        Some(name) => {
+            if !env.has(name) { return Err("no value named " + name) }
+            return Ok(env[name])
+        }
+        None => {}
+    }
+    match a.as_float() {
+        Some(x) => return Ok(scalar(x))
+        None => return Err("an argument is neither a name nor a number")
+    }
+}
+
+fn unary(op: str, x: Tensor<f32>) -> Option<Tensor<f32>> {
+    if op == "neg" { return Some(0.0 - x) }
+    if op == "exp" { return Some(x.exp()) }
+    if op == "log" { return Some(x.log()) }
+    if op == "tanh" { return Some(x.tanh()) }
+    if op == "sin" { return Some(x.sin()) }
+    if op == "cos" { return Some(x.cos()) }
+    if op == "relu" { return Some(x.relu()) }
+    if op == "sqrt" { return Some(x.sqrt()) }
+    if op == "recip" { return Some(1.0 / x) }
+    if op == "bf16" { return Some(x.bf16().f32()) }
+    if op == "grad_bf16" || op == "grad_fp8_e5m2" { return Some(x.clone()) }
+    if op == "all_to_all" || op == "all_reduce_sum" || op == "sum_values" { return Some(x.clone()) }
+    if op == "fp8_e4m3" { return Some(fp8(x, 3, -6, 448.0)) }
+    if op == "fp8_e5m2" { return Some(fp8(x, 2, -14, 57344.0)) }
+    return None
+}
+
+fn binary(op: str, a: Tensor<f32>, b: Tensor<f32>) -> Result<Option<Tensor<f32>>, str> {
+    if op == "add" || op == "sub" || op == "mul" || op == "div" || op == "max" || op == "min" || op == "gt" || op == "matmul" {
+        if op == "matmul" {
+            if a.ndim() == 0 || b.ndim() == 0 { return Err(err_at(op, "needs tensors with at least one axis")) }
+            return Ok(Some(a @ b))
+        }
+        let _ = broadcast(a.shape(), b.shape())?
+        if op == "add" { return Ok(Some(a + b)) }
+        if op == "sub" { return Ok(Some(a - b)) }
+        if op == "mul" { return Ok(Some(a * b)) }
+        if op == "div" { return Ok(Some(a / b)) }
+        if op == "max" { return Ok(Some(a.maximum(b))) }
+        if op == "min" { return Ok(Some(a.minimum(b))) }
+        return Ok(Some(elementwise2(a, b, op)?))
+    }
+    return Ok(None)
+}
+
+# One base operation.
+fn base(op: str, args: [json.Json], attrs: {str: json.Json}, env: {str: Tensor<f32>}) -> Result<Tensor<f32>, str> {
+    if op == "const" {
+        var shape: [int] = []
+        if attrs.has("shape") { shape = ints(attrs["shape"], "const's shape")? }
+        if args.len() != 1 { return Err(err_at(op, "takes one number")) }
+        match args[0].as_float() {
+            Some(x) => {
+                let t: Tensor<f32> = Tensor.full(shape, x)
+                return Ok(t)
+            }
+            None => return Err(err_at(op, "takes a number"))
+        }
+    }
+    var v: [Tensor<f32>] = []
+    for a in args { v.push(value(a, env)?) }
+    if op == "fill" {
+        if v.len() != 2 { return Err(err_at(op, "takes a number and a tensor")) }
+        let t: Tensor<f32> = Tensor.full(v[1].shape(), v[0].item())
+        return Ok(t)
+    }
+    if v.len() == 1 {
+        match unary(op, v[0]) {
+            Some(t) => return Ok(t)
+            None => {}
+        }
+    }
+    if v.len() == 2 {
+        match binary(op, v[0], v[1])? {
+            Some(t) => return Ok(t)
+            None => {}
+        }
+    }
+    if op == "where" && v.len() == 3 { return where3(v[0], v[1], v[2]) }
+    if (op == "sum" || op == "maxr") && v.len() == 1 {
+        let ax = norm_axis(attr_int(attrs, "axis", -1)?, v[0].ndim(), op)?
+        let keep = attr_bool(attrs, "keep")
+        if op == "sum" { return Ok(v[0].sum(ax, keep)) }
+        return Ok(v[0].max(ax, keep))
+    }
+    if op == "transpose" && v.len() == 1 {
+        let n = v[0].ndim()
+        var perm: [int] = []
+        if attrs.has("perm") { perm = ints(attrs["perm"], "transpose's perm")? }
+        if perm.len() == 0 {
+            if n < 2 { return Err(err_at(op, "needs two axes or more")) }
+            for i in 0..n - 2 { perm.push(i) }
+            perm.push(n - 1)
+            perm.push(n - 2)
+        }
+        if perm.len() != n { return Err(err_at(op, "perm has " + str(perm.len()) + " axes, the tensor " + str(n))) }
+        return Ok(v[0].permute(perm).contiguous())
+    }
+    if op == "reshape" && v.len() == 1 {
+        if !attrs.has("shape") { return Err(err_at(op, "needs a shape")) }
+        let shape = ints(attrs["shape"], "reshape's shape")?
+        return Ok(v[0].contiguous().reshape(shape))
+    }
+    if op == "scan" && v.len() == 2 { return scan(v[0], v[1], attr_int(attrs, "axis", 0)?) }
+    if op == "gather" && v.len() == 2 { return gather(v[0], v[1], attr_int(attrs, "axis", 0)?) }
+    if op == "shape" && v.len() == 1 {
+        let ax = norm_axis(attr_int(attrs, "axis", 0)?, v[0].ndim(), op)?
+        return Ok(scalar(float(v[0].shape()[ax])))
+    }
+    return Err("unknown operation " + op + " with " + str(v.len()) + " arguments")
+}
+
+fn copy_env(env: {str: Tensor<f32>}) -> {str: Tensor<f32>} {
+    var r: {str: Tensor<f32>} = {}
+    for k in env.keys() { r[k] = env[k] }
+    return r
+}
+
+fn names(j: json.Json) -> [str] {
+    var r: [str] = []
+    match j.as_str() {
+        Some(s) => {
+            r.push(s)
+            return r
+        }
+        None => {}
+    }
+    for x in j.as_list().unwrap_or([]) { r.push(x.as_str().unwrap_or("")) }
+    return r
+}
+
+fn run_body(body: json.Json, env: {str: Tensor<f32>}, words: Words) -> Result<int, str> {
+    for ins in body.as_list().unwrap_or([]) {
+        let parts = ins.as_list().unwrap_or([])
+        if parts.len() < 2 { return Err("an instruction needs a destination and an operation") }
+        let op = parts[1].as_str().unwrap_or("")
+        var attrs: {str: json.Json} = {}
+        var last = parts.len()
+        match parts[parts.len() - 1].as_map() {
+            Some(m) => {
+                attrs = m
+                last = parts.len() - 1
+            }
+            None => {}
+        }
+        var args: [json.Json] = []
+        for i in 2..last { args.push(parts[i]) }
+        if op == "loop" {
+            if args.len() != 1 { return Err("loop: takes a count") }
+            let n = int(value(args[0], env)?.item())
+            var carry: [str] = []
+            if attrs.has("carry") { carry = names(attrs["carry"]) }
+            let inner = attrs.get("body", json.Json.Arr([]))
+            for i in 0..n {
+                let local = copy_env(env)
+                local["i"] = scalar(float(i))
+                let _ = run_body(inner, local, words)?
+                for c in carry {
+                    if !local.has(c) { return Err("loop: no value named " + c + " to carry") }
+                    env[c] = local[c]
+                }
+            }
+        } else if op == "call" {
+            if args.len() < 1 { return Err("call: needs a word") }
+            let name = args[0].as_str().unwrap_or("")
+            if !words.by_name.has(name) { return Err("call: no word named " + name) }
+            let w = words.by_name[name]
+            let params = names(w.get("params").unwrap_or(json.Json.Arr([])))
+            if params.len() != args.len() - 1 {
+                return Err("call: " + name + " takes " + str(params.len()) + " arguments, not " + str(args.len() - 1))
+            }
+            var local: {str: Tensor<f32>} = {}
+            for k in 0..params.len() { local[params[k]] = value(args[k + 1], env)? }
+            let _ = run_body(w.get("body").unwrap_or(json.Json.Arr([])), local, words)?
+            let rets = names(w.get("returns").unwrap_or(json.Json.Arr([])))
+            let dsts = names(parts[0])
+            if rets.len() != dsts.len() { return Err("call: " + name + " gives " + str(rets.len()) + " values") }
+            for k in 0..rets.len() {
+                if !local.has(rets[k]) { return Err("call: " + name + " does not set " + rets[k]) }
+                env[dsts[k]] = local[rets[k]]
+            }
+        } else {
+            let dst = parts[0].as_str().unwrap_or("")
+            env[dst] = base(op, args, attrs, env)?
+        }
+    }
+    return Ok(0)
+}
+
+# Run program p on its inputs; gives the outputs by name, in the program's order.
+pub fn run(p: json.Json, inputs: {str: Tensor<f32>}) -> Result<{str: Tensor<f32>}, str> {
+    let env = copy_env(inputs)
+    let ins = names(p.get("inputs").unwrap_or(json.Json.Arr([])))
+    for name in ins {
+        if !env.has(name) { return Err("no value given for the input " + name) }
+    }
+    let words = Words { by_name: p.get("words").unwrap_or(json.Json.Obj({})).as_map().unwrap_or({}) }
+    let _ = run_body(p.get("body").unwrap_or(json.Json.Arr([])), env, words)?
+    var outs: {str: Tensor<f32>} = {}
+    for name in names(p.get("outputs").unwrap_or(json.Json.Arr([]))) {
+        if !env.has(name) { return Err("the program does not set its output " + name) }
+        outs[name] = env[name]
+    }
+    return Ok(outs)
+}
+
+# The output names, in order.
+pub fn outputs(p: json.Json) -> [str] { return names(p.get("outputs").unwrap_or(json.Json.Arr([]))) }
+
+# The input names, in order.
+pub fn inputs(p: json.Json) -> [str] { return names(p.get("inputs").unwrap_or(json.Json.Arr([]))) }

@@ -1,0 +1,93 @@
+# std.web: the browser, for web programs (docs/reference/web.md). Requests to a server run in the background and
+# call a function with the response; in a component, that function renders the component again when it returns.
+#
+#   import std.web
+#   import std.json
+#
+#   component Posts() {
+#       state posts: [str] = []
+#       state error = ""
+#       on mount {
+#           web.get("/api/posts", fn(r: web.Response) {
+#               if r.ok() { posts = titles(r.body) } else { error = r.problem() }
+#           })
+#       }
+#       view { ... }
+#   }
+#
+# A request to another origin needs the server's CORS headers, and the origin in the site block's connect setting,
+# since the page's Content-Security-Policy allows only its own origin otherwise. Native programs use std.http.
+
+extern fn nls_web_fetch(method: str, url: str, headers: [str], body: str, done: fn(int, str, str))
+extern fn nls_web_frame(step: fn(float) -> bool)
+extern fn nls_web_matches(query: str) -> bool
+extern fn nls_web_on_visible(id: str, seen: fn(bool))
+extern fn nls_web_focus(id: str)
+extern fn nls_web_lock_scroll(on: bool)
+
+# A server's answer: its status code and body, or the reason no answer came (error, with status 0).
+pub struct Response { status: int, body: str, error: str }
+
+impl Response {
+    # Whether the request reached the server and it answered 200 to 299.
+    pub fn ok(self) -> bool { return self.error == "" && self.status >= 200 && self.status < 300 }
+
+    # What went wrong, for showing: the error, or the status; "" for an ok response.
+    pub fn problem(self) -> str {
+        if self.error != "" { return self.error }
+        if self.ok() { return "" }
+        return "the server answered " + str(self.status)
+    }
+}
+
+# GET url, then done with the response.
+pub fn get(url: str, done: fn(Response)) { request("GET", url, [], "", done) }
+
+# POST body as JSON to url, then done with the response.
+pub fn post_json(url: str, body: str, done: fn(Response)) {
+    request("POST", url, ["content-type: application/json"], body, done)
+}
+
+# Any method, with headers written "name: value", then done with the response.
+pub fn request(method: str, url: str, headers: [str], body: str, done: fn(Response)) {
+    nls_web_fetch(method, url, headers, body, fn(status: int, text: str, error: str) {
+        done(Response { status: status, body: text, error: error })
+    })
+}
+
+# Call step before each frame the browser draws, with the seconds since the frame before (0.0 the first time), for
+# as long as it returns true. In a component, each call renders the component again, so state that step changes
+# moves on screen: a rotation, a position, a counter.
+#
+#   state angle = 0.0
+#   state running = true
+#   on mount { web.frame(fn(dt: float) -> bool { angle = angle + dt; return running }) }
+#   on unmount { running = false }
+pub fn frame(step: fn(float) -> bool) { nls_web_frame(step) }
+
+# Whether the page matches a CSS media query now: "(prefers-reduced-motion: reduce)", "(prefers-color-scheme: dark)",
+# "(min-width: 900px)". False where the browser cannot tell (no window, or no matchMedia).
+#
+#   if web.matches("(prefers-reduced-motion: reduce)") { draw_once() } else { web.frame(step) }
+pub fn matches(query: str) -> bool { return nls_web_matches(query) }
+
+# Whether the person asked their system for less motion. Animations should stop or hold one still frame then.
+pub fn reduced_motion() -> bool { return matches("(prefers-reduced-motion: reduce)") }
+
+# Call seen(true) when the element with this id comes on screen and seen(false) when it leaves, for as long as the
+# page is open: to pause drawing that nobody can see. Call it in `on mount`, once the element is on the page. Where
+# the browser cannot tell (no IntersectionObserver), seen(true) is called once. In a component, each call renders
+# the component again.
+#
+#   state on_screen = true
+#   on mount { web.on_visible("scene", fn(v: bool) { on_screen = v }) }
+pub fn on_visible(id: str, seen: fn(bool)) { nls_web_on_visible(id, seen) }
+
+# Move keyboard focus to the element with this id once the page has drawn the change that is under way, so a
+# handler can open a menu and focus its first control in one step. Nothing happens when there is no such element.
+#
+#   fn open_menu() { open = true; web.focus("menu-close") }
+pub fn focus(id: str) { nls_web_focus(id) }
+
+# Stop the page behind a dialog or drawer from scrolling while it is open (true), and let it scroll again (false).
+pub fn lock_scroll(on: bool) { nls_web_lock_scroll(on) }

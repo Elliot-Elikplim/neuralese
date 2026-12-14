@@ -1,0 +1,77 @@
+# std.strings: text helpers.
+#   import std.strings
+#   strings.join(["a", "b"], ", ")
+
+extern fn nls_str_join(parts: [str], sep: str) -> str
+
+# One allocation for the whole result, so joining n parts takes time in proportion to the total length.
+pub fn join(parts: [str], sep: str) -> str { return nls_str_join(parts, sep) }
+
+pub fn repeat(s: str, n: int) -> str {
+    var parts: [str] = []
+    for i in 0..n { parts.push(s) }
+    return nls_str_join(parts, "")
+}
+
+pub fn pad_left(s: str, width: int, fill: str) -> str {
+    let n = s.chars().len()
+    if n >= width { return s }
+    return repeat(fill, width - n) + s
+}
+
+pub fn pad_right(s: str, width: int, fill: str) -> str {
+    let n = s.chars().len()
+    if n >= width { return s }
+    return s + repeat(fill, width - n)
+}
+
+pub fn reverse(s: str) -> str {
+    let cs = s.chars()
+    var out: [str] = []
+    var i = cs.len() - 1
+    while i >= 0 {
+        out.push(cs[i])
+        i -= 1
+    }
+    return nls_str_join(out, "")
+}
+
+pub fn is_digit(c: str) -> bool {
+    return c.len() == 1 && ord(c) >= 48 && ord(c) <= 57
+}
+
+# The int written in s (spaces around it allowed), or None if s is not a whole number or is out of range.
+pub fn parse_int(s: str) -> Option<int> {
+    let t = s.trim()
+    var start = 0
+    if t.starts_with("-") || t.starts_with("+") { start = 1 }
+    if start == t.len() { return None }
+    let cs = t.chars()
+    for i in start..cs.len() {
+        if !is_digit(cs[i]) { return None }
+    }
+    # Compare the digits with the limit as text, so a number out of range is None instead of an overflow panic.
+    var digits = t.slice(start, t.len())
+    while digits.len() > 1 && digits.starts_with("0") { digits = digits.slice(1, digits.len()) }
+    var limit = "9223372036854775807"
+    if t.starts_with("-") { limit = "9223372036854775808" }
+    if digits.len() > limit.len() || (digits.len() == limit.len() && digits > limit) { return None }
+    if t.starts_with("-") && digits == limit { return Some(-9223372036854775807 - 1) }
+    return Some(int(t))
+}
+
+# s split into words at runs of spaces, tabs and newlines.
+pub fn words(s: str) -> [str] {
+    var out: [str] = []
+    var cur = ""
+    for c in s.chars() {
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            if cur.len() > 0 { out.push(cur) }
+            cur = ""
+        } else {
+            cur += c
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    return out
+}

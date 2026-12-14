@@ -1,0 +1,444 @@
+# Moved from tests/gpu/test_gpu.py. Format: tests/runner/README.md.
+=== test_failed_check_at_exit
+fake: cuda
+--- src run
+
+import std.gpu
+
+@kernel
+fn boom(x: Tensor<f32>, i: int) {
+    x[i] = 1.0
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    boom.launch(1, [1, 1], x, 7)
+    print("launched")
+    
+}
+--- out
+launched
+--- code
+101
+--- err-has
+index 7 is out of range for x of 4 elements (in kernel boom)
+=== test_failed_check_at_copy_back
+fake: cuda
+--- src run
+
+import std.gpu
+
+@kernel
+fn boom(x: Tensor<f32>, i: int) {
+    x[i] = 1.0
+}
+
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    boom.launch(1, [1, 1], x, 7)
+    print("launched")
+    print(x.to("cpu"))
+}
+--- out
+launched
+--- code
+101
+--- err-has
+(in kernel boom)
+=== test_launch_sizes
+fake: cuda
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    saxpy.launch(0, 4, 2.0, x, x)
+}
+--- code
+101
+--- err-has
+grid size (blocks) of a launch of saxpy must be from 1 to 2147483647, got 0
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    saxpy.launch(1, 2048, 2.0, x, x)
+}
+--- code
+101
+--- err-has
+a block of 2048 threads along x is more than cuda:0 allows (1024)
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    saxpy.launch(1, [1, 1, 1, 1], 2.0, x, x)
+}
+--- code
+101
+--- err-has
+is 1 to 3 numbers, got 4
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4]).to("cuda")
+    saxpy.launch(1, [32, 64], 2.0, x, x)
+}
+--- code
+101
+--- err-has
+a block of 2048 threads is more than it can run with
+=== test_cpu_and_gpu_tensors_mixed[x, y.to("cuda")-y is on cuda:0, and an earlier tensor given to kernel saxpy is on the CPU]
+fake: cuda
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4])
+    let y: Tensor<f32> = Tensor.zeros([4])
+    saxpy.launch(1, 4, 2.0, x, y.to("cuda"))
+}
+--- code
+101
+--- err-has
+panic at line 10:
+y is on cuda:0, and an earlier tensor given to kernel saxpy is on the CPU
+=== test_cpu_and_gpu_tensors_mixed[x.to("cuda"), y-y is on the CPU, and an earlier tensor given to kernel saxpy is on cuda:0; move it there]
+fake: cuda
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4])
+    let y: Tensor<f32> = Tensor.zeros([4])
+    saxpy.launch(1, 4, 2.0, x.to("cuda"), y)
+}
+--- code
+101
+--- err-has
+panic at line 10:
+y is on the CPU, and an earlier tensor given to kernel saxpy is on cuda:0; move it there
+=== test_matmul_errors[a.matmul(a)-cannot multiply shapes [3, 4] and [3, 4]]
+fake: cuda cublas
+--- src run
+fn main() {
+    let a: Tensor<f32> = Tensor.zeros([3, 4]).to("cuda")
+    let b: Tensor<f32> = Tensor.zeros([3, 4, 5]).to("cuda")
+    let d: Tensor<f32> = Tensor.zeros([2, 3, 4]).to("cuda")
+    let c = a.matmul(a)
+}
+--- code
+101
+--- err-has
+panic at line 5:
+cannot multiply shapes [3, 4] and [3, 4]
+=== test_matmul_errors[d.matmul(b)-cannot multiply shapes [2, 3, 4] and [3, 4, 5] on the GPU: the batch axes must be the same]
+fake: cuda cublas
+--- src run
+fn main() {
+    let a: Tensor<f32> = Tensor.zeros([3, 4]).to("cuda")
+    let b: Tensor<f32> = Tensor.zeros([3, 4, 5]).to("cuda")
+    let d: Tensor<f32> = Tensor.zeros([2, 3, 4]).to("cuda")
+    let c = d.matmul(b)
+}
+--- code
+101
+--- err-has
+panic at line 5:
+cannot multiply shapes [2, 3, 4] and [3, 4, 5] on the GPU: the batch axes must be the same
+=== test_matmul_errors[a.matmul(Tensor.zeros([4]).to("cpu"))-CPU]
+fake: cuda cublas
+--- src run
+fn main() {
+    let a: Tensor<f32> = Tensor.zeros([3, 4]).to("cuda")
+    let b: Tensor<f32> = Tensor.zeros([3, 4, 5]).to("cuda")
+    let d: Tensor<f32> = Tensor.zeros([2, 3, 4]).to("cuda")
+    let c = a.matmul(Tensor.zeros([4]).to("cpu"))
+}
+--- code
+101
+--- err-has
+panic at line 5:
+CPU
+=== test_matmul_errors[Tensor.arange(4).reshape([2, 2]).to("cuda").matmul(Tensor.arange(4).reshape([2, 2]).to("cuda"))-f32 or f64]
+fake: cuda cublas
+--- src run
+fn main() {
+    let a: Tensor<f32> = Tensor.zeros([3, 4]).to("cuda")
+    let b: Tensor<f32> = Tensor.zeros([3, 4, 5]).to("cuda")
+    let d: Tensor<f32> = Tensor.zeros([2, 3, 4]).to("cuda")
+    let c = Tensor.arange(4).reshape([2, 2]).to("cuda").matmul(Tensor.arange(4).reshape([2, 2]).to("cuda"))
+}
+--- code
+101
+--- err-has
+panic at line 5:
+f32 or f64
+=== test_kernel_called_directly
+--- src error
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() { saxpy(1.0, Tensor.zeros([1]), Tensor.zeros([1])) }
+--- error
+runs on the GPU
+=== test_launch_argument_count
+--- src error
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.zeros([4])
+    saxpy.launch(1, 4, x, x)
+}
+--- error
+argument
+=== test_launch_argument_type
+--- src error
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f64> = Tensor.zeros([4])
+    saxpy.launch(1, 4, 2.0, x, x)
+}
+--- error
+f32
+=== test_kernel_has_one_method
+--- src error
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() { saxpy.run() }
+--- error
+one method, launch
+=== test_kernel_body_unsupported
+--- src error
+@kernel
+fn k(x: Tensor<f32>) { print("hi") }
+fn main() {}
+--- error
+kernel
+=== test_round_trip_and_devices
+fake: cuda
+--- src run
+
+fn main() {
+    let x: Tensor<i64> = Tensor.arange(6).reshape([2, 3])
+    let g = x.to("cuda:0")
+    print(g.device())
+    print(g.shape())
+    let back = g.to("cpu")
+    print(back.device())
+    print(back.equal(x))
+    let t = x.t()
+    print(t.to("cuda").to("cpu").equal(t))
+    let r = g.reshape([3, -1])
+    print(r.device())
+    print(r.shape())
+    print(r.to("cpu").equal(x.reshape([3, 2])))
+    print(g.view([6]).to("cpu").to_list())
+}
+--- out
+cuda:0
+[2, 3]
+cpu
+true
+true
+cuda:0
+[3, 2]
+true
+[0, 1, 2, 3, 4, 5]
+--- code
+0
+=== test_cpu_tensor_to_kernel
+fake: cuda
+--- src run
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+fn main() {
+    let x: Tensor<f32> = Tensor.arange(5).f32()
+    let y: Tensor<f32> = Tensor.ones([5])
+    saxpy.launch(2, 4, 2.0, x, y)
+    print(y.to_list())
+}
+--- env
+FAKE_CUDA_LOG=1
+--- out
+[1.0, 3.0, 5.0, 7.0, 9.0]
+--- code
+0
+--- err-not
+launch
+=== test_matmul_kernel_without_cublas[f32]
+fake: cublas
+--- src run
+
+fn same(a: Tensor<f32>, b: Tensor<f32>) -> bool {
+    return a.to("cuda").matmul(b.to("cuda")).to("cpu").equal(a.matmul(b))
+}
+
+fn main() {
+    let a: Tensor<f32> = Tensor.arange(12).f32().reshape([3, 4]) - 5.0
+    let b: Tensor<f32> = Tensor.arange(20).f32().reshape([4, 5]) * 0.5
+    print(same(a, b))
+    let v: Tensor<f32> = Tensor.arange(4).f32() + 1.0
+    print(same(v, b))
+    print(same(a, v))
+    print(same(v, v))
+    let ba: Tensor<f32> = Tensor.arange(24).f32().reshape([2, 3, 4])
+    let bb: Tensor<f32> = Tensor.arange(40).f32().reshape([2, 4, 5]) - 7.0
+    print(same(ba, bb))
+    print(same(ba, v))
+    let c = a.to("cuda").matmul(b.to("cuda"))
+    print(c.device())
+    print(c.shape())
+    let e: Tensor<f32> = Tensor.zeros([3, 0])
+    let f: Tensor<f32> = Tensor.zeros([0, 2])
+    print(e.to("cuda").matmul(f.to("cuda")).to("cpu").equal(e.matmul(f)))
+}
+--- env
+NLS_CUBLAS=off
+FAKE_CUDA_LOG=1
+--- out
+true
+true
+true
+true
+true
+true
+cuda:0
+[3, 5]
+true
+--- code
+0
+--- err-not
+cublas
+--- err-has
+launch nlsk_std_Dgpu_Dmatmul__f32 grid 1 1 1 block 16 16 1
+launch nlsk_std_Dgpu_Dmatmul__f32 grid 1 1 2 block 16 16 1
+=== test_matmul_kernel_without_cublas[f64]
+fake: cublas
+--- src run
+
+fn same(a: Tensor<f64>, b: Tensor<f64>) -> bool {
+    return a.to("cuda").matmul(b.to("cuda")).to("cpu").equal(a.matmul(b))
+}
+
+fn main() {
+    let a: Tensor<f64> = Tensor.arange(12).f64().reshape([3, 4]) - 5.0
+    let b: Tensor<f64> = Tensor.arange(20).f64().reshape([4, 5]) * 0.5
+    print(same(a, b))
+    let v: Tensor<f64> = Tensor.arange(4).f64() + 1.0
+    print(same(v, b))
+    print(same(a, v))
+    print(same(v, v))
+    let ba: Tensor<f64> = Tensor.arange(24).f64().reshape([2, 3, 4])
+    let bb: Tensor<f64> = Tensor.arange(40).f64().reshape([2, 4, 5]) - 7.0
+    print(same(ba, bb))
+    print(same(ba, v))
+    let c = a.to("cuda").matmul(b.to("cuda"))
+    print(c.device())
+    print(c.shape())
+    let e: Tensor<f64> = Tensor.zeros([3, 0])
+    let f: Tensor<f64> = Tensor.zeros([0, 2])
+    print(e.to("cuda").matmul(f.to("cuda")).to("cpu").equal(e.matmul(f)))
+}
+--- env
+NLS_CUBLAS=off
+FAKE_CUDA_LOG=1
+--- out
+true
+true
+true
+true
+true
+true
+cuda:0
+[3, 5]
+true
+--- code
+0
+--- err-not
+cublas
+--- err-has
+launch nlsk_std_Dgpu_Dmatmul__f64 grid 1 1 1 block 16 16 1
+launch nlsk_std_Dgpu_Dmatmul__f64 grid 1 1 2 block 16 16 1
+=== test_matmul_kernel_large_grid
+fake: cuda
+--- src run
+
+fn main() {
+    let a: Tensor<f64> = Tensor.arange(150 * 3).f64().reshape([150, 3]) - 50.0
+    let b: Tensor<f64> = Tensor.arange(3 * 140).f64().reshape([3, 140]) * 0.25
+    print(a.to("cuda").matmul(b.to("cuda")).to("cpu").equal(a.matmul(b)))
+}
+--- env
+NLS_CUBLAS=off
+FAKE_CUDA_LOG=1
+--- out
+true
+--- code
+0
+--- err-has
+launch nlsk_std_Dgpu_Dmatmul__f64 grid 3 3 1 block 16 16 1
+=== test_program_imports_std_gpu_itself
+fake: cuda
+--- src run
+
+import std.gpu as g
+fn main() {
+    let a: Tensor<f32> = Tensor.arange(4).f32().reshape([2, 2])
+    print(a.to("cuda").matmul(a.to("cuda")).to("cpu").equal(a.matmul(a)))
+    print(g.count())
+}
+--- env
+NLS_CUBLAS=off
+--- out
+true
+1
+--- code
+0

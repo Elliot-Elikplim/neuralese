@@ -1,0 +1,17 @@
+{
+  "name": "neuralese-web-tests",
+  "private": true,
+  "description": "React, esbuild and jsdom for testing the web target (docs/decisions/0006-front-end-programs.md)",
+  "devDependencies": {
+    "@radix-ui/react-slot": "1.5.3",
+    "@tailwindcss/cli": "4.3.5",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "esbuild": "0.28.2",
+    "jsdom": "31.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "3.7.3",
+    "tailwindcss": "4.3.5"
+  }
+}

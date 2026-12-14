@@ -1,0 +1,234 @@
+# Runtime code written in Neuralese (docs/decisions/0018-runtime-in-neuralese.md).
+#
+# `nlsc rt SRC HEADER` compiles the module SRC to C and writes the result into HEADER (a runtime header such as
+# nls_core.h), between the marker lines below, replacing what was there. `nlsc rt SRC HEADER check` writes nothing
+# and fails when HEADER does not hold exactly that C.
+#
+# The C is the program part of what `nlsc c` gives for SRC: no main, no pasted runtime. A function whose name starts
+# with nls_ keeps that name in C, so the compilers' lowering (s.trim() to nls_str_trim(s)) reaches it unchanged.
+# Every other name the module defines at file scope gets nls_rt_ and the module's name in front (nls_rt_str_ for
+# str.nls), so it cannot meet a name of the program the header is pasted into, or of another module. Local names, the runtime's names and C's are left as they are.
+
+import std.fs
+import std.strings
+import cgen
+import dumps
+
+pub fn begin_marker(src: str) -> str {
+    return "/* -- generated from " + src + " by `nlsc rt`; edit the Neuralese and run `make regen` -- */"
+}
+pub fn end_marker() -> str { return "/* -- end of generated code -- */" }
+
+# Where sub first starts in s, or -1.
+fn at(s: str, sub: str) -> int {
+    match s.find(sub) {
+        Some(i) => return i
+        None => return -1
+    }
+}
+
+fn is_start(c: int) -> bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+fn is_part(c: int) -> bool { return is_start(c) || (c >= 48 && c <= 57) }
+
+# The end of the comment, string or character literal that starts at b[i], or i when none does.
+fn skip(b: bytes, i: int) -> int {
+    let n = b.len()
+    if b[i] == 47 && i + 1 < n && b[i + 1] == 42 {  # /* ... */
+        var j = i + 2
+        while j + 1 < n && !(b[j] == 42 && b[j + 1] == 47) { j += 1 }
+        if j + 1 < n { return j + 2 }
+        return n
+    }
+    if b[i] == 47 && i + 1 < n && b[i + 1] == 47 {  # // to the end of the line
+        var j = i + 2
+        while j < n && b[j] != 10 { j += 1 }
+        return j
+    }
+    if b[i] == 34 || b[i] == 39 {  # "..." or '...'
+        let q = b[i]
+        var j = i + 1
+        while j < n && b[j] != q {
+            if b[j] == 92 { j += 1 }
+            j += 1
+        }
+        if j < n { return j + 1 }
+        return n
+    }
+    return i
+}
+
+# The end of the identifier or number at b[i] (a number such as 0x1fULL is one token, so its letters are no name).
+fn word_end(b: bytes, i: int) -> int {
+    var j = i + 1
+    while j < b.len() && (is_part(b[j]) || (!is_start(b[i]) && b[j] == 46)) { j += 1 }
+    return j
+}
+
+# The last identifier in text outside comments and literals, or "".
+fn last_name(text: str) -> str {
+    let b = cgen.utf8(text)
+    var out = ""
+    var i = 0
+    while i < b.len() {
+        let j = skip(b, i)
+        if j > i {
+            i = j
+        } else if is_part(b[i]) {
+            let e = word_end(b, i)
+            if is_start(b[i]) { out = text.slice(i, e) }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+# The name a line of the program part defines at file scope, or "" for a line inside a function.
+fn defined(l: str) -> str {
+    if l.starts_with("typedef struct ") {
+        let rest = l.slice(15, l.len())
+        let sp = at(rest, " ")
+        if sp < 0 { return "" }
+        return rest.slice(0, sp)
+    }
+    if !l.starts_with("static ") { return "" }
+    var head = l
+    if l.starts_with("static struct {") {  # a string literal: static struct { ... } NAME = { ... };
+        let close = at(l, "} ")
+        if close < 0 { return "" }
+        head = l.slice(close + 2, l.len())
+    }
+    var cut = head.len()
+    for stop in ["(", "="] {
+        let k = at(head, stop)
+        if k >= 0 && k < cut { cut = k }
+    }
+    return last_name(head.slice(0, cut))
+}
+
+# The C name for a global the module defines: its own name for a function nls_x (C f_nls__x, as cgen.cid writes
+# it), prefix and the name for anything else.
+fn c_name(w: str, prefix: str) -> str {
+    if w.starts_with("f_nls_") { return strings.join(w.slice(2, w.len()).split("__"), "_") }
+    return prefix + w
+}
+
+# text with every identifier that names holds replaced by its new name.
+fn rename(text: str, names: {str: str}) -> str {
+    let b = cgen.utf8(text)
+    var parts: [str] = []
+    var from = 0
+    var i = 0
+    while i < b.len() {
+        let j = skip(b, i)
+        if j > i {
+            i = j
+        } else if is_part(b[i]) {
+            let e = word_end(b, i)
+            if is_start(b[i]) {
+                let w = text.slice(i, e)
+                if names.has(w) {
+                    parts.push(text.slice(from, i))
+                    parts.push(names[w])
+                    from = e
+                }
+            }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    parts.push(text.slice(from, text.len()))
+    return strings.join(parts, "")
+}
+
+# The C for the runtime module text (file is its name in the repository), or an error in the form dumps.c gives.
+pub fn generate(text: str, file: str) -> Result<str, str> {
+    var src = text
+    if !src.contains("fn main(") { src = src + "\nfn main() {}\n" }  # the checker wants a program
+    let c = dumps.c(src, file)
+    if c.starts_with("error\t") { return Err(c) }
+    let mark = "/* -- program -- */\n"
+    let p = at(c, mark)
+    let m = at(c, "int main(int argc")
+    if p < 0 || m < 0 { return Err("error\t0\t0\tthe C for " + file + " has no program part") }
+    let part = c.slice(p + mark.len(), m)
+    var lines: [str] = []
+    var skipping = false
+    for l in part.split("\n") {  # main is not runtime code
+        if l == "static int f_main(void);" { continue }
+        if l == "static int f_main(void) {" { skipping = true }
+        if skipping {
+            if l == "}" { skipping = false }
+            continue
+        }
+        if l != "" { lines.push(l) }
+    }
+    let base = file.split("/")[file.split("/").len() - 1]
+    let prefix = "nls_rt_" + base.slice(0, base.len() - 4) + "_"   # the module's name without .nls
+    var names: {str: str} = {}
+    for l in lines {
+        let d = defined(l)
+        if d != "" { names[d] = c_name(d, prefix) }
+    }
+    return Ok(rename(strings.join(lines, "\n"), names) + "\n")
+}
+
+# Write (or with check, compare) the generated part of header. Returns the exit code.
+pub fn run(src_path: str, header_path: str, check: bool) -> int {
+    var text = ""
+    match fs.read(src_path) {
+        Ok(t) => { text = t }
+        Err(e) => {
+            print("cannot read " + src_path + ": " + e)
+            return 1
+        }
+    }
+    var header = ""
+    match fs.read(header_path) {
+        Ok(t) => { header = t }
+        Err(e) => {
+            print("cannot read " + header_path + ": " + e)
+            return 1
+        }
+    }
+    let name = "src/neuralese/runtime/nls/" + src_path.split("/")[src_path.split("/").len() - 1]
+    var code = ""
+    match generate(text, name) {
+        Ok(c) => { code = c }
+        Err(e) => {
+            print(e)
+            return 1
+        }
+    }
+    let begin = begin_marker(name)
+    let section = begin + "\n" + code + end_marker()
+    let a = at(header, begin)
+    var updated = ""
+    if a < 0 {
+        updated = header + "\n" + section + "\n"
+    } else {
+        let e = at(header, end_marker())
+        if e < a {
+            print(header_path + " has the start of " + name + "'s generated code but not its end")
+            return 1
+        }
+        updated = header.slice(0, a) + section + header.slice(e + end_marker().len(), header.len())
+    }
+    if check {
+        if updated == header { return 0 }
+        print(header_path + " does not hold the C that " + name + " compiles to; run `make regen`")
+        return 1
+    }
+    if updated != header {
+        match fs.write(header_path, updated) {
+            Ok(_) => {}
+            Err(e) => {
+                print("cannot write " + header_path + ": " + e)
+                return 1
+            }
+        }
+    }
+    return 0
+}

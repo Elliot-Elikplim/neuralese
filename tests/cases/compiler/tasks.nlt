@@ -1,0 +1,509 @@
+# Moved from tests/compiler/test_tasks.py. Format: tests/runner/README.md.
+=== test_tasks_take_turns_and_share_lists
+--- src
+import std.os
+
+fn work(name: str, n: int, log: [str]) -> int {
+    var s = 0
+    for i in 0..n {
+        s += i
+        log.push(name + str(i))
+        os.sleep_ms(0)
+    }
+    return s
+}
+
+fn main() {
+    var log: [str] = []
+    let a = task(fn() => work("a", 3, log))
+    let b = task(fn() => work("b", 3, log))
+    print(a.is_done(), log.len())
+    let x = a.await
+    let y = b.await
+    print(x, y, a.is_done(), b.is_done())
+    print(log)
+}
+--- out
+false 0
+3 3 true true
+["a0", "b0", "a1", "b1", "a2", "b2"]
+--- src tsan
+import std.os
+
+fn work(name: str, n: int, log: [str]) -> int {
+    var s = 0
+    for i in 0..n {
+        s += i
+        log.push(name + str(i))
+        os.sleep_ms(0)
+    }
+    return s
+}
+
+fn main() {
+    var log: [str] = []
+    let a = task(fn() => work("a", 3, log))
+    let b = task(fn() => work("b", 3, log))
+    print(a.is_done(), log.len())
+    let x = a.await
+    let y = b.await
+    print(x, y, a.is_done(), b.is_done())
+    print(log)
+}
+--- out
+false 0
+3 3 true true
+["a0", "b0", "a1", "b1", "a2", "b2"]
+=== test_sleeping_tasks_wake_in_time_order
+--- src
+import std.os
+
+fn main() {
+    var log: [str] = []
+    let slow = task(fn() {
+        os.sleep_ms(60)
+        log.push("slow")
+    })
+    let quick = task(fn() {
+        os.sleep_ms(20)
+        log.push("quick")
+    })
+    let mid = task(fn() {
+        os.sleep_ms(40)
+        log.push("mid")
+    })
+    let t0 = os.clock_ns()
+    os.sleep_ms(30)                      # main waits on the timer too, so the others run meanwhile
+    log.push("main")
+    slow.await
+    let ms = (os.clock_ns() - t0) / 1000000
+    print(log)
+    print(ms >= 55 && ms < 1000)
+}
+--- out
+["quick", "main", "mid", "slow"]
+true
+--- src tsan
+import std.os
+
+fn main() {
+    var log: [str] = []
+    let slow = task(fn() {
+        os.sleep_ms(60)
+        log.push("slow")
+    })
+    let quick = task(fn() {
+        os.sleep_ms(20)
+        log.push("quick")
+    })
+    let mid = task(fn() {
+        os.sleep_ms(40)
+        log.push("mid")
+    })
+    let t0 = os.clock_ns()
+    os.sleep_ms(30)                      # main waits on the timer too, so the others run meanwhile
+    log.push("main")
+    slow.await
+    let ms = (os.clock_ns() - t0) / 1000000
+    print(log)
+    print(ms >= 55 && ms < 1000)
+}
+--- out
+["quick", "main", "mid", "slow"]
+true
+=== test_results_of_every_kind_and_unawaited_results_are_freed
+--- src
+struct Point {
+    x: int
+    y: int
+}
+
+enum Shape {
+    Dot(Point)
+    Line(Point, Point)
+}
+
+fn main() {
+    let words = task(fn() => ["one", "two"])
+    let p = task(fn() => Point { x: 1, y: 2 })
+    let s = task(fn() -> Shape {
+        return Shape.Line(Point { x: 0, y: 0 }, Point { x: 3, y: 4 })
+    })
+    let m = task(fn() -> {str: int} {
+        var r: {str: int} = {}
+        r["a"] = 1
+        return r
+    })
+    let f = task(fn() => fn(n: int) => n * 10)
+    let nothing = task(fn() {})
+    let g = f.await
+    print(words.await, p.await, s.await, m.await, g(4))
+    nothing.await
+    let dropped = task(fn() => ["never", "awaited"])
+    print(dropped.is_done())
+}
+--- out
+["one", "two"] Point { x: 1, y: 2 } Shape.Line(Point { x: 0, y: 0 }, Point { x: 3, y: 4 }) {"a": 1} 40
+false
+--- src tsan
+struct Point {
+    x: int
+    y: int
+}
+
+enum Shape {
+    Dot(Point)
+    Line(Point, Point)
+}
+
+fn main() {
+    let words = task(fn() => ["one", "two"])
+    let p = task(fn() => Point { x: 1, y: 2 })
+    let s = task(fn() -> Shape {
+        return Shape.Line(Point { x: 0, y: 0 }, Point { x: 3, y: 4 })
+    })
+    let m = task(fn() -> {str: int} {
+        var r: {str: int} = {}
+        r["a"] = 1
+        return r
+    })
+    let f = task(fn() => fn(n: int) => n * 10)
+    let nothing = task(fn() {})
+    let g = f.await
+    print(words.await, p.await, s.await, m.await, g(4))
+    nothing.await
+    let dropped = task(fn() => ["never", "awaited"])
+    print(dropped.is_done())
+}
+--- out
+["one", "two"] Point { x: 1, y: 2 } Shape.Line(Point { x: 0, y: 0 }, Point { x: 3, y: 4 }) {"a": 1} 40
+false
+=== test_main_waits_for_its_tasks
+--- src
+import std.os
+
+fn main() {
+    let a = task(fn() {
+        os.sleep_ms(30)
+        print("a ends after main")
+    })
+    let b = task(fn() {
+        let c = task(fn() {
+            os.sleep_ms(10)
+            print("c, started by b, also runs")
+        })
+    })
+    print("main returns")
+}
+--- out
+main returns
+c, started by b, also runs
+a ends after main
+--- src tsan
+import std.os
+
+fn main() {
+    let a = task(fn() {
+        os.sleep_ms(30)
+        print("a ends after main")
+    })
+    let b = task(fn() {
+        let c = task(fn() {
+            os.sleep_ms(10)
+            print("c, started by b, also runs")
+        })
+    })
+    print("main returns")
+}
+--- out
+main returns
+c, started by b, also runs
+a ends after main
+=== test_each_thread_runs_its_own_tasks
+--- src
+import std.os
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    var hs: [Thread<int>] = []
+    for k in 0..4 {
+        hs.push(spawn(fn() -> int {
+            var log: [int] = []
+            var mine: [Task<int>] = []
+            for j in 0..50 {
+                mine.push(task(fn() -> int {
+                    os.sleep_ms(j % 3)
+                    log.push(j)
+                    return fib(12) + j
+                }))
+            }
+            let late = task(fn() {
+                os.sleep_ms(20)
+                log.push(-1)
+            })
+            var r = 0
+            for m in mine { r += m.await }
+            return r * 1000 + log.len()
+        }))
+    }
+    var tot = 0
+    for h in hs { tot += h.join() }
+    print(tot)
+}
+--- out
+33700200
+--- src tsan
+import std.os
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    var hs: [Thread<int>] = []
+    for k in 0..4 {
+        hs.push(spawn(fn() -> int {
+            var log: [int] = []
+            var mine: [Task<int>] = []
+            for j in 0..50 {
+                mine.push(task(fn() -> int {
+                    os.sleep_ms(j % 3)
+                    log.push(j)
+                    return fib(12) + j
+                }))
+            }
+            let late = task(fn() {
+                os.sleep_ms(20)
+                log.push(-1)
+            })
+            var r = 0
+            for m in mine { r += m.await }
+            return r * 1000 + log.len()
+        }))
+    }
+    var tot = 0
+    for h in hs { tot += h.join() }
+    print(tot)
+}
+--- out
+33700200
+=== test_stack_overflow_in_a_task
+--- src run
+fn deep(n: int, acc: [int]) -> int {
+    acc.push(n)
+    if n == 0 { return 0 }
+    return deep(n - 1, acc) + acc.len()
+}
+fn main() {
+    let fine = task(fn() => deep(1000, []))
+    print(fine.await)
+    let t = task(fn() => deep(10000000, []))
+    print(t.await)
+}
+--- out
+1001000
+--- code
+101
+--- err-has
+stack overflow in a task
+=== test_task_errors_at_run_time[var box: [Task<int>] = []\nlet a = task(fn() => box[1].await + 1)\nlet b = task(fn() => box[0].await + 1)\nbox.push(a)\nbox.push(b)-line 4: deadlock: every task on this thread is waiting for another task]
+--- src run
+fn main() {
+var box: [Task<int>] = []
+let a = task(fn() => box[1].await + 1)
+let b = task(fn() => box[0].await + 1)
+box.push(a)
+box.push(b)
+}
+--- code
+101
+--- err-has
+line 4: deadlock: every task on this thread is waiting for another task
+=== test_task_errors_at_run_time[let t = task(fn() => 5)\nprint(t.await)\nprint(t.await)-line 4: await on a task that was already awaited]
+--- src run
+fn main() {
+let t = task(fn() => 5)
+print(t.await)
+print(t.await)
+}
+--- code
+101
+--- err-has
+line 4: await on a task that was already awaited
+=== test_task_errors_at_run_time[var box: [Task<int>] = []\nlet a = task(fn() => box[0].await)\nbox.push(a)\nprint(a.await)-line 3: a task cannot await itself]
+--- src run
+fn main() {
+var box: [Task<int>] = []
+let a = task(fn() => box[0].await)
+box.push(a)
+print(a.await)
+}
+--- code
+101
+--- err-has
+line 3: a task cannot await itself
+=== test_task_errors_at_run_time[let t = task(fn() => 5)\nlet th = spawn(fn() => t.is_done())\nprint(th.join())-line 3: a Task cannot go to another thread]
+--- src run
+fn main() {
+let t = task(fn() => 5)
+let th = spawn(fn() => t.is_done())
+print(th.join())
+}
+--- code
+101
+--- err-has
+line 3: a Task cannot go to another thread
+=== test_task_errors_at_run_time[let t = task(fn() => 5)\nlet f = fn() => t.is_done()\nlet c: Channel<fn() -> bool> = channel()\nc.send(f)-line 5: a Task cannot go to another thread]
+--- src run
+fn main() {
+let t = task(fn() => 5)
+let f = fn() => t.is_done()
+let c: Channel<fn() -> bool> = channel()
+c.send(f)
+}
+--- code
+101
+--- err-has
+line 5: a Task cannot go to another thread
+=== test_task_errors_at_run_time[let t = task(fn() -> int {\nlet xs = [1, 2]\nreturn xs[5]\n})\nprint(t.await)-line 4: index 5 out of]
+--- src run
+fn main() {
+let t = task(fn() -> int {
+let xs = [1, 2]
+return xs[5]
+})
+print(t.await)
+}
+--- code
+101
+--- err-has
+line 4: index 5 out of
+=== test_task_type_errors[fn main() {\nlet t = task(5)\n}-task needs a function that takes no arguments]
+--- src error nonl
+fn main() {
+let t = task(5)
+}
+--- error type
+task needs a function that takes no arguments
+=== test_task_type_errors[fn main() {\nlet t = task(fn(x: int) => x)\n}-task needs a function that takes no arguments]
+--- src error nonl
+fn main() {
+let t = task(fn(x: int) => x)
+}
+--- error type
+task needs a function that takes no arguments
+=== test_task_type_errors[fn main() {\nlet t = task(fn() => 1)\nlet x: str = t.await\n}-str]
+--- src error nonl
+fn main() {
+let t = task(fn() => 1)
+let x: str = t.await
+}
+--- error type
+str
+=== test_task_type_errors[fn main() {\nlet t = task(fn() => 1)\nprint(t.await())\n}-await is written without parentheses]
+--- src error nonl
+fn main() {
+let t = task(fn() => 1)
+print(t.await())
+}
+--- error type
+await is written without parentheses
+=== test_task_type_errors[fn main() {\nlet t = task(fn() => 1)\nprint(t.join())\n}-Task<int> has no method 'join']
+--- src error nonl
+fn main() {
+let t = task(fn() => 1)
+print(t.join())
+}
+--- error type
+Task<int> has no method 'join'
+=== test_task_type_errors[fn main() {\nlet c: Channel<Task<int>> = channel()\n}-a Channel cannot hold a Task]
+--- src error nonl
+fn main() {
+let c: Channel<Task<int>> = channel()
+}
+--- error type
+a Channel cannot hold a Task
+=== test_task_type_errors[fn main() {\nlet c: Channel<[Task<int>]> = channel()\n}-a Channel cannot hold a Task]
+--- src error nonl
+fn main() {
+let c: Channel<[Task<int>]> = channel()
+}
+--- error type
+a Channel cannot hold a Task
+=== test_task_type_errors[fn main() {\nlet m: Mutex<Task<int>> = mutex(task(fn() => 1))\n}-a Mutex cannot hold a Task]
+--- src error nonl
+fn main() {
+let m: Mutex<Task<int>> = mutex(task(fn() => 1))
+}
+--- error type
+a Mutex cannot hold a Task
+=== test_task_type_errors[fn main() {\nlet h = spawn(fn() => task(fn() => 1))\n}-a thread cannot return a Task]
+--- src error nonl
+fn main() {
+let h = spawn(fn() => task(fn() => 1))
+}
+--- error type
+a thread cannot return a Task
+=== test_task_type_errors[struct Holder {\nt: Task<int>\n}\nfn main() {\nlet h = spawn(fn() => Holder { t: task(fn() => 1) })\n}-a thread cannot return a Task]
+--- src error nonl
+struct Holder {
+t: Task<int>
+}
+fn main() {
+let h = spawn(fn() => Holder { t: task(fn() => 1) })
+}
+--- error type
+a thread cannot return a Task
+=== test_task_type_errors[fn main() {\nlet x = 5\nprint(x.await)\n}-no fields]
+--- src error nonl
+fn main() {
+let x = 5
+print(x.await)
+}
+--- error type
+no fields
+=== test_programs_without_tasks_have_no_stack_checks
+--- file a.nls
+fn f(n: int) -> int { return n + 1 }
+fn main() {
+print(f(2))
+}
+--- file b.nls
+fn f(n: int) -> int { return n + 1 }
+fn main() {
+let t = task(fn() => f(2))
+print(t.await)
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let a = c_of("a.nls")
+    print("stack check without tasks:", after(a, "/* -- program -- */").contains("NLS_STACK_CHECK("))
+    print("tasks runtime without tasks:", a.contains("#define NLS_TASKS"))
+    print("stack check with a task:", after(c_of("b.nls"), "/* -- program -- */").contains("NLS_STACK_CHECK("))
+}
+--- out
+stack check without tasks: false
+tasks runtime without tasks: false
+stack check with a task: true

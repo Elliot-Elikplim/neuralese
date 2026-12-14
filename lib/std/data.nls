@@ -1,0 +1,349 @@
+# std.data: tables of typed columns, read from CSV or from .nld files (docs/decisions/0010-data-loading.md).
+#   import std.data
+#   let t = data.read_csv("train.csv")?           # column types found from the values: i64, f64 or str
+#   print(t.rows(), t.columns())
+#   let ages = t.ints("age")?
+#   let _ = t.write("train.nld")?                 # binary, columnar, read back in place
+#   let d = data.open("train.nld")?               # memory-mapped: nothing is read until it is used
+#   let x = d.group(["p0", "p1", "p2"], "pixels", "f32")?   # three columns become one shaped [3] column
+#
+#   var o = data.options()
+#   o.shuffle = true
+#   o.seed = 42
+#   let loader = data.loader(d, 256, o)?          # batches of number columns as tensors, gathered by worker threads
+#   for epoch in 0..10 {
+#       loader.start(epoch)                       # the order of rows depends only on the seed and the epoch
+#       for i in 0..loader.batches() {
+#           let b = loader.batch(i)?
+#           let x: Tensor<f32> = b.f32("pixels")? # shape [256, 3]
+#       }
+#   }
+#
+# A column has a name, an element type (i64, i32, f64, f32 or str) and a shape per row ([] for one value per row).
+# A Table is a small handle, like a std.io File: copies refer to the same table, and close() frees it early (tables
+# are freed when the program ends). Tables made by group, cast and select are new tables in memory; the table they
+# came from is unchanged.
+
+extern fn nls_sys_error() -> str
+extern fn nls_data_read_csv(path: str, sep: int, types: [str]) -> int
+extern fn nls_data_open(path: str, mode: int) -> int
+extern fn nls_data_close(h: int)
+extern fn nls_data_rows(h: int) -> int
+extern fn nls_data_parts(h: int) -> int
+extern fn nls_data_columns(h: int) -> [str]
+extern fn nls_data_col(h: int, name: str) -> int
+extern fn nls_data_dtype(h: int, c: int) -> str
+extern fn nls_data_shape(h: int, c: int) -> [int]
+extern fn nls_data_ints(h: int, c: int, r0: int, r1: int) -> [int]
+extern fn nls_data_floats(h: int, c: int, r0: int, r1: int) -> [float]
+extern fn nls_data_strs(h: int, c: int, r0: int, r1: int) -> [str]
+extern fn nls_data_write(h: int, path: str) -> int
+extern fn nls_data_write_shards(h: int, dir: str, rows: int) -> int
+extern fn nls_data_select(h: int, cols: [int]) -> int
+extern fn nls_data_cast(h: int, c: int, dtype: str) -> int
+extern fn nls_data_group(h: int, cols: [int], name: str, dtype: str) -> int
+extern fn nls_data_tensor_f32(h: int, c: int) -> Tensor<f32>
+extern fn nls_data_tensor_f64(h: int, c: int) -> Tensor<f64>
+extern fn nls_data_tensor_i32(h: int, c: int) -> Tensor<i32>
+extern fn nls_data_tensor_i64(h: int, c: int) -> Tensor<i64>
+extern fn nls_data_loader(h: int, bs: int, shuffle: bool, seed: int, workers: int, prefetch: int, drop_last: bool, group: int, cols: [str]) -> int
+extern fn nls_data_loader_batches(l: int) -> int
+extern fn nls_data_loader_start(l: int, epoch: int) -> int
+extern fn nls_data_loader_batch(l: int, i: int) -> int
+extern fn nls_data_loader_close(l: int)
+extern fn nls_data_batch_rows(l: int, i: int) -> int
+extern fn nls_data_batch_f32(l: int, i: int, name: str) -> Tensor<f32>
+extern fn nls_data_batch_f64(l: int, i: int, name: str) -> Tensor<f64>
+extern fn nls_data_batch_i32(l: int, i: int, name: str) -> Tensor<i32>
+extern fn nls_data_batch_i64(l: int, i: int, name: str) -> Tensor<i64>
+
+pub struct Table {
+    h: int
+}
+
+# How to read a CSV file. sep is one character (default ","); types gives each column's type in order ("i64",
+# "i32", "f64", "f32", "str", or "" to find it from the values), or is empty to find every type.
+pub struct Csv {
+    sep: str
+    types: [str]
+}
+
+fn checked(n: int) -> Result<int, str> {
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(n)
+}
+
+fn table(h: int) -> Result<Table, str> {
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(Table { h: h })
+}
+
+# Read a CSV file with a header line. A column is i64 if every value is an integer, f64 if every value is a
+# number, and str otherwise. An empty value in a number column is an error.
+pub fn read_csv(path: str) -> Result<Table, str> {
+    return table(nls_data_read_csv(path, 44, []))
+}
+
+pub fn read_csv_with(path: str, opts: Csv) -> Result<Table, str> {
+    var sep = 44
+    if opts.sep != "" {
+        let b = opts.sep.bytes()
+        if len(b) != 1 { return Err("the separator must be one character") }
+        sep = b[0]
+    }
+    return table(nls_data_read_csv(path, sep, opts.types))
+}
+
+# Open a .nld file, or a directory of shards written by write_shards, memory-mapped. Nothing is read until it is used.
+pub fn open(path: str) -> Result<Table, str> { return table(nls_data_open(path, 0)) }
+
+# The same, reading with pread instead of mapping the file.
+pub fn open_read(path: str) -> Result<Table, str> { return table(nls_data_open(path, 1)) }
+
+# Read a CSV file and write it as .nld; the number of rows.
+pub fn convert_csv(src: str, dst: str) -> Result<int, str> {
+    let t = read_csv(src)?
+    let n = t.write(dst)
+    t.close()
+    return n
+}
+
+impl Table {
+    pub fn rows(self) -> int { return nls_data_rows(self.h) }
+
+    # The number of files behind the table: 1, or the number of shards.
+    pub fn parts(self) -> int { return nls_data_parts(self.h) }
+
+    pub fn columns(self) -> [str] { return nls_data_columns(self.h) }
+
+    fn index(self, name: str) -> Result<int, str> { return checked(nls_data_col(self.h, name)) }
+
+    # "i64", "i32", "f64", "f32" or "str".
+    pub fn dtype(self, name: str) -> Result<str, str> {
+        let c = self.index(name)?
+        return Ok(nls_data_dtype(self.h, c))
+    }
+
+    # The shape of one row of the column: [] for one value per row.
+    pub fn shape(self, name: str) -> Result<[int], str> {
+        let c = self.index(name)?
+        return Ok(nls_data_shape(self.h, c))
+    }
+
+    # Every value of an integer column, row after row (a shaped column gives all of a row's values in turn).
+    pub fn ints(self, name: str) -> Result<[int], str> { return self.ints_range(name, 0, self.rows()) }
+
+    pub fn floats(self, name: str) -> Result<[float], str> { return self.floats_range(name, 0, self.rows()) }
+
+    pub fn strs(self, name: str) -> Result<[str], str> { return self.strs_range(name, 0, self.rows()) }
+
+    # The values of rows start up to end (not included).
+    pub fn ints_range(self, name: str, start: int, end: int) -> Result<[int], str> {
+        let c = self.index(name)?
+        let v = nls_data_ints(self.h, c, start, end)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(v)
+    }
+
+    pub fn floats_range(self, name: str, start: int, end: int) -> Result<[float], str> {
+        let c = self.index(name)?
+        let v = nls_data_floats(self.h, c, start, end)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(v)
+    }
+
+    pub fn strs_range(self, name: str, start: int, end: int) -> Result<[str], str> {
+        let c = self.index(name)?
+        let v = nls_data_strs(self.h, c, start, end)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(v)
+    }
+
+    # One value of a column with one value per row.
+    pub fn int_at(self, name: str, row: int) -> Result<int, str> {
+        let v = self.ints_range(name, row, row + 1)?
+        if len(v) != 1 { return Err("column \"" + name + "\" has more than one value per row") }
+        return Ok(v[0])
+    }
+
+    pub fn float_at(self, name: str, row: int) -> Result<float, str> {
+        let v = self.floats_range(name, row, row + 1)?
+        if len(v) != 1 { return Err("column \"" + name + "\" has more than one value per row") }
+        return Ok(v[0])
+    }
+
+    pub fn str_at(self, name: str, row: int) -> Result<str, str> {
+        let v = self.strs_range(name, row, row + 1)?
+        return Ok(v[0])
+    }
+
+    # A new table with only these columns, in this order.
+    pub fn select(self, names: [str]) -> Result<Table, str> {
+        var idx: [int] = []
+        for n in names { idx.push(self.index(n)?) }
+        return table(nls_data_select(self.h, idx))
+    }
+
+    # A new table with one number column converted: ints to any number type, floats to f64 or f32.
+    pub fn cast(self, name: str, dtype: str) -> Result<Table, str> {
+        let c = self.index(name)?
+        return table(nls_data_cast(self.h, c, dtype))
+    }
+
+    # A new table where these number columns are one column `name` of type dtype, shaped [their values per row],
+    # in the place of the first of them.
+    pub fn group(self, names: [str], name: str, dtype: str) -> Result<Table, str> {
+        var idx: [int] = []
+        for n in names { idx.push(self.index(n)?) }
+        return table(nls_data_group(self.h, idx, name, dtype))
+    }
+
+    # Write the table as one .nld file; the number of rows.
+    pub fn write(self, path: str) -> Result<int, str> { return checked(nls_data_write(self.h, path)) }
+
+    # Write the table as a directory of .nld shards of at most rows_per_shard rows each, with dataset.json listing
+    # them; the number of shards.
+    pub fn write_shards(self, dir: str, rows_per_shard: int) -> Result<int, str> {
+        return checked(nls_data_write_shards(self.h, dir, rows_per_shard))
+    }
+
+    # Free the table now. Using it afterwards is an error ("table is closed").
+    # A whole number column as one tensor, shaped [rows, the column's shape per row]. The method names the element
+    # type; a column of another type is an error that names its type.
+    pub fn f32(self, name: str) -> Result<Tensor<f32>, str> {
+        let c = self.index(name)?
+        let t = nls_data_tensor_f32(self.h, c)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn f64(self, name: str) -> Result<Tensor<f64>, str> {
+        let c = self.index(name)?
+        let t = nls_data_tensor_f64(self.h, c)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn i32(self, name: str) -> Result<Tensor<i32>, str> {
+        let c = self.index(name)?
+        let t = nls_data_tensor_i32(self.h, c)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn i64(self, name: str) -> Result<Tensor<i64>, str> {
+        let c = self.index(name)?
+        let t = nls_data_tensor_i64(self.h, c)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn close(self) { nls_data_close(self.h) }
+}
+
+# How a loader makes batches. Start from options() and change what you need.
+#   shuffle        a new order of rows each epoch (default false: rows in file order)
+#   seed           with the epoch number, decides the order; the same seed gives the same batches on any machine
+#   workers        threads gathering batches ahead of the loop (-1: one per processor, at most 8; 0: none, each
+#                  batch is gathered when it is asked for)
+#   prefetch       batches gathered ahead (-1: twice the workers)
+#   drop_last      leave out a final batch smaller than the batch size
+#   columns        the columns to load (empty: every number column)
+#   shard_shuffle  0 shuffles all rows together; n shuffles the order of the files of a sharded dataset and then rows
+#                  within each group of n files, so an epoch reads n files at a time (needs shuffle)
+pub struct Options {
+    shuffle: bool
+    seed: int
+    workers: int
+    prefetch: int
+    drop_last: bool
+    columns: [str]
+    shard_shuffle: int
+}
+
+pub fn options() -> Options {
+    return Options { shuffle: false, seed: 0, workers: -1, prefetch: -1, drop_last: false, columns: [], shard_shuffle: 0 }
+}
+
+# Batches of rows from a table. A loader holds the table: closing the table first is fine, and it is freed with the
+# loader. Like a Table, a Loader is a handle; close() stops its threads and frees it.
+pub struct Loader {
+    h: int
+}
+
+# One batch: its number columns are taken as tensors with the method for their type. A batch's tensors are the
+# batch's own memory; a Batch itself can only be read until the loader's next batch() or start().
+pub struct Batch {
+    l: int
+    i: int
+}
+
+pub fn loader(t: Table, batch_size: int, o: Options) -> Result<Loader, str> {
+    let h = nls_data_loader(t.h, batch_size, o.shuffle, o.seed, o.workers, o.prefetch, o.drop_last, o.shard_shuffle, o.columns)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(Loader { h: h })
+}
+
+impl Loader {
+    # Begin an epoch: the order of its rows, and the workers start on its first batches.
+    pub fn start(self, epoch: int) { let _ = nls_data_loader_start(self.h, epoch) }
+
+    # The number of batches in an epoch.
+    pub fn batches(self) -> int { return nls_data_loader_batches(self.h) }
+
+    # Batch i of the epoch: rows i * batch_size up to (i + 1) * batch_size of its order. Taken in order, batches
+    # come from the workers; any other batch is gathered when asked for.
+    pub fn batch(self, i: int) -> Result<Batch, str> {
+        let k = nls_data_loader_batch(self.h, i)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(Batch { l: self.h, i: k })
+    }
+
+    pub fn close(self) { nls_data_loader_close(self.h) }
+}
+
+impl Batch {
+    # The batch number and how many rows it has (the batch size, or fewer for a final short batch).
+    pub fn index(self) -> int { return self.i }
+
+    pub fn rows(self) -> int { return nls_data_batch_rows(self.l, self.i) }
+
+    pub fn f32(self, name: str) -> Result<Tensor<f32>, str> {
+        let t = nls_data_batch_f32(self.l, self.i, name)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn f64(self, name: str) -> Result<Tensor<f64>, str> {
+        let t = nls_data_batch_f64(self.l, self.i, name)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn i32(self, name: str) -> Result<Tensor<i32>, str> {
+        let t = nls_data_batch_i32(self.l, self.i, name)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+
+    pub fn i64(self, name: str) -> Result<Tensor<i64>, str> {
+        let t = nls_data_batch_i64(self.l, self.i, name)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(t)
+    }
+}

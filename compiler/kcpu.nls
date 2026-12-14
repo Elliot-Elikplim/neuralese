@@ -1,0 +1,411 @@
+# C from checked kernels, so that a kernel launched on CPU tensors runs on the CPU (docs/decisions/0014-kernel-features.md).
+# The C mirrors ptx.nls: every value is a fresh local written once, each operation is its own statement in the same
+# order, and every check is the PTX's check with the PTX's message, so the CPU and the GPU give the same bits and the
+# same errors. The runtime in runtime/nls_kcpu.h runs the threads and the barriers.
+#
+# For a kernel k the C is
+#   static void nlsc_k(nls_kt *T, <parameters>)           the kernel, once per thread
+#   static void nlsw_k(nls_kt *T, const unsigned long long *v)   its parameters unpacked from a launch's values
+# and a @device function d is static <type> nlsd_d(nls_kt *T, <parameters>). A tensor parameter x is two C
+# parameters, p_x (its elements) and n_x (their count), in the order of the PTX's address and count.
+
+import std.strings
+import kir
+
+fn ctype(t: str) -> str {
+    if t == "i64" { return "int64_t" }
+    if t == "f32" { return "float" }
+    if t == "f64" { return "double" }
+    if t == "f16" || t == "bf16" { return "uint16_t" }        # the code of an element (decision 0035)
+    if t == "f8e4m3" || t == "f8e5m2" { return "uint8_t" }
+    return "int32_t"   # i32, and bool as 0 or 1 as in the PTX
+}
+
+fn w(t: str) -> str {
+    if t == "i64" { return "64" }
+    return "32"
+}
+
+# A C string literal for plain ASCII text (names and messages).
+fn cstr(s: str) -> str {
+    var out = "\""
+    for c in s.chars() {
+        if c == "\"" || c == "\\" { out = out + "\\" + c }
+        else { out = out + c }
+    }
+    return out + "\""
+}
+
+fn lit(v: str, t: str) -> str {
+    if v.starts_with("0f") { return "nls_kf32(0x" + v.slice(2, v.len()) + "u)" }
+    if v.starts_with("0d") { return "nls_kf64(0x" + v.slice(2, v.len()) + "ull)" }
+    if t == "i64" {
+        if v == "-9223372036854775808" { return "INT64_MIN" }
+        return "INT64_C(" + v + ")"
+    }
+    if v == "-2147483648" { return "INT32_MIN" }
+    return "(int32_t)" + v
+}
+
+# The C names of an array: its elements and its count.
+fn arr(tn: str) -> str {
+    if tn.starts_with("$") { return "s_" + tn.slice(1, tn.len()) }
+    return "p_" + tn
+}
+fn cnt(tn: str) -> str {
+    if tn.starts_with("$") { return "n_" + tn.slice(1, tn.len()) }
+    return "n_" + tn
+}
+
+struct CEmit {
+    body: [str]
+    n: int
+    ind: str
+    types: {str: str}       # array name -> its kir type (T:f32, S:f32)
+    nshared: int
+    frags: {str: str}       # fragment local -> its type (FA:bf16, FB:bf16, FC), once declared
+    ck: str                 # prefix of the checked integer operations: nls_k, or nls_kt for the CPU's tensor messages
+}
+
+fn new_cemit() -> CEmit {
+    var b: [str] = []
+    var ts: {str: str} = {}
+    var fs: {str: str} = {}
+    return CEmit { body: b, n: 0, ind: "    ", types: ts, nshared: 0, frags: fs, ck: "nls_k" }
+}
+
+impl CEmit {
+    fn o(var self, line: str) { self.body.push(self.ind + line) }
+
+    fn open(var self, line: str) {
+        self.o(line)
+        self.ind = self.ind + "    "
+    }
+
+    fn close(var self, line: str) {
+        self.ind = self.ind.slice(4, self.ind.len())
+        self.o(line)
+    }
+
+    # A fresh local of type t holding value.
+    fn tmp(var self, t: str, value: str) -> str {
+        self.n += 1
+        let r = "t" + str(self.n)
+        self.o(ctype(t) + " " + r + " = " + value + ";")
+        return r
+    }
+
+    fn expr(var self, e: kir.K) -> str {
+        match e {
+            KLit(v, t, _) => return self.tmp(t, lit(v, t))
+            KVar(u, _, _) => return u
+            KUnary(op, xs, t, l) => {
+                let a = self.expr(xs[0])
+                if op == "!" { return self.tmp(t, a + " ^ 1") }
+                if op == "~" { return self.tmp(t, "~" + a) }
+                if kir.is_int(t) { return self.tmp(t, self.ck + "neg" + w(t) + "(" + a + ", " + str(l) + ", W)") }
+                return self.tmp(t, "-" + a)
+            }
+            KBinary(op, xs, t, l) => {
+                let a = self.expr(xs[0])
+                let b = self.expr(xs[1])
+                if kir.is_float(t) { return self.tmp(t, a + " " + op + " " + b) }
+                if op == "&" || op == "|" || op == "^" { return self.tmp(t, a + " " + op + " " + b) }
+                let tail = ", " + str(l) + ", W)"
+                if op == "<<" { return self.tmp(t, "nls_kshift" + w(t) + "(" + a + ", " + b + ", 0" + tail) }
+                if op == ">>" { return self.tmp(t, "nls_kshift" + w(t) + "(" + a + ", " + b + ", 1" + tail) }
+                if op == ">>>" { return self.tmp(t, "nls_kshift" + w(t) + "(" + a + ", " + b + ", 2" + tail) }
+                var name = "add"
+                if op == "-" { name = "sub" }
+                if op == "*" { name = "mul" }
+                if op == "/" { name = "div" }
+                if op == "%" { return self.tmp(t, "nls_krem" + w(t) + "(" + a + ", " + b + tail) }
+                return self.tmp(t, self.ck + name + w(t) + "(" + a + ", " + b + tail)
+            }
+            KCmp(op, xs, _, _) => {
+                let a = self.expr(xs[0])
+                let b = self.expr(xs[1])
+                return self.tmp("bool", "(" + a + " " + op + " " + b + ")")
+            }
+            KLogic(op, xs, _) => {
+                let a = self.expr(xs[0])
+                let r = self.tmp("bool", a)
+                if op == "&&" { self.open("if (" + r + ") {") } else { self.open("if (!" + r + ") {") }
+                let b = self.expr(xs[1])
+                self.o(r + " = " + b + ";")
+                self.close("}")
+                return r
+            }
+            KCast(to, xs, l) => return self.cast(to, xs[0], l)
+            KIndex(tn, xs, t, l) => {
+                let i = self.expr(xs[0])
+                self.o("nls_kindex(" + i + ", " + cnt(tn) + ", " + cstr(kir.shown_array(tn)) + ", " + str(l) + ", W);")
+                return self.tmp(t, arr(tn) + "[" + i + "]")
+            }
+            KLen(tn, _) => return cnt(tn)
+            KSpecial(name, a, _) => {
+                let ax = "[" + str(a) + "]"
+                if name == "thread_id" { return self.tmp("i64", "T->tid" + ax) }
+                if name == "block_id" { return self.tmp("i64", "T->bid" + ax) }
+                if name == "block_dim" { return self.tmp("i64", "T->bdim" + ax) }
+                if name == "grid_dim" { return self.tmp("i64", "T->gdim" + ax) }
+                return self.tmp("i64", "T->bid" + ax + " * T->bdim" + ax + " + T->tid" + ax)
+            }
+            KMath(f, xs, t, l) => {
+                let a = self.expr(xs[0])
+                if f == "f32_bits" { return self.tmp(t, "nls_kbits32(" + a + ")") }
+                if f == "f32_from_bits" { return self.tmp(t, "nls_kf32((uint32_t)" + a + ")") }
+                if f == "f64_bits" { return self.tmp(t, "nls_kbits64(" + a + ")") }
+                if f == "f64_from_bits" { return self.tmp(t, "nls_kf64((uint64_t)" + a + ")") }
+                var fs = ""
+                if t == "f32" { fs = "f" }
+                if f == "fma" {
+                    let b = self.expr(xs[1])
+                    let c = self.expr(xs[2])
+                    return self.tmp(t, "fma" + fs + "(" + a + ", " + b + ", " + c + ")")
+                }
+                if f == "min" || f == "max" {
+                    let b = self.expr(xs[1])
+                    if kir.is_float(t) { return self.tmp(t, "f" + f + fs + "(" + a + ", " + b + ")") }
+                    if f == "min" { return self.tmp(t, a + " < " + b + " ? " + a + " : " + b) }
+                    return self.tmp(t, a + " > " + b + " ? " + a + " : " + b)
+                }
+                if f == "abs" {
+                    if kir.is_int(t) {
+                        return self.tmp(t, a + " < 0 ? " + self.ck + "neg" + w(t) + "(" + a + ", " + str(l) + ", W) : " + a)
+                    }
+                    return self.tmp(t, "fabs" + fs + "(" + a + ")")
+                }
+                return self.tmp(t, f + fs + "(" + a + ")")   # sqrt floor ceil
+            }
+            KCall(name, xs, t, _) => {
+                var args = ["T"]
+                for x in xs { args.push(self.expr(x)) }
+                return self.tmp(t, name + "(" + strings.join(args, ", ") + ")")
+            }
+        }
+    }
+
+    fn cast(var self, to: str, x: kir.K, l: int) -> str {
+        let from = kir.ty_of(x)
+        let a = self.expr(x)
+        if from == to { return a }
+        if from == "i64" && to == "i32" { return self.tmp(to, "nls_kto32(" + a + ", " + str(l) + ", W)") }
+        if kir.is_float(from) && kir.is_int(to) {
+            return self.tmp(to, "nls_kf2i" + w(to) + "((double)" + a + ", " + str(l) + ", W)")
+        }
+        return self.tmp(to, "(" + ctype(to) + ")" + a)
+    }
+
+    fn cond(var self, c: kir.K) -> str { return self.expr(c) }
+
+    fn stmts(var self, ss: [kir.KS]) {
+        for s in ss { self.stmt(s) }
+    }
+
+    fn stmt(var self, s: kir.KS) {
+        match s {
+            KLet(u, t, x, _) => {
+                let v = self.expr(x)
+                self.o(ctype(t) + " " + u + " = " + v + ";")
+            }
+            KSet(u, x, _) => {
+                let v = self.expr(x)
+                self.o(u + " = " + v + ";")
+            }
+            KStore(tn, i, x, l) => {
+                let iv = self.expr(i)
+                self.o("nls_kindex(" + iv + ", " + cnt(tn) + ", " + cstr(kir.shown_array(tn)) + ", " + str(l) + ", W);")
+                let v = self.expr(x)
+                self.o(arr(tn) + "[" + iv + "] = " + v + ";")
+            }
+            KIf(c, a, b, _) => {
+                let v = self.cond(c)
+                self.open("if (" + v + ") {")
+                self.stmts(a)
+                if b.len() > 0 {
+                    self.close("} else {")
+                    self.ind = self.ind + "    "
+                    self.stmts(b)
+                }
+                self.close("}")
+            }
+            KWhile(c, body, _) => {
+                self.open("for (;;) {")
+                let v = self.cond(c)
+                self.o("if (!" + v + ") break;")
+                self.stmts(body)
+                self.close("}")
+            }
+            KFor(u, a, b, body, _) => {
+                let lo = self.expr(a)
+                let hi = self.expr(b)
+                self.open("for (int64_t " + u + " = " + lo + "; " + u + " < " + hi + "; " + u + "++) {")
+                self.stmts(body)
+                self.close("}")
+            }
+            KReturn(xs, _) => {
+                if xs.len() == 0 {
+                    self.o("return;")
+                } else {
+                    let v = self.expr(xs[0])
+                    self.o("return " + v + ";")
+                }
+            }
+            KShared(u, t, count, _) => {
+                self.o(ctype(t) + " *" + arr(u) + " = (" + ctype(t) + " *)T->sh[" + str(self.nshared) + "];")
+                self.o("const int64_t " + cnt(u) + " = " + str(count) + ";")
+                self.nshared += 1
+            }
+            KBarrier(l) => self.o("nls_kbarrier(T, " + str(l) + ");")
+            KLoad4(tn, b, us, t, l) => {
+                let bv = self.expr(b)
+                self.o("nls_kindex(" + bv + " + 3, " + cnt(tn) + ", " + cstr(kir.shown_array(tn)) + ", " + str(l) + ", W);")
+                for j in 0..4 { self.o(ctype(t) + " " + us[j] + " = " + arr(tn) + "[" + bv + " + " + str(j) + "];") }
+            }
+            KStore4(tn, b, xs, l) => {
+                let bv = self.expr(b)
+                self.o("nls_kindex(" + bv + " + 3, " + cnt(tn) + ", " + cstr(kir.shown_array(tn)) + ", " + str(l) + ", W);")
+                var vs: [str] = []
+                for x in xs { vs.push(self.expr(x)) }
+                for j in 0..4 { self.o(arr(tn) + "[" + bv + " + " + str(j) + "] = " + vs[j] + ";") }
+            }
+            KFrag(op, ns, xs, l) => self.frag(op, ns, xs, l)
+            KBreak(_) => self.o("break;")
+            KContinue(_) => self.o("continue;")
+            KFail(msg, xs, l) => {
+                var vs = ["0", "0"]
+                for i in 0..xs.len() { vs[i] = "(long long)" + self.expr(xs[i]) }
+                self.o("nls_kfail(" + str(l) + ", W, " + cstr(msg) + ", " + vs[0] + ", " + vs[1] + ");")
+            }
+        }
+    }
+}
+
+impl CEmit {
+    # A tensor-core fragment operation (decision 0030) through nls_kcpu.h's helpers: the same pieces, checks and
+    # messages as the PTX's ldmatrix, mma.sync and stores, with the products added in k order.
+    fn frag(var self, op: str, ns: [str], xs: [kir.K], l: int) {
+        let ln = str(l)
+        if op == "store" {
+            let e = ns[1]
+            var vs: [str] = []
+            for x in xs { vs.push(self.expr(x)) }
+            var enc = "0"
+            if kir.is_narrow(e) { enc = kir.cname("nlsd_", "std.gpu." + e + "_enc") }
+            self.o("nls_kfrag_store(T, &" + ns[3] + ", " + arr(ns[2]) + ", " + str(kir.elem_bytes(e)) + ", " +
+                   cnt(ns[2]) + ", " + strings.join(vs, ", ") + ", " + enc + ", " + cstr(kir.shown_array(ns[2])) +
+                   ", " + ln + ", W);")
+            return
+        }
+        let u = ns[0]
+        let t = ns[1]
+        if !self.frags.has(u) {
+            var ct = "nls_kfrag_c"
+            if t.starts_with("FA:") { ct = "nls_kfrag_a" }
+            if t.starts_with("FB:") { ct = "nls_kfrag_b" }
+            self.o(ct + " " + u + ";")
+            self.frags[u] = t
+        }
+        if op == "zero" {
+            self.o("nls_kfrag_zero(&" + u + ");")
+            return
+        }
+        if op == "mma" {
+            var k = "16"
+            if kir.is_fp8(kir.elem(self.frags[ns[2]])) { k = "32" }
+            self.o("nls_kfrag_mma(T, &" + u + ", &" + ns[2] + ", &" + ns[3] + ", &" + ns[4] + ", " + k + ");")
+            return
+        }
+        let e = kir.elem(t)
+        var vs: [str] = []
+        for x in xs { vs.push(self.expr(x)) }
+        let dec = kir.cname("nlsd_", "std.gpu." + e + "_dec")
+        self.o("nls_kfrag_load_" + op + "(T, &" + u + ", " + arr(ns[2]) + ", " + str(kir.elem_bytes(e)) + ", " +
+               cnt(ns[2]) + ", " + strings.join(vs, ", ") + ", " + dec + ", " + cstr(kir.shown_array(ns[2])) + ", " +
+               ln + ", W);")
+    }
+}
+
+fn cparams(k: kir.KFunc) -> [str] {
+    var ps = ["nls_kt *T"]
+    for i in 0..k.params.len() {
+        let t = k.ptypes[i]
+        if kir.is_tensor(t) {
+            ps.push(ctype(kir.elem(t)) + " *" + arr(k.params[i]))
+            ps.push("int64_t " + cnt(k.params[i]))
+        } else {
+            ps.push(ctype(t) + " " + k.params[i])
+        }
+    }
+    return ps
+}
+
+fn header(k: kir.KFunc) -> str {
+    if k.device { return "static " + ctype(k.ret) + " " + k.name + "(" + strings.join(cparams(k), ", ") + ")" }
+    return "static void nlsc_" + k.name + "(" + strings.join(cparams(k), ", ") + ")"
+}
+
+fn body(k: kir.KFunc) -> str {
+    var em = new_cemit()
+    if k.tensor_msgs { em.ck = "nls_kt" }
+    var what = "kernel"
+    if k.device { what = "device function" }
+    var where = " (in " + what + " " + k.shown + ")"
+    if k.tensor_msgs { where = "" }   # the messages are the CPU's tensor operations' own (ptx.nls tensor_msg)
+    em.o("static const char W[] = " + cstr(where) + ";")
+    em.o("(void)T; (void)W;")
+    em.stmts(k.body)
+    if k.device { em.o("__builtin_unreachable();") }   # every path returns a value (kcheck)
+    return header(k) + " {\n" + strings.join(em.body, "\n") + "\n}"
+}
+
+# The wrapper that unpacks a launch's values (nls_kput in nls_gpu.h: one 8-byte slot per value, a tensor's address
+# and count in two) and calls the kernel.
+fn wrapper(k: kir.KFunc) -> str {
+    var args = ["T"]
+    var lines: [str] = []
+    var slot = 0
+    for i in 0..k.params.len() {
+        let t = k.ptypes[i]
+        if kir.is_tensor(t) {
+            args.push("(" + ctype(kir.elem(t)) + " *)(uintptr_t)v[" + str(slot) + "]")
+            args.push("(int64_t)v[" + str(slot + 1) + "]")
+            slot += 2
+        } else {
+            let a = "a" + str(i)
+            lines.push("    " + ctype(t) + " " + a + "; memcpy(&" + a + ", &v[" + str(slot) + "], sizeof " + a + ");")
+            args.push(a)
+            slot += 1
+        }
+    }
+    let head = "static void nlsw_" + k.name + "(nls_kt *T, const unsigned long long *v) {\n"
+    let call = "    nlsc_" + k.name + "(" + strings.join(args, ", ") + ");\n}"
+    if lines.len() == 0 { return head + call }
+    return head + strings.join(lines, "\n") + "\n" + call
+}
+
+# The C for every @device function (ds, each after the ones it calls) and kernel (ks), with their wrappers.
+pub fn program(ks: [kir.KFunc], ds: [kir.KFunc]) -> str {
+    var out = ["#pragma STDC FP_CONTRACT OFF"]
+    for d in ds { out.push(body(d)) }
+    for k in ks {
+        out.push(body(k))
+        out.push(wrapper(k))
+    }
+    return strings.join(out, "\n") + "\n"
+}
+
+# What nls_kcpu_go needs to run kernel k: whether it waits at barriers, and its shared arrays' sizes in bytes, as C.
+pub fn barriers(k: kir.KFunc) -> bool { return kir.has_barrier(k.body) }
+
+pub fn shared_sizes(k: kir.KFunc) -> [int] {
+    var out: [int] = []
+    for s in kir.shared_arrays(k.body) {
+        match s {
+            KShared(_, t, n, _) => out.push(n * kir.elem_bytes(t))
+            _ => {}
+        }
+    }
+    return out
+}

@@ -1,0 +1,256 @@
+# The types the checker works with, mirroring the tuples of src/neuralese/compiler/typecheck.py:
+#   "int" "float" "bool" "str" "bytes" "void"     Prim(name)
+#   ("list", T)                                    List([T])
+#   ("map", K, V)                                  Map([K, V])
+#   ("fn", (params), R)                            Fun(params, [R]); [] while a closure's result is still open
+#   ("struct", name) ("enum", name)                Struct(name) Enum(name)
+#   ("param", name, (bounds))                      Param(name, bounds): a type parameter in a generic body
+#   ("thread", T) ("chan", T) ("mutex", T)         Handle(kind, [T]): the values threads share
+#   ("atomic",)                                    Handle("atomic", [])
+#   ("tensor", D)                                  Tensor(D): Tensor<f32>, D one of the element types in tensors.nls
+#
+# Two types are the same when their keys are: key() is also the text the comparison dumps print.
+
+import std.strings
+
+pub enum Ty {
+    Prim(str)
+    List([Ty])
+    Map([Ty])
+    Fun([Ty], [Ty])
+    Struct(str)
+    Enum(str)
+    Param(str, [str])
+    Handle(str, [Ty])
+    Tensor(str)
+}
+
+pub fn prim(name: str) -> Ty { return Ty.Prim(name) }
+pub fn list_of(t: Ty) -> Ty { return Ty.List([t]) }
+pub fn map_of(k: Ty, v: Ty) -> Ty { return Ty.Map([k, v]) }
+
+# The written name of a handle kind: Thread for "thread".
+pub fn handle_name(kind: str) -> str {
+    if kind == "thread" { return "Thread" }
+    if kind == "task" { return "Task" }
+    if kind == "chan" { return "Channel" }
+    if kind == "mutex" { return "Mutex" }
+    return "Atomic"
+}
+
+# int, [T], {K:V}, fn(A,B)->R (nil for a result still open), %Struct, #Enum, 'T(bounds), Thread<T>, Atomic.
+pub fn key(t: Ty) -> str {
+    match t {
+        Prim(n) => return n
+        List(e) => return "[" + key(e[0]) + "]"
+        Map(kv) => return "{" + key(kv[0]) + ":" + key(kv[1]) + "}"
+        Fun(ps, r) => {
+            var parts: [str] = []
+            for p in ps { parts.push(key(p)) }
+            return "fn(" + strings.join(parts, ",") + ")->" + opt_key(r)
+        }
+        Struct(n) => return "%" + n
+        Enum(n) => return "#" + n
+        Param(n, bs) => return "'" + n + "(" + strings.join(bs, ",") + ")"
+        Handle(k, a) => {
+            if a.len() == 0 { return handle_name(k) }
+            return handle_name(k) + "<" + key(a[0]) + ">"
+        }
+        Tensor(d) => return "Tensor<" + d + ">"
+    }
+}
+
+pub fn opt_key(t: [Ty]) -> str {
+    if t.len() == 0 { return "nil" }
+    return key(t[0])
+}
+
+pub fn same(a: Ty, b: Ty) -> bool { return key(a) == key(b) }
+
+pub fn same_all(a: [Ty], b: [Ty]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same(a[i], b[i]) { return false } }
+    return true
+}
+
+# The name of a primitive type, "" for any other.
+pub fn prim_name(t: Ty) -> str {
+    match t {
+        Prim(n) => return n
+        _ => return ""
+    }
+}
+
+pub fn is(t: Ty, name: str) -> bool { return prim_name(t) == name }
+
+pub fn is_primitive(t: Ty) -> bool {
+    let n = prim_name(t)
+    return n == "int" || n == "float" || n == "bool" || n == "str" || n == "bytes"
+}
+
+pub fn is_numeric(t: Ty) -> bool { return is(t, "int") || is(t, "float") }
+
+pub fn is_key_type(t: Ty) -> bool { return is(t, "int") || is(t, "str") || is(t, "bool") }
+
+pub fn is_param(t: Ty) -> bool {
+    match t {
+        Param(_, _) => return true
+        _ => return false
+    }
+}
+
+pub fn is_list(t: Ty) -> bool {
+    match t {
+        List(_) => return true
+        _ => return false
+    }
+}
+
+pub fn is_map(t: Ty) -> bool {
+    match t {
+        Map(_) => return true
+        _ => return false
+    }
+}
+
+pub fn is_fn(t: Ty) -> bool {
+    match t {
+        Fun(_, _) => return true
+        _ => return false
+    }
+}
+
+pub fn is_struct(t: Ty) -> bool {
+    match t {
+        Struct(_) => return true
+        _ => return false
+    }
+}
+
+pub fn is_enum(t: Ty) -> bool {
+    match t {
+        Enum(_) => return true
+        _ => return false
+    }
+}
+
+pub fn is_handle(t: Ty) -> bool {
+    match t {
+        Handle(_, _) => return true
+        _ => return false
+    }
+}
+
+pub fn is_tensor(t: Ty) -> bool {
+    match t {
+        Tensor(_) => return true
+        _ => return false
+    }
+}
+
+# A tensor's element type (f32, i64, ...), "" for any other type.
+pub fn tensor_d(t: Ty) -> str {
+    match t {
+        Tensor(d) => return d
+        _ => return ""
+    }
+}
+
+# A handle's kind ("thread", "chan", "mutex", "atomic"), "" for any other type.
+pub fn handle_kind(t: Ty) -> str {
+    match t {
+        Handle(k, _) => return k
+        _ => return ""
+    }
+}
+
+# The name in a struct, enum or type parameter type, "" otherwise: t[1] in Python.
+pub fn name_of(t: Ty) -> str {
+    match t {
+        Struct(n) => return n
+        Enum(n) => return n
+        Param(n, _) => return n
+        _ => return ""
+    }
+}
+
+pub fn bounds_of(t: Ty) -> [str] {
+    match t {
+        Param(_, bs) => return bs
+        _ => return []
+    }
+}
+
+# The element of a list or a handle, the key of a map: t[1] in Python.
+pub fn first(t: Ty) -> Ty {
+    match t {
+        List(e) => return e[0]
+        Map(kv) => return kv[0]
+        Handle(_, a) => return a[0]
+        _ => return prim("void")
+    }
+}
+
+# The value type of a map: t[2].
+pub fn second(t: Ty) -> Ty {
+    match t {
+        Map(kv) => return kv[1]
+        _ => return prim("void")
+    }
+}
+
+pub fn fn_params(t: Ty) -> [Ty] {
+    match t {
+        Fun(ps, _) => return ps
+        _ => return []
+    }
+}
+
+# A function type's result, [] while it is still open (Python None).
+pub fn fn_ret(t: Ty) -> [Ty] {
+    match t {
+        Fun(_, r) => return r
+        _ => return []
+    }
+}
+
+# A type as messages show it: int, [str], {str: int}, fn(int) -> str, Pair<int, str>, T, Thread<int>.
+pub fn show(t: Ty) -> str {
+    match t {
+        Prim(n) => {
+            if n == "nil" { return "None" }  # a result pulled out of a function type that was still open
+            return n
+        }
+        List(e) => return "[" + show(e[0]) + "]"
+        Map(kv) => return "{" + show(kv[0]) + ": " + show(kv[1]) + "}"
+        Fun(ps, r) => {
+            var parts: [str] = []
+            for p in ps { parts.push(show(p)) }
+            let out = "fn(" + strings.join(parts, ", ") + ")"
+            if r.len() == 0 { return out + " -> None" }  # as Python prints a result still open
+            if is(r[0], "void") { return out }
+            return out + " -> " + show(r[0])
+        }
+        Struct(n) => return n
+        Enum(n) => return n
+        Param(n, _) => return n
+        Handle(k, a) => {
+            if a.len() == 0 { return handle_name(k) }
+            return handle_name(k) + "<" + show(a[0]) + ">"
+        }
+        Tensor(d) => return "Tensor<" + d + ">"
+    }
+}
+
+pub fn show_all(ts: [Ty]) -> str {
+    var parts: [str] = []
+    for t in ts { parts.push(show(t)) }
+    return strings.join(parts, ", ")
+}
+
+# 'an int', 'a str', 'a [float]': the type with its article.
+pub fn an(t: Ty) -> str {
+    let w = show(t)
+    if "aeiouAEIOU".contains(w.slice(0, 1)) { return "an " + w }
+    return "a " + w
+}

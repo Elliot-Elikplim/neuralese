@@ -1,0 +1,481 @@
+# std.x509: X.509 certificates (RFC 5280) for TLS: parsing, signature checks, chain building and host names.
+#
+#   import std.x509
+#   let roots = x509.system_roots().unwrap()
+#   let chain = x509.parse_pem(text).unwrap()           # leaf first, as a server sends it
+#   match x509.verify(chain, roots, "example.com", x509.now()) {
+#       Ok(_) => print("trusted")
+#       Err(e) => print(e)
+#   }
+#
+# Supported keys: RSA (2048 to 4096 bits), ECDSA on P-256 and P-384, Ed25519. Signature algorithms: RSA PKCS#1 v1.5
+# and RSA-PSS with SHA-256/384/512, ECDSA with SHA-256/384/512, Ed25519. SHA-1 signatures are refused. Host names are
+# matched against the subjectAltName extension only (not the common name), with a wildcard allowed as the whole
+# leftmost label, as browsers and Go do. Certificates with an unknown critical extension (name constraints included)
+# are not trusted. A pathLenConstraint applies to trust anchors too, as in Go.
+
+import std.base64
+import std.crypto
+import std.der
+import std.fs
+import std.os
+import std.time
+
+pub enum PublicKey {
+    Rsa(bytes, bytes)               # modulus, exponent (big-endian)
+    Ec(crypto.Curve, bytes)         # curve, uncompressed point 04 || x || y
+    Ed25519(bytes)                  # 32 bytes
+    Other(str)                      # an algorithm this library does not use, by OID
+}
+
+pub struct Certificate {
+    raw: bytes                      # the whole certificate, DER
+    tbs: bytes                      # the signed part (TBSCertificate), DER
+    version: int                    # 1, 2 or 3
+    serial: bytes
+    signature_algorithm: str        # OID, from the outer signatureAlgorithm
+    signature_params: bytes         # its parameters, DER (empty when absent)
+    signature: bytes
+    issuer: bytes                   # the issuer Name, DER, for matching
+    subject: bytes                  # the subject Name, DER
+    subject_cn: str                 # the subject's common name, for messages ("" if none)
+    not_before: int                 # seconds since 1970, UTC
+    not_after: int
+    key: PublicKey
+    dns_names: [str]                # subjectAltName dNSName entries
+    ip_addresses: [bytes]           # subjectAltName iPAddress entries (4 or 16 bytes)
+    is_ca: bool                     # basicConstraints cA
+    max_path_len: int               # basicConstraints pathLenConstraint, -1 when absent
+    key_usage: int                  # KeyUsage bits (bit 0 digitalSignature, bit 5 keyCertSign), -1 when absent
+    ext_key_usage: [str]            # ExtKeyUsage OIDs, empty when absent
+    unknown_critical: [str]         # critical extensions this library does not handle, by OID
+}
+
+# KeyUsage bits and ExtKeyUsage OIDs that verify checks.
+pub fn key_usage_digital_signature() -> int { return 1 }
+pub fn key_usage_cert_sign() -> int { return 32 }
+pub fn eku_server_auth() -> str { return "1.3.6.1.5.5.7.3.1" }
+fn eku_any() -> str { return "2.5.29.37.0" }
+
+# Seconds since 1970, from the system clock.
+pub fn now() -> int { return time.now_ms() / 1000 }
+
+# One DER certificate.
+pub fn parse(data: bytes) -> Result<Certificate, str> {
+    let outer = der.read(data)?
+    if outer.tag != 0x30 { return Err("x509: a certificate must be a SEQUENCE") }
+    var r = outer.reader()
+    let tbs_el = r.sequence()?
+    let alg = algorithm(r.sequence()?)?
+    let signature = r.bit_string()?.bit_bytes()?
+    let _ = r.finish()?
+
+    var t = tbs_el.reader()
+    var version = 1
+    match t.optional(der.context(0))? {
+        Some(v) => {
+            var vr = v.reader()
+            version = vr.integer()?.small_int()? + 1
+            let _ = vr.finish()?
+            if version < 2 || version > 3 { return Err("x509: unknown version " + str(version)) }
+        }
+        None => version = 1
+    }
+    let serial = t.integer()?.int_bytes()?
+    let inner_alg = algorithm(t.sequence()?)?
+    if inner_alg[0] != alg[0] || inner_alg[1] != alg[1] { return Err("x509: the two signature algorithms differ") }
+    let issuer = t.sequence()?
+    var validity = t.sequence()?.reader()
+    let not_before = validity.next()?.time()?
+    let not_after = validity.next()?.time()?
+    let _ = validity.finish()?
+    let subject = t.sequence()?
+    let key = public_key(t.sequence()?)?
+    let _ = t.optional(der.context_primitive(1))?      # issuerUniqueID
+    let _ = t.optional(der.context_primitive(2))?      # subjectUniqueID
+
+    var cert = Certificate {
+        raw: data, tbs: tbs_el.raw(), version: version, serial: serial,
+        signature_algorithm: alg[0].to_str().unwrap(), signature_params: alg[1], signature: signature,
+        issuer: issuer.raw(), subject: subject.raw(), subject_cn: common_name(subject)?,
+        not_before: not_before, not_after: not_after, key: key,
+        dns_names: [], ip_addresses: [], is_ca: false, max_path_len: -1, key_usage: -1, ext_key_usage: [],
+        unknown_critical: [] }
+    match t.optional(der.context(3))? {
+        Some(e) => {
+            if version != 3 { return Err("x509: extensions in a version " + str(version) + " certificate") }
+            var er = e.reader()
+            let list = er.sequence()?
+            let _ = er.finish()?
+            cert = extensions(cert, list)?
+        }
+        None => cert.version = version
+    }
+    let _ = t.finish()?
+    return Ok(cert)
+}
+
+# [OID as UTF-8 bytes, parameters DER] of an AlgorithmIdentifier.
+fn algorithm(e: der.Element) -> Result<[bytes], str> {
+    var r = e.reader()
+    let oid = r.oid()?
+    var params = b""
+    if !r.done() { params = r.next()?.raw() }
+    let _ = r.finish()?
+    return Ok([bytes(oid), params])
+}
+
+fn public_key(spki: der.Element) -> Result<PublicKey, str> {
+    var r = spki.reader()
+    var ar = r.sequence()?.reader()
+    let oid = ar.oid()?
+    let bits = r.bit_string()?.bit_bytes()?
+    let _ = r.finish()?
+    if oid == "1.2.840.113549.1.1.1" {
+        let _ = ar.null()?
+        var kr = der.Reader.new(bits)
+        var seq = kr.sequence()?.reader()
+        let n = seq.integer()?.unsigned_bytes()?
+        let e = seq.integer()?.unsigned_bytes()?
+        let _ = seq.finish()?
+        let _ = kr.finish()?
+        return Ok(PublicKey.Rsa(n, e))
+    }
+    if oid == "1.2.840.10045.2.1" {
+        let curve = ar.oid()?
+        if curve == "1.2.840.10045.3.1.7" { return Ok(PublicKey.Ec(crypto.Curve.P256, bits)) }
+        if curve == "1.3.132.0.34" { return Ok(PublicKey.Ec(crypto.Curve.P384, bits)) }
+        return Ok(PublicKey.Other(oid + " " + curve))
+    }
+    if oid == "1.3.101.112" {
+        if len(bits) != 32 { return Err("x509: an Ed25519 key must be 32 bytes") }
+        return Ok(PublicKey.Ed25519(bits))
+    }
+    return Ok(PublicKey.Other(oid))
+}
+
+# The first commonName (2.5.4.3) in a Name, or "".
+fn common_name(name: der.Element) -> Result<str, str> {
+    var r = name.reader()
+    while !r.done() {
+        var rdn = r.set()?.reader()
+        while !rdn.done() {
+            var atv = rdn.sequence()?.reader()
+            let oid = atv.oid()?
+            let value = atv.next()?
+            if oid == "2.5.4.3" { return value.text() }
+        }
+    }
+    return Ok("")
+}
+
+fn extensions(c: Certificate, list: der.Element) -> Result<Certificate, str> {
+    var cert = c
+    var seen: {str: bool} = {}
+    var r = list.reader()
+    while !r.done() {
+        var er = r.sequence()?.reader()
+        let oid = er.oid()?
+        var critical = false
+        match er.optional(0x01)? {
+            Some(b) => {
+                critical = b.boolean()?
+                if !critical { return Err("x509: DER forbids an explicit critical FALSE") }
+            }
+            None => critical = false
+        }
+        let value = er.octet_string()?.content()
+        let _ = er.finish()?
+        if seen.has(oid) { return Err("x509: extension " + oid + " appears twice") }
+        seen[oid] = true
+        if oid == "2.5.29.17" {
+            var vr = der.Reader.new(value)
+            var names = vr.sequence()?.reader()
+            let _ = vr.finish()?
+            while !names.done() {
+                let n = names.next()?
+                if n.tag == 0x82 {
+                    cert.dns_names.push(n.text()?)
+                } else if n.tag == 0x87 {
+                    if n.size() != 4 && n.size() != 16 { return Err("x509: bad iPAddress in subjectAltName") }
+                    cert.ip_addresses.push(n.content())
+                }
+            }
+        } else if oid == "2.5.29.19" {
+            var vr = der.Reader.new(value)
+            var bc = vr.sequence()?.reader()
+            let _ = vr.finish()?
+            match bc.optional(0x01)? {
+                Some(b) => cert.is_ca = b.boolean()?
+                None => cert.is_ca = false
+            }
+            match bc.optional(0x02)? {
+                Some(n) => cert.max_path_len = n.small_int()?
+                None => cert.max_path_len = -1
+            }
+            let _ = bc.finish()?
+        } else if oid == "2.5.29.15" {
+            cert.key_usage = der.read(value)?.bit_flags()?
+        } else if oid == "2.5.29.37" {
+            var vr = der.Reader.new(value)
+            var ek = vr.sequence()?.reader()
+            let _ = vr.finish()?
+            while !ek.done() { cert.ext_key_usage.push(ek.oid()?) }
+        } else if critical && oid != "2.5.29.32" {
+            # certificatePolicies (2.5.29.32) may be critical; policies are not enforced, as in Go.
+            cert.unknown_critical.push(oid)
+        }
+    }
+    return Ok(cert)
+}
+
+# Every CERTIFICATE block in PEM text, in order. Other blocks are skipped.
+pub fn parse_pem(text: str) -> Result<[Certificate], str> {
+    var out: [Certificate] = []
+    for block in pem_blocks(text, "CERTIFICATE")? { out.push(parse(block)?) }
+    return Ok(out)
+}
+
+# The decoded contents of each PEM block with the given label.
+pub fn pem_blocks(text: str, label: str) -> Result<[bytes], str> {
+    let begin = "-----BEGIN " + label + "-----"
+    let end = "-----END " + label + "-----"
+    var out: [bytes] = []
+    var rest = text
+    while true {
+        match rest.find(begin) {
+            Some(i) => {
+                let after = rest.slice(i + len(begin), len(rest))
+                match after.find(end) {
+                    Some(j) => {
+                        out.push(base64.decode(after.slice(0, j))?)
+                        rest = after.slice(j + len(end), len(after))
+                    }
+                    None => return Err("x509: PEM block without its END line")
+                }
+            }
+            None => return Ok(out)
+        }
+    }
+    return Ok(out)
+}
+
+# Where the trusted root certificates usually are, by system.
+fn root_files() -> [str] {
+    return ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+}
+
+# The system's trusted roots, from the first bundle file found (or the file in SSL_CERT_FILE). Roots this library
+# cannot parse are skipped; they could not have signed a chain it can check anyway.
+pub fn system_roots() -> Result<[Certificate], str> {
+    var files = root_files()
+    match os.env("SSL_CERT_FILE") {
+        Some(f) => files = [f]
+        None => files = files
+    }
+    for f in files {
+        if fs.exists(f) {
+            let text = fs.read(f)?
+            var out: [Certificate] = []
+            for block in pem_blocks(text, "CERTIFICATE")? {
+                match parse(block) {
+                    Ok(c) => out.push(c)
+                    Err(_) => continue
+                }
+            }
+            return Ok(out)
+        }
+    }
+    return Err("x509: no root certificate bundle found (set SSL_CERT_FILE)")
+}
+
+# Whether cert's signature was made by key.
+pub fn signed_by(cert: Certificate, key: PublicKey) -> bool {
+    let a = cert.signature_algorithm
+    let m = cert.tbs
+    let s = cert.signature
+    match key {
+        Rsa(n, e) => {
+            if crypto.bit_length(n) < 2048 { return false }
+            if a == "1.2.840.113549.1.1.11" { return crypto.rsa_pkcs1_verify(crypto.Hash.Sha256, n, e, m, s) }
+            if a == "1.2.840.113549.1.1.12" { return crypto.rsa_pkcs1_verify(crypto.Hash.Sha384, n, e, m, s) }
+            if a == "1.2.840.113549.1.1.13" { return crypto.rsa_pkcs1_verify(crypto.Hash.Sha512, n, e, m, s) }
+            if a == "1.2.840.113549.1.1.10" {
+                match pss_hash(cert.signature_params) {
+                    Some(h) => return crypto.rsa_pss_verify(h, n, e, m, s)
+                    None => return false
+                }
+            }
+            return false
+        }
+        Ec(curve, point) => {
+            if a == "1.2.840.10045.4.3.2" { return crypto.ecdsa_verify(curve, point, crypto.sha256(m), s) }
+            if a == "1.2.840.10045.4.3.3" { return crypto.ecdsa_verify(curve, point, crypto.sha384(m), s) }
+            if a == "1.2.840.10045.4.3.4" { return crypto.ecdsa_verify(curve, point, crypto.sha512(m), s) }
+            return false
+        }
+        Ed25519(k) => {
+            if a == "1.3.101.112" && len(cert.signature_params) == 0 { return crypto.ed25519_verify(k, m, s) }
+            return false
+        }
+        Other(_) => return false
+    }
+}
+
+# The hash of RSASSA-PSS-params when they use the same hash for MGF1 and a salt as long as its digest, the only
+# form accepted (as in Go).
+fn pss_hash(params: bytes) -> Option<crypto.Hash> {
+    let h256 = bytes.from_hex("3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120").unwrap()
+    let h384 = bytes.from_hex("3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130").unwrap()
+    let h512 = bytes.from_hex("3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140").unwrap()
+    if params == h256 { return Some(crypto.Hash.Sha256) }
+    if params == h384 { return Some(crypto.Hash.Sha384) }
+    if params == h512 { return Some(crypto.Hash.Sha512) }
+    return None
+}
+
+# Whether cert is for host: a DNS name (compared without case, a wildcard standing for exactly one leftmost label)
+# or an IP address in dotted or colon form (compared with the iPAddress entries).
+pub fn matches_host(cert: Certificate, host: str) -> bool {
+    var h = host.lower()
+    if h.ends_with(".") { h = h.slice(0, len(h) - 1) }
+    match ip_bytes(h) {
+        Some(ip) => {
+            for a in cert.ip_addresses {
+                if a == ip { return true }
+            }
+            return false
+        }
+        None => h = h
+    }
+    if len(h) == 0 { return false }
+    for name in cert.dns_names {
+        var n = name.lower()
+        if n.ends_with(".") { n = n.slice(0, len(n) - 1) }
+        if n == h { return true }
+        if n.starts_with("*.") && len(n) > 2 {
+            match h.find(".") {
+                Some(i) => {
+                    if i > 0 && h.slice(i + 1, len(h)) == n.slice(2, len(n)) && n.slice(2, len(n)).contains(".") { return true }
+                }
+                None => continue
+            }
+        }
+    }
+    return false
+}
+
+# An IPv4 address in dotted form or an IPv6 address in colon form as 4 or 16 bytes, or None.
+pub fn ip_bytes(s: str) -> Option<bytes> {
+    if s.contains(":") { return ipv6(s) }
+    let parts = s.split(".")
+    if len(parts) != 4 { return None }
+    let out = bytes.with_capacity(4)
+    for p in parts {
+        if len(p) == 0 || len(p) > 3 { return None }
+        var v = 0
+        for c in p.bytes() {
+            if c < 48 || c > 57 { return None }
+            v = v * 10 + c - 48
+        }
+        if v > 255 || (len(p) > 1 && p.starts_with("0")) { return None }
+        out.push(v)
+    }
+    return Some(out)
+}
+
+fn ipv6(s: str) -> Option<bytes> {
+    var head: [int] = []
+    var tail: [int] = []
+    var gap = false
+    let halves = s.split("::")
+    if len(halves) > 2 { return None }
+    if len(halves) == 2 { gap = true }
+    for k in 0..len(halves) {
+        if len(halves[k]) == 0 { continue }
+        for g in halves[k].split(":") {
+            if len(g) == 0 || len(g) > 4 { return None }
+            var v = 0
+            for c in g.bytes() {
+                var d = -1
+                if c >= 48 && c <= 57 { d = c - 48 }
+                if c >= 97 && c <= 102 { d = c - 87 }
+                if d < 0 { return None }
+                v = v * 16 + d
+            }
+            if k == 0 { head.push(v) } else { tail.push(v) }
+        }
+    }
+    let n = len(head) + len(tail)
+    if (gap && n > 7) || (!gap && n != 8) { return None }
+    let out = bytes.with_capacity(16)
+    for v in head { out.push_uint_be(2, v) }
+    for _ in 0..8 - n { out.push_uint_be(2, 0) }
+    for v in tail { out.push_uint_be(2, v) }
+    return Some(out)
+}
+
+fn usable_ca(c: Certificate, at: int) -> bool {
+    if !c.is_ca || c.version != 3 { return false }
+    if c.key_usage >= 0 && c.key_usage & key_usage_cert_sign() == 0 { return false }
+    if at < c.not_before || at > c.not_after { return false }
+    if len(c.unknown_critical) > 0 { return false }
+    return true
+}
+
+fn has_server_auth(c: Certificate) -> bool {
+    if len(c.ext_key_usage) == 0 { return true }
+    for e in c.ext_key_usage {
+        if e == eku_server_auth() || e == eku_any() { return true }
+    }
+    return false
+}
+
+# Checks a server's chain (leaf first, then intermediates in any order) against trusted roots for host at time at
+# (seconds since 1970). Returns the number of certificates in the path to the root, the root included.
+pub fn verify(chain: [Certificate], roots: [Certificate], host: str, at: int) -> Result<int, str> {
+    if len(chain) == 0 { return Err("x509: the server sent no certificate") }
+    let leaf = chain[0]
+    if !matches_host(leaf, host) { return Err("x509: the certificate is not for " + host) }
+    if at < leaf.not_before { return Err("x509: the certificate for " + host + " is not valid yet") }
+    if at > leaf.not_after { return Err("x509: the certificate for " + host + " has expired") }
+    if len(leaf.unknown_critical) > 0 { return Err("x509: the certificate has an unsupported critical extension " + leaf.unknown_critical[0]) }
+    if !has_server_auth(leaf) { return Err("x509: the certificate is not for TLS servers (extended key usage)") }
+    if leaf.key_usage >= 0 && leaf.key_usage & key_usage_digital_signature() == 0 {
+        return Err("x509: the certificate's key usage does not allow signatures")
+    }
+    var current = leaf
+    var depth = 1
+    var intermediates = 0
+    while depth <= 10 {
+        for r in roots {
+            if r.raw == current.raw { return Ok(depth) }
+        }
+        for r in roots {
+            if r.subject == current.issuer && signed_by(current, r.key) {
+                if r.max_path_len >= 0 && intermediates > r.max_path_len { continue }
+                if r.key_usage >= 0 && r.key_usage & key_usage_cert_sign() == 0 { continue }
+                if at < r.not_before || at > r.not_after { continue }
+                return Ok(depth + 1)
+            }
+        }
+        var found = false
+        for i in 1..len(chain) {
+            let c = chain[i]
+            if c.subject == current.issuer && c.raw != current.raw && usable_ca(c, at) && has_server_auth(c) && signed_by(current, c.key) {
+                if c.max_path_len >= 0 && intermediates > c.max_path_len { continue }
+                current = c
+                found = true
+                break
+            }
+        }
+        if !found {
+            if depth == 1 { return Err("x509: the certificate for " + host + " is not signed by a trusted authority") }
+            return Err("x509: the chain for " + host + " does not lead to a trusted root")
+        }
+        intermediates += 1
+        depth += 1
+    }
+    return Err("x509: the chain for " + host + " is too long")
+}

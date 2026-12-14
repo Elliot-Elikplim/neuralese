@@ -1,0 +1,72 @@
+# Moved from tests/std/test_io.py. Format: tests/runner/README.md.
+=== test_stdout_keeps_order_with_print
+--- src run
+import std.io
+import std.fs
+import std.os
+
+fn show(r: Result<int, str>) -> str {
+    match r {
+        Ok(n) => { return "ok " + str(n) }
+        Err(e) => { return "err " + e }
+    }
+}
+
+fn main() {
+    let o = io.stdout()
+    print("one")
+    o.write_line("two").unwrap()
+    print("three")
+    o.write(b"four\n").unwrap()
+    o.flush().unwrap()
+    for i in 0..3 { o.write_str(str(i)).unwrap() }
+    print("")
+    io.stderr().write_line("to stderr").unwrap()
+}
+--- args
+$WORK
+--- out
+one
+two
+three
+four
+012
+--- code
+0
+--- err-has
+to stderr
+--- src asan
+import std.io
+import std.fs
+import std.os
+
+fn show(r: Result<int, str>) -> str {
+    match r {
+        Ok(n) => { return "ok " + str(n) }
+        Err(e) => { return "err " + e }
+    }
+}
+
+fn main() {
+    let o = io.stdout()
+    print("one")
+    o.write_line("two").unwrap()
+    print("three")
+    o.write(b"four\n").unwrap()
+    o.flush().unwrap()
+    for i in 0..3 { o.write_str(str(i)).unwrap() }
+    print("")
+    io.stderr().write_line("to stderr").unwrap()
+}
+--- args
+$WORK
+--- out
+one
+two
+three
+four
+012
+--- code
+0
+--- err-has
+to stderr

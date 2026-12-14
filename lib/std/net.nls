@@ -1,0 +1,95 @@
+# std.net: TCP sockets.
+#   import std.net
+#   let l = net.listen(8080)?
+#   while true {
+#       let c = l.accept()?
+#       task(fn() { serve(c) })      # one task per connection
+#   }
+#
+# Calls that have to wait (accept with no connection yet, read with nothing arrived, write with the send buffer
+# full, connect) wait as tasks: inside a task, the thread's other tasks run meanwhile, so one thread serves many
+# connections. Outside a task the call waits like an ordinary blocking call. On one thread, one task at a time may
+# wait to read a given socket and one to write it; to accept on several threads, give each thread its own listener
+# with listen_shared.
+#
+# Name lookup in connect blocks the whole thread (numeric addresses and "localhost" are quick).
+
+extern fn nls_sys_error() -> str
+extern fn nls_io_listen(port: int, share: bool) -> int
+extern fn nls_io_state() -> int
+extern fn nls_io_close(fd: int)
+extern fn nls_net_accept(fd: int) -> int
+extern fn nls_net_connect(host: str, port: int, timeout_ms: int) -> int
+extern fn nls_net_read(fd: int, timeout_ms: int) -> str
+extern fn nls_net_write(fd: int, s: str, timeout_ms: int) -> int
+extern fn nls_net_port(fd: int) -> int
+
+pub struct Listener {
+    fd: int
+}
+
+pub struct Conn {
+    fd: int
+}
+
+fn opened(fd: int) -> Result<int, str> {
+    if fd < 0 { return Err(nls_sys_error()) }
+    return Ok(fd)
+}
+
+# A listener on port (0: any free port, see port()) on every interface.
+pub fn listen(port: int) -> Result<Listener, str> {
+    let fd = opened(nls_io_listen(port, false))?
+    return Ok(Listener { fd: fd })
+}
+
+# The same, sharing the port with other listeners that also use listen_shared (SO_REUSEPORT): the kernel spreads
+# new connections over them. Used for one listener per thread.
+pub fn listen_shared(port: int) -> Result<Listener, str> {
+    let fd = opened(nls_io_listen(port, true))?
+    return Ok(Listener { fd: fd })
+}
+
+# A connection to host:port, waiting up to 30 seconds.
+pub fn connect(host: str, port: int) -> Result<Conn, str> { return connect_timeout(host, port, 30000) }
+
+pub fn connect_timeout(host: str, port: int, timeout_ms: int) -> Result<Conn, str> {
+    let fd = opened(nls_net_connect(host, port, timeout_ms))?
+    return Ok(Conn { fd: fd })
+}
+
+impl Listener {
+    # The next connection, waiting for one.
+    pub fn accept(self) -> Result<Conn, str> {
+        let fd = opened(nls_net_accept(self.fd))?
+        return Ok(Conn { fd: fd })
+    }
+
+    # The port it listens on.
+    pub fn port(self) -> int { return nls_net_port(self.fd) }
+
+    pub fn close(self) { nls_io_close(self.fd) }
+}
+
+impl Conn {
+    # What has arrived (up to 64 KiB), waiting for something; "" once the other side has closed its end.
+    pub fn read(self) -> Result<str, str> { return self.read_timeout(-1) }
+
+    # The same, giving up with Err("read: timed out") after timeout_ms.
+    pub fn read_timeout(self, timeout_ms: int) -> Result<str, str> {
+        let s = nls_net_read(self.fd, timeout_ms)
+        if nls_io_state() == 3 { return Err(nls_sys_error()) }
+        return Ok(s)
+    }
+
+    # Sends all of s, waiting while the send buffer is full.
+    pub fn write(self, s: str) -> Result<int, str> { return self.write_timeout(s, -1) }
+
+    pub fn write_timeout(self, s: str, timeout_ms: int) -> Result<int, str> {
+        let n = nls_net_write(self.fd, s, timeout_ms)
+        if n < 0 { return Err(nls_sys_error()) }
+        return Ok(n)
+    }
+
+    pub fn close(self) { nls_io_close(self.fd) }
+}

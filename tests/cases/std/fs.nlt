@@ -1,0 +1,127 @@
+# Moved from tests/std/test_fs.py. Format: tests/runner/README.md.
+=== test_ok_helper_runs_without_arguments
+--- src
+import std.fs
+fn main() { print(fs.exists("/"), fs.is_dir("/")) }
+--- out
+true true
+=== test_files_round_trip
+--- src run
+import std.fs
+import std.os
+
+fn show(r: Result<int, str>) -> str {
+    match r {
+        Ok(n) => { return "ok " + str(n) }
+        Err(e) => { return "err " + e }
+    }
+}
+
+fn main() {
+    let dir = os.args()[1]
+    let f = fs.join(dir, "notes.txt")
+    print(show(fs.write(f, "one\ntwo\r\n")))
+    print(show(fs.append(f, "three\n")))
+    print(fs.read(f).unwrap() == "one\ntwo\r\nthree\n", fs.read_lines(f).unwrap(), fs.size(f).unwrap())
+    print(fs.exists(f), fs.is_dir(f), fs.is_dir(dir), fs.exists(fs.join(dir, "nope")))
+    print(show(fs.mkdir(fs.join(dir, "a/b/c"))), fs.is_dir(fs.join(dir, "a/b/c")))
+    print(show(fs.rename(f, fs.join(dir, "a/moved.txt"))), fs.exists(f))
+    fs.write(fs.join(dir, "a/z.txt"), "").unwrap()
+    print(fs.list(fs.join(dir, "a")).unwrap())
+    print(show(fs.remove(fs.join(dir, "a/z.txt"))), fs.list(fs.join(dir, "a")).unwrap())
+    print(fs.read_lines(fs.join(dir, "a/moved.txt")).unwrap().len(), fs.join("x/", "y"), fs.join("", "y"))
+}
+--- dir opt
+--- args
+$WORK/opt
+--- out
+ok 9
+ok 6
+true ["one", "two", "three"] 15
+true false true false
+ok 0 true
+ok 0 false
+["b", "moved.txt", "z.txt"]
+ok 0 ["b", "moved.txt"]
+3 x/y y
+--- code
+0
+--- err-not
+ERROR
+--- src asan
+import std.fs
+import std.os
+
+fn show(r: Result<int, str>) -> str {
+    match r {
+        Ok(n) => { return "ok " + str(n) }
+        Err(e) => { return "err " + e }
+    }
+}
+
+fn main() {
+    let dir = os.args()[1]
+    let f = fs.join(dir, "notes.txt")
+    print(show(fs.write(f, "one\ntwo\r\n")))
+    print(show(fs.append(f, "three\n")))
+    print(fs.read(f).unwrap() == "one\ntwo\r\nthree\n", fs.read_lines(f).unwrap(), fs.size(f).unwrap())
+    print(fs.exists(f), fs.is_dir(f), fs.is_dir(dir), fs.exists(fs.join(dir, "nope")))
+    print(show(fs.mkdir(fs.join(dir, "a/b/c"))), fs.is_dir(fs.join(dir, "a/b/c")))
+    print(show(fs.rename(f, fs.join(dir, "a/moved.txt"))), fs.exists(f))
+    fs.write(fs.join(dir, "a/z.txt"), "").unwrap()
+    print(fs.list(fs.join(dir, "a")).unwrap())
+    print(show(fs.remove(fs.join(dir, "a/z.txt"))), fs.list(fs.join(dir, "a")).unwrap())
+    print(fs.read_lines(fs.join(dir, "a/moved.txt")).unwrap().len(), fs.join("x/", "y"), fs.join("", "y"))
+}
+--- dir san
+--- args
+$WORK/san
+--- out
+ok 9
+ok 6
+true ["one", "two", "three"] 15
+true false true false
+ok 0 true
+ok 0 false
+["b", "moved.txt", "z.txt"]
+ok 0 ["b", "moved.txt"]
+3 x/y y
+--- code
+0
+--- err-not
+ERROR
+=== test_errors_are_values_not_crashes
+--- src asan
+import std.fs
+import std.os
+fn main() {
+    let dir = os.args()[1]
+    print(fs.read(fs.join(dir, "missing.txt")).is_err(), fs.size(fs.join(dir, "missing.txt")).is_err())
+    print(fs.list(fs.join(dir, "missing")).is_err(), fs.remove(fs.join(dir, "missing")).is_err())
+    match fs.read(fs.join(dir, "missing.txt")) {
+        Ok(_) => print("unexpected")
+        Err(e) => print(e.contains("No such file"))
+    }
+    print(fs.read(dir).is_err(), fs.write(fs.join(dir, "no/such/dir/f"), "x").is_err())
+}
+--- args
+$WORK
+--- out
+true true
+true true
+true
+true true
+--- code
+0
+=== test_empty_file_has_no_lines
+--- src run
+import std.fs
+import std.os
+fn main() { print(fs.read_lines(fs.join(os.args()[1], "empty")).unwrap()) }
+--- file empty
+--- args
+$WORK
+--- out
+[]
+--- code
+0

@@ -1,0 +1,1173 @@
+# Forward kernels for the layers of transformer models (docs/decisions/0014-kernel-features.md): RMSNorm, the SwiGLU
+# gate, rotary position embedding and softmax (over rows, and causal with a scale as in attention).
+#
+# Each function takes f32 tensors on the CPU or on one GPU and returns a new tensor on the same device; the kernels
+# run where the tensors are. Tensors must be contiguous. The functions that reduce along a row (rms_norm, softmax,
+# causal_softmax) run one block of 256 threads per row, which add up their parts in shared memory.
+
+import std.gpu
+import std.strings
+
+fn threads() -> int { return 256 }
+
+# A tensor of zeros with x's shape, on x's device.
+fn like(x: Tensor<f32>) -> Tensor<f32> {
+    return gpu.zeros_like_f32(x)
+}
+
+fn last(x: Tensor<f32>) -> int {
+    let s = x.shape()
+    return s[s.len() - 1]
+}
+
+fn need(ok: bool, msg: str) {
+    if !ok { panic(msg) }
+}
+
+# -- helpers on the device --------------------------------------------------------------------------------------
+
+@device
+fn sigmoid_f32(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)) }
+
+# -- RMSNorm ------------------------------------------------------------------------------------------------------
+
+# y = x * rsqrt(mean(x^2) + eps) * w over each row of n elements; one block of 256 threads per row.
+@kernel
+fn rms_norm_f32(x: Tensor<f32>, w: Tensor<f32>, y: Tensor<f32>, n: int, eps: f32) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    let row = block_id(0) * n
+    var s: f32 = 0.0
+    var j = t
+    while j < n {
+        let v = x[row + j]
+        s += v * v
+        j += block_dim(0)
+    }
+    tile[t] = s
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    let r = 1.0 / sqrt(tile[0] / f32(n) + eps)
+    j = t
+    while j < n {
+        y[row + j] = x[row + j] * r * w[j]
+        j += block_dim(0)
+    }
+}
+
+# RMSNorm over the last axis, as torch.nn.functional.rms_norm(x, (n,), weight, eps); w has the last axis's size.
+pub fn rms_norm(x: Tensor<f32>, w: Tensor<f32>, eps: float) -> Tensor<f32> {
+    let n = last(x)
+    need(w.numel() == n, "rms_norm: the weight has " + str(w.numel()) + " elements and the rows " + str(n))
+    let y = like(x)
+    if n > 0 && x.numel() > 0 { rms_norm_f32.launch(x.numel() / n, threads(), x, w, y, n, eps) }
+    return y
+}
+
+# -- SwiGLU ---------------------------------------------------------------------------------------------------------
+
+# y = silu(g) * u elementwise, silu(g) = g * sigmoid(g).
+@kernel
+fn silu_mul_f32(g: Tensor<f32>, u: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(y) {
+        let a = g[i]
+        y[i] = a * sigmoid_f32(a) * u[i]
+    }
+}
+
+pub fn silu_mul(g: Tensor<f32>, u: Tensor<f32>) -> Tensor<f32> {
+    need(g.numel() == u.numel(), "silu_mul: the two tensors have different sizes")
+    let y = like(g)
+    let n = y.numel()
+    if n > 0 { silu_mul_f32.launch((n + threads() - 1) / threads(), threads(), g, u, y) }
+    return y
+}
+
+# The SwiGLU feed-forward block: silu(h @ wg) * (h @ wu) @ wd, with the products as t.matmul does them.
+pub fn swiglu(h: Tensor<f32>, wg: Tensor<f32>, wu: Tensor<f32>, wd: Tensor<f32>) -> Tensor<f32> {
+    return silu_mul(h.matmul(wg), h.matmul(wu)).matmul(wd)
+}
+
+# -- rotary position embedding ------------------------------------------------------------------------------------
+
+# The rotary tables: angle(t, i) = t * (1 / base^(2i / hd)) worked out in float, then rounded to f32; each table is
+# [seq, hd / 2]. The result is [cos, sin], on the CPU.
+pub fn rope_tables(seq: int, hd: int, base: float) -> [Tensor<f32>] {
+    var cs: [float] = []
+    var ss: [float] = []
+    let half = hd / 2
+    for t in 0..seq {
+        for i in 0..half {
+            let inv = 1.0 / pow(base, float(2 * i) / float(hd))
+            let a = float(t) * inv
+            cs.push(cos(a))
+            ss.push(sin(a))
+        }
+    }
+    let c: Tensor<f32> = Tensor.from(cs)
+    let s: Tensor<f32> = Tensor.from(ss)
+    return [c.reshape([seq, half]), s.reshape([seq, half])]
+}
+
+# Rotary embedding (the halves layout) on x [B, T, H, hd]: the first and second halves of each head (x1, x2) become
+# (x1 c - x2 s, x1 s + x2 c) with c, s the tables' row for the token's position. One thread per pair.
+@kernel
+fn rope_f32(x: Tensor<f32>, c: Tensor<f32>, s: Tensor<f32>, y: Tensor<f32>, seq: int, heads: int, hd: int) {
+    let half = hd / 2
+    let e = global_id(0)
+    if e < len(x) / 2 {
+        let i = e % half
+        let rest = e / half                  # which head of which token
+        let pos = (rest / heads) % seq
+        let a = rest * hd + i
+        let x1 = x[a]
+        let x2 = x[a + half]
+        let cv = c[pos * half + i]
+        let sv = s[pos * half + i]
+        y[a] = x1 * cv - x2 * sv
+        y[a + half] = x1 * sv + x2 * cv
+    }
+}
+
+pub fn apply_rope(x: Tensor<f32>, c: Tensor<f32>, s: Tensor<f32>) -> Tensor<f32> {
+    let sh = x.shape()
+    need(sh.len() == 4, "apply_rope: x is [B, T, H, hd]")
+    let seq = sh[1]
+    let heads = sh[2]
+    let hd = sh[3]
+    need(hd % 2 == 0, "apply_rope: the head size must be even")
+    need(c.numel() == seq * (hd / 2) && s.numel() == seq * (hd / 2), "apply_rope: the tables are [T, hd / 2]")
+    var cd = c
+    var sd = s
+    if x.device() != "cpu" {
+        cd = c.to(x.device())
+        sd = s.to(x.device())
+    }
+    let y = like(x)
+    let pairs = x.numel() / 2
+    if pairs > 0 { rope_f32.launch((pairs + threads() - 1) / threads(), threads(), x, cd, sd, y, seq, heads, hd) }
+    return y
+}
+
+# -- softmax --------------------------------------------------------------------------------------------------------
+
+# Softmax of scale * x over the first `upto` elements of each row of n (the rest become 0): exp(v - max) / sum.
+# upto is n for a plain softmax; causal is true when row r is query r % n, which sees keys 0 to r % n.
+@kernel
+fn softmax_f32(x: Tensor<f32>, y: Tensor<f32>, n: int, scale: f32, causal: bool) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    let r = block_id(0)
+    let row = r * n
+    var upto = n
+    if causal { upto = r % n + 1 }
+    var m = -f32_from_bits(0x7f800000)
+    var j = t
+    while j < upto {
+        m = max(m, x[row + j] * scale)
+        j += block_dim(0)
+    }
+    tile[t] = m
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = max(tile[t], tile[t + half]) }
+        barrier()
+        half = half / 2
+    }
+    let mx = tile[0]
+    barrier()
+    var s: f32 = 0.0
+    j = t
+    while j < upto {
+        s += exp(x[row + j] * scale - mx)
+        j += block_dim(0)
+    }
+    tile[t] = s
+    barrier()
+    half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    let total = tile[0]
+    j = t
+    while j < n {
+        if j < upto { y[row + j] = exp(x[row + j] * scale - mx) / total } else { y[row + j] = 0.0 }
+        j += block_dim(0)
+    }
+}
+
+# Softmax over the last axis.
+pub fn softmax(x: Tensor<f32>) -> Tensor<f32> {
+    let n = last(x)
+    let y = like(x)
+    if n > 0 && x.numel() > 0 { softmax_f32.launch(x.numel() / n, threads(), x, y, n, 1.0, false) }
+    return y
+}
+
+# The attention weights of causal attention: scores [..., T, T] (query by key) times scale, with the keys after each
+# query left out, as scaled_dot_product_attention(is_causal=True) weighs them.
+pub fn causal_softmax(scores: Tensor<f32>, scale: float) -> Tensor<f32> {
+    let sh = scores.shape()
+    need(sh.len() >= 2 && sh[sh.len() - 1] == sh[sh.len() - 2], "causal_softmax: the scores are [..., T, T]")
+    let n = last(scores)
+    let y = like(scores)
+    if n > 0 && scores.numel() > 0 { softmax_f32.launch(scores.numel() / n, threads(), scores, y, n, scale, true) }
+    return y
+}
+
+# Causal attention on q, k, v [B, H, T, hd]: softmax(q k^T / sqrt(hd), causal) v. The score matrix is made whole, so
+# this is for checking and small sequences; long sequences need a tiled kernel (docs/STATUS.md).
+pub fn causal_attention(q: Tensor<f32>, k: Tensor<f32>, v: Tensor<f32>) -> Tensor<f32> {
+    let hd = last(q)
+    let scores = q.matmul(transpose_last(k))
+    return causal_softmax(scores, 1.0 / sqrt(float(hd))).matmul(v)
+}
+
+# y[b, j, i] = x[b, i, j] for x seen as [batch, r, c].
+@kernel
+fn transpose_last_f32(x: Tensor<f32>, y: Tensor<f32>, r: int, c: int) {
+    let e = global_id(0)
+    if e < len(x) {
+        let b = e / (r * c)
+        let i = e / c % r
+        let j = e % c
+        y[b * r * c + j * r + i] = x[e]
+    }
+}
+
+# x with its last two axes swapped, as a new contiguous tensor on x's device (Tensor.transpose makes a strided view,
+# which a GPU tensor cannot be).
+pub fn transpose_last(x: Tensor<f32>) -> Tensor<f32> {
+    let s = x.shape()
+    need(s.len() >= 2, "transpose_last: x needs at least 2 axes")
+    let r = s[s.len() - 2]
+    let c = s[s.len() - 1]
+    var t: [int] = []
+    for i in 0..s.len() - 2 { t.push(s[i]) }
+    t.push(c)
+    t.push(r)
+    let y = like(x).reshape(t)
+    let n = x.numel()
+    if n > 0 { transpose_last_f32.launch((n + threads() - 1) / threads(), threads(), x, y, r, c) }
+    return y
+}
+
+# -- fused matrix products for transformer layers ----------------------------------------------------------------
+#
+# bf16 matrix products on tensor cores with the work around them done in the same kernel
+# (docs/decisions/0032-fused-matmul.md), built as std.gpu's matmul_bf16 (decision 0031): each block makes a 64 x 64
+# tile of c with 128 threads, 4 warps of 32 x 32, k in steps of 32, products added in f32. What differs is how a's
+# tile is filled (from bf16, or from an f32 row normalized as rms_norm does and rounded to bf16) and what is done
+# with c's tile (rounded once; a bias added first; rounded and added to an f32 residual; or the SwiGLU gate of two
+# products). Each rounding is the one PyTorch makes under bf16 autocast. Values past the edges of a and b are
+# stored as 0 and the edges of c are guarded, so any shape works; blocks loop over tiles and batches by the grid's
+# size. They need compute capability 8.0; on the CPU the kernels run as written, with exact products added in k order.
+
+# c = rms_norm(x) @ b with rms_norm's rows rounded to bf16 as they are loaded: x is f32, rs holds each row's
+# 1 / sqrt(mean(x^2) + eps) (row_rsqrt_f32), g the norm's weight [k]. The same bits as rms_norm(x).bf16().matmul(b).
+@kernel
+fn mm_norm_bf16(x: Tensor<f32>, rs: Tensor<f32>, g: Tensor<f32>, b: Tensor<bf16>, c: Tensor<bf16>, m: int, n: int,
+                k: int, sa: int, ra: int, sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)      # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)      # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tc: Shared<f32> = shared(4352)       # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k {
+                            ta[r * 40 + ka] = x[z * sa + (i0 + r) * k + k0 + ka] * rs[z * ra + i0 + r] * g[k0 + ka]
+                        } else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n {
+                            tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s]
+                        } else {
+                            tb[kb * 72 + s] = 0.0
+                        }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n {
+                        let ci = (z * m + i0 + r) * n + j0 + s
+                        c[ci] = tc[r * 68 + s]
+                    }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# silu(h @ b) * (h @ bu) with h = rms_norm(x) rounded to bf16 as it is loaded: the whole feed-forward input side.
+@kernel
+fn mm_norm_swiglu_bf16(x: Tensor<f32>, rs: Tensor<f32>, g: Tensor<f32>, b: Tensor<bf16>, bu: Tensor<bf16>,
+                       c: Tensor<bf16>, m: int, n: int, k: int, sa: int, ra: int, sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)      # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)      # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tv: Shared<bf16> = shared(2304)      # bu's tile, as b's
+    let tc: Shared<bf16> = shared(4608)      # the product's tile rounded to bf16, rows 72 long
+    let td: Shared<bf16> = shared(4608)      # the second product's tile
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var u00 = frag_zero()
+                var u01 = frag_zero()
+                var u02 = frag_zero()
+                var u03 = frag_zero()
+                var u10 = frag_zero()
+                var u11 = frag_zero()
+                var u12 = frag_zero()
+                var u13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k {
+                            ta[r * 40 + ka] = x[z * sa + (i0 + r) * k + k0 + ka] * rs[z * ra + i0 + r] * g[k0 + ka]
+                        } else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n {
+                            tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s]
+                            tv[kb * 72 + s] = bu[z * sb + (k0 + kb) * n + j0 + s]
+                        } else {
+                            tb[kb * 72 + s] = 0.0
+                            tv[kb * 72 + s] = 0.0
+                        }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                        let v0 = frag_b(tv, kk, wc, 72)
+                        let v1 = frag_b(tv, kk, wc + 8, 72)
+                        let v2 = frag_b(tv, kk, wc + 16, 72)
+                        let v3 = frag_b(tv, kk, wc + 24, 72)
+                        u00 = mma(a0, v0, u00)
+                        u01 = mma(a0, v1, u01)
+                        u02 = mma(a0, v2, u02)
+                        u03 = mma(a0, v3, u03)
+                        u10 = mma(a1, v0, u10)
+                        u11 = mma(a1, v1, u11)
+                        u12 = mma(a1, v2, u12)
+                        u13 = mma(a1, v3, u13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 72)
+                frag_store(tc, c01, wr, wc + 8, 72)
+                frag_store(tc, c02, wr, wc + 16, 72)
+                frag_store(tc, c03, wr, wc + 24, 72)
+                frag_store(tc, c10, wr + 16, wc, 72)
+                frag_store(tc, c11, wr + 16, wc + 8, 72)
+                frag_store(tc, c12, wr + 16, wc + 16, 72)
+                frag_store(tc, c13, wr + 16, wc + 24, 72)
+                frag_store(td, u00, wr, wc, 72)
+                frag_store(td, u01, wr, wc + 8, 72)
+                frag_store(td, u02, wr, wc + 16, 72)
+                frag_store(td, u03, wr, wc + 24, 72)
+                frag_store(td, u10, wr + 16, wc, 72)
+                frag_store(td, u11, wr + 16, wc + 8, 72)
+                frag_store(td, u12, wr + 16, wc + 16, 72)
+                frag_store(td, u13, wr + 16, wc + 24, 72)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n {
+                        let ci = (z * m + i0 + r) * n + j0 + s
+                        let gv = tc[r * 72 + s]
+                        tc[r * 72 + s] = gv * sigmoid_f32(gv)      # silu, rounded to bf16
+                        c[ci] = tc[r * 72 + s] * td[r * 72 + s]
+                    }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# c = silu(a @ b) * (a @ bu): both products from one tile of a, each rounded to bf16, silu rounded to bf16, then
+# the product rounded to bf16, as a SwiGLU block does under autocast.
+@kernel
+fn mm_swiglu_bf16(a: Tensor<bf16>, b: Tensor<bf16>, bu: Tensor<bf16>, c: Tensor<bf16>, m: int, n: int, k: int,
+                  sa: int, sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)      # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)      # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tv: Shared<bf16> = shared(2304)      # bu's tile, as b's
+    let tc: Shared<bf16> = shared(4608)      # the product's tile rounded to bf16, rows 72 long
+    let td: Shared<bf16> = shared(4608)      # the second product's tile
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var u00 = frag_zero()
+                var u01 = frag_zero()
+                var u02 = frag_zero()
+                var u03 = frag_zero()
+                var u10 = frag_zero()
+                var u11 = frag_zero()
+                var u12 = frag_zero()
+                var u13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 40 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n {
+                            tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s]
+                            tv[kb * 72 + s] = bu[z * sb + (k0 + kb) * n + j0 + s]
+                        } else {
+                            tb[kb * 72 + s] = 0.0
+                            tv[kb * 72 + s] = 0.0
+                        }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                        let v0 = frag_b(tv, kk, wc, 72)
+                        let v1 = frag_b(tv, kk, wc + 8, 72)
+                        let v2 = frag_b(tv, kk, wc + 16, 72)
+                        let v3 = frag_b(tv, kk, wc + 24, 72)
+                        u00 = mma(a0, v0, u00)
+                        u01 = mma(a0, v1, u01)
+                        u02 = mma(a0, v2, u02)
+                        u03 = mma(a0, v3, u03)
+                        u10 = mma(a1, v0, u10)
+                        u11 = mma(a1, v1, u11)
+                        u12 = mma(a1, v2, u12)
+                        u13 = mma(a1, v3, u13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 72)
+                frag_store(tc, c01, wr, wc + 8, 72)
+                frag_store(tc, c02, wr, wc + 16, 72)
+                frag_store(tc, c03, wr, wc + 24, 72)
+                frag_store(tc, c10, wr + 16, wc, 72)
+                frag_store(tc, c11, wr + 16, wc + 8, 72)
+                frag_store(tc, c12, wr + 16, wc + 16, 72)
+                frag_store(tc, c13, wr + 16, wc + 24, 72)
+                frag_store(td, u00, wr, wc, 72)
+                frag_store(td, u01, wr, wc + 8, 72)
+                frag_store(td, u02, wr, wc + 16, 72)
+                frag_store(td, u03, wr, wc + 24, 72)
+                frag_store(td, u10, wr + 16, wc, 72)
+                frag_store(td, u11, wr + 16, wc + 8, 72)
+                frag_store(td, u12, wr + 16, wc + 16, 72)
+                frag_store(td, u13, wr + 16, wc + 24, 72)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n {
+                        let ci = (z * m + i0 + r) * n + j0 + s
+                        let gv = tc[r * 72 + s]
+                        tc[r * 72 + s] = gv * sigmoid_f32(gv)      # silu, rounded to bf16
+                        c[ci] = tc[r * 72 + s] * td[r * 72 + s]
+                    }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# c = a @ b + bias, bias [n] added in f32 to each row, rounded once to bf16.
+@kernel
+fn mm_bias_bf16(a: Tensor<bf16>, b: Tensor<bf16>, bias: Tensor<f32>, c: Tensor<bf16>, m: int, n: int, k: int, sa: int,
+                sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)      # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)      # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tc: Shared<f32> = shared(4352)       # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 40 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n {
+                            tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s]
+                        } else {
+                            tb[kb * 72 + s] = 0.0
+                        }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n {
+                        let ci = (z * m + i0 + r) * n + j0 + s
+                        c[ci] = tc[r * 68 + s] + bias[j0 + s]
+                    }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# c = res + a @ b in f32, the product rounded to bf16 first: the residual add of a bf16 product to an f32
+# stream.
+@kernel
+fn mm_add_bf16(a: Tensor<bf16>, b: Tensor<bf16>, res: Tensor<f32>, c: Tensor<f32>, m: int, n: int, k: int, sa: int,
+               sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)      # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)      # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tc: Shared<bf16> = shared(4608)      # the product's tile rounded to bf16, rows 72 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 40 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n {
+                            tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s]
+                        } else {
+                            tb[kb * 72 + s] = 0.0
+                        }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 72)
+                frag_store(tc, c01, wr, wc + 8, 72)
+                frag_store(tc, c02, wr, wc + 16, 72)
+                frag_store(tc, c03, wr, wc + 24, 72)
+                frag_store(tc, c10, wr + 16, wc, 72)
+                frag_store(tc, c11, wr + 16, wc + 8, 72)
+                frag_store(tc, c12, wr + 16, wc + 16, 72)
+                frag_store(tc, c13, wr + 16, wc + 24, 72)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n {
+                        let ci = (z * m + i0 + r) * n + j0 + s
+                        c[ci] = res[ci] + tc[r * 72 + s]
+                    }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# 1 / sqrt(mean(x^2) + eps) of each row of n elements into r[row]: the row scale rms_norm_f32 works out, with the same
+# additions in the same order, for the products that normalize their input as they load it.
+@kernel
+fn row_rsqrt_f32(x: Tensor<f32>, r: Tensor<f32>, n: int, eps: f32) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    let row = block_id(0) * n
+    var s: f32 = 0.0
+    var j = t
+    while j < n {
+        let v = x[row + j]
+        s += v * v
+        j += block_dim(0)
+    }
+    tile[t] = s
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { r[block_id(0)] = 1.0 / sqrt(tile[0] / f32(n) + eps) }
+}
+
+# silu(g) * u on bf16 tensors with PyTorch's roundings under autocast: silu rounded to bf16, then the product. The unfused
+# form of the SwiGLU gate, which the fused products are measured against.
+@kernel
+fn gate_bf16(g: Tensor<bf16>, u: Tensor<bf16>, y: Tensor<bf16>) {
+    let i = global_id(0)
+    if i < len(y) {
+        let gv = g[i]
+        y[i] = gv * sigmoid_f32(gv)
+        y[i] = y[i] * u[i]
+    }
+}
+
+pub fn silu_mul_bf16(g: Tensor<bf16>, u: Tensor<bf16>) -> Tensor<bf16> {
+    need(same_shape(g.shape(), u.shape()), "silu_mul: the two tensors have different shapes")
+    let y = gpu.empty_bf16(g.shape(), g.device())
+    let n = y.numel()
+    if n > 0 { gate_bf16.launch((n + threads() - 1) / threads(), threads(), g, u, y) }
+    return y
+}
+
+# The sizes of a matrix product a @ b for a [M, K] or [B, M, K] and b [K, N] or [B, K, N]: batches equal, or on one
+# side only, which is then used for every batch.
+struct Product {
+    batch: int
+    m: int
+    n: int
+    k: int
+    sa: int            # elements between a's batches; 0 when a has none
+    sb: int
+    shape: [int]       # c's shape
+}
+
+fn shape_text(s: [int]) -> str {
+    var parts: [str] = []
+    for v in s { parts.push(str(v)) }
+    return "[" + strings.join(parts, ", ") + "]"
+}
+
+fn same_shape(a: [int], b: [int]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn product(what: str, a: [int], b: [int]) -> Product {
+    need(a.len() == 2 || a.len() == 3, what + ": the left side is " + shape_text(a) + "; it takes 2 or 3 axes")
+    need(b.len() == 2 || b.len() == 3, what + ": the weight is " + shape_text(b) + "; it takes 2 or 3 axes")
+    let m = a[a.len() - 2]
+    let k = a[a.len() - 1]
+    let n = b[b.len() - 1]
+    need(b[b.len() - 2] == k, what + ": cannot multiply " + shape_text(a) + " by " + shape_text(b))
+    var ba = 0
+    var bb = 0
+    if a.len() == 3 { ba = a[0] }
+    if b.len() == 3 { bb = b[0] }
+    need(ba == 0 || bb == 0 || ba == bb, what + ": cannot multiply " + shape_text(a) + " by " + shape_text(b)
+        + "; the batches differ")
+    var batch = 1
+    var shape = [m, n]
+    if ba > 0 || bb > 0 {
+        batch = ba
+        if bb > ba { batch = bb }
+        shape = [batch, m, n]
+    }
+    var sa = 0
+    var sb = 0
+    if ba > 0 { sa = m * k }
+    if bb > 0 { sb = k * n }
+    return Product { batch: batch, m: m, n: n, k: k, sa: sa, sb: sb, shape: shape }
+}
+
+fn grid(p: Product) -> [int] {
+    var gy = (p.m + 63) / 64
+    if gy > 65535 { gy = 65535 }
+    var gz = p.batch
+    if gz > 65535 { gz = 65535 }
+    return [(p.n + 63) / 64, gy, gz]
+}
+
+fn empty(p: Product) -> bool { return p.m == 0 || p.n == 0 || p.batch == 0 }
+
+# Each row's 1 / sqrt(mean(x^2) + eps), one per row of x's last axis.
+fn row_scales(x: Tensor<f32>, eps: float) -> Tensor<f32> {
+    let n = last(x)
+    let rows = x.numel() / n
+    let r = gpu.empty_f32([rows], x.device())
+    if rows > 0 { row_rsqrt_f32.launch(rows, threads(), x, r, n, eps) }
+    return r
+}
+
+fn check_norm(what: str, x: Tensor<f32>, g: Tensor<f32>, p: Product) {
+    need(g.numel() == p.k, what + ": the norm's weight has " + str(g.numel()) + " elements and the rows " + str(p.k))
+    need(p.k > 0, what + ": the rows are empty, so they cannot be normalized")
+}
+
+# rms_norm(x, g, eps).bf16().matmul(w) in one pass over x after the row scales: the projections that read the
+# normalized stream (qkv). The same bits as the unfused form.
+pub fn norm_matmul(x: Tensor<f32>, g: Tensor<f32>, w: Tensor<bf16>, eps: float) -> Tensor<bf16> {
+    let p = product("norm_matmul", x.shape(), w.shape())
+    check_norm("norm_matmul", x, g, p)
+    let c = gpu.empty_bf16(p.shape, x.device())
+    if empty(p) { return c }
+    let rs = row_scales(x, eps)
+    var ra = 0
+    if p.sa > 0 { ra = p.m }
+    mm_norm_bf16.launch(grid(p), 128, x, rs, g, w, c, p.m, p.n, p.k, p.sa, ra, p.sb, p.batch)
+    return c
+}
+
+# silu(h @ wg) * (h @ wu) with h = rms_norm(x, g, eps).bf16(): the input side of a SwiGLU block in one
+# kernel after the row scales; the gate's roundings are those of silu_mul_bf16.
+pub fn norm_swiglu(x: Tensor<f32>, g: Tensor<f32>, wg: Tensor<bf16>, wu: Tensor<bf16>, eps: float) -> Tensor<bf16> {
+    need(same_shape(wg.shape(), wu.shape()), "norm_swiglu: the gate's weight is " + shape_text(wg.shape())
+        + " and the up weight " + shape_text(wu.shape()))
+    let p = product("norm_swiglu", x.shape(), wg.shape())
+    check_norm("norm_swiglu", x, g, p)
+    let c = gpu.empty_bf16(p.shape, x.device())
+    if empty(p) { return c }
+    let rs = row_scales(x, eps)
+    var ra = 0
+    if p.sa > 0 { ra = p.m }
+    mm_norm_swiglu_bf16.launch(grid(p), 128, x, rs, g, wg, wu, c, p.m, p.n, p.k, p.sa, ra, p.sb, p.batch)
+    return c
+}
+
+# silu(h @ wg) * (h @ wu) on bf16 tensors in one kernel that reads h once.
+pub fn swiglu_matmul(h: Tensor<bf16>, wg: Tensor<bf16>, wu: Tensor<bf16>) -> Tensor<bf16> {
+    need(same_shape(wg.shape(), wu.shape()), "swiglu_matmul: the gate's weight is " + shape_text(wg.shape())
+        + " and the up weight " + shape_text(wu.shape()))
+    let p = product("swiglu_matmul", h.shape(), wg.shape())
+    let c = gpu.empty_bf16(p.shape, h.device())
+    if !empty(p) { mm_swiglu_bf16.launch(grid(p), 128, h, wg, wu, c, p.m, p.n, p.k, p.sa, p.sb, p.batch) }
+    return c
+}
+
+# a @ w + bias, the bias [n] added in f32 before the one rounding to bf16.
+pub fn matmul_bias(a: Tensor<bf16>, w: Tensor<bf16>, bias: Tensor<f32>) -> Tensor<bf16> {
+    let p = product("matmul_bias", a.shape(), w.shape())
+    need(bias.numel() == p.n, "matmul_bias: the bias has " + str(bias.numel()) + " elements and the product's rows "
+        + str(p.n))
+    let c = gpu.empty_bf16(p.shape, a.device())
+    if !empty(p) { mm_bias_bf16.launch(grid(p), 128, a, w, bias, c, p.m, p.n, p.k, p.sa, p.sb, p.batch) }
+    return c
+}
+
+# res + a @ w in f32 with the product rounded to bf16 first, as a bf16 model adds a product to its f32 residual stream.
+pub fn matmul_add(a: Tensor<bf16>, w: Tensor<bf16>, res: Tensor<f32>) -> Tensor<f32> {
+    let p = product("matmul_add", a.shape(), w.shape())
+    need(same_shape(res.shape(), p.shape), "matmul_add: the residual is " + shape_text(res.shape())
+        + " and the product " + shape_text(p.shape))
+    let c = gpu.empty_f32(p.shape, a.device())
+    if !empty(p) { mm_add_bf16.launch(grid(p), 128, a, w, res, c, p.m, p.n, p.k, p.sa, p.sb, p.batch) }
+    return c
+}
+
+# -- FP8 head ------------------------------------------------------------------------------------------------------
+#
+# An FP8 vocabulary head with tensorwise scaling: each operand is scaled by its own amax / 448 into f8e4m3, multiplied on FP8
+# tensor cores with f32 sums, and the product is scaled back and rounded once to bf16. The scales stay on the device,
+# so a step with them can be recorded in a CUDA graph. FP8 tensor cores need compute capability 8.9.
+
+# The largest |x| of each run of per elements into part[block]; NaN wins, as in torch's amax.
+@kernel
+fn absmax_part_f32(x: Tensor<f32>, part: Tensor<f32>, n: int, per: int) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    let start = block_id(0) * per
+    var stop = start + per
+    if stop > n { stop = n }
+    var mx: f32 = 0.0
+    var j = start + t
+    while j < stop {
+        let v = abs(x[j])
+        if v > mx || v != v { mx = v }
+        j += block_dim(0)
+    }
+    tile[t] = mx
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half {
+            let o = tile[t + half]
+            if o > tile[t] || o != o { tile[t] = o }
+        }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { part[block_id(0)] = tile[0] }
+}
+
+# s[0] = max(the parts, 1e-12) / 448: fp8.py's tensorwise scale. One block.
+@kernel
+fn fp8_scale_f32(part: Tensor<f32>, s: Tensor<f32>, nparts: int) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    var mx: f32 = 0.0
+    var j = t
+    while j < nparts {
+        let v = part[j]
+        if v > mx || v != v { mx = v }
+        j += block_dim(0)
+    }
+    tile[t] = mx
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half {
+            let o = tile[t + half]
+            if o > tile[t] || o != o { tile[t] = o }
+        }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 {
+        var a = tile[0]
+        if a < 0.000000000001 { a = 0.000000000001 }
+        s[0] = a / 448.0
+    }
+}
+
+# q = clamp(x / s[0], -448, 448), rounded to f8e4m3.
+@kernel
+fn quantize_e4m3_f32(x: Tensor<f32>, s: Tensor<f32>, q: Tensor<f8e4m3>) {
+    let i = global_id(0)
+    if i < len(q) {
+        var v = x[i] / s[0]
+        if v > 448.0 { v = 448.0 }
+        if v < -448.0 { v = -448.0 }
+        q[i] = v
+    }
+}
+
+# c = (a @ b^T) * sa[0] * sb[0], rounded once to bf16: a [m, k] and b [n, k] in f8e4m3, as torch._scaled_mm takes
+# fp8.py's operands. b's rows are k long, so its tile is loaded straight into the transposed layout the FP8
+# fragments read.
+@kernel
+fn mm_fp8t_bf16(a: Tensor<f8e4m3>, b: Tensor<f8e4m3>, sa: Tensor<f32>, sb: Tensor<f32>, c: Tensor<bf16>, m: int,
+                n: int, k: int) {
+    let ta: Shared<f8e4m3> = shared(3072)    # a's tile: 64 rows of 32 k, rows 48 long (16-byte aligned)
+    let tb: Shared<f8e4m3> = shared(3072)    # b's tile: 64 columns of c, each 32 k, rows 48 long
+    let tc: Shared<f32> = shared(4352)       # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    let scale = sa[0] * sb[0]
+    var bi = block_id(1)
+    while bi * 64 < m {
+        var bj = block_id(0)
+        while bj * 64 < n {
+            let i0 = bi * 64
+            let j0 = bj * 64
+            var c00 = frag_zero()
+            var c01 = frag_zero()
+            var c02 = frag_zero()
+            var c03 = frag_zero()
+            var c10 = frag_zero()
+            var c11 = frag_zero()
+            var c12 = frag_zero()
+            var c13 = frag_zero()
+            var k0 = 0
+            while k0 < k {
+                for q in 0..16 {
+                    let e = t + 128 * q
+                    let r = e / 32
+                    let kk = e % 32
+                    if i0 + r < m && k0 + kk < k { ta[r * 48 + kk] = a[(i0 + r) * k + k0 + kk] }
+                    else { ta[r * 48 + kk] = 0.0 }
+                    if j0 + r < n && k0 + kk < k { tb[r * 48 + kk] = b[(j0 + r) * k + k0 + kk] }
+                    else { tb[r * 48 + kk] = 0.0 }
+                }
+                barrier()
+                let a0 = frag_a(ta, wr, 0, 48)
+                let a1 = frag_a(ta, wr + 16, 0, 48)
+                let b0 = frag_bt(tb, wc, 0, 48)
+                let b1 = frag_bt(tb, wc + 8, 0, 48)
+                let b2 = frag_bt(tb, wc + 16, 0, 48)
+                let b3 = frag_bt(tb, wc + 24, 0, 48)
+                c00 = mma(a0, b0, c00)
+                c01 = mma(a0, b1, c01)
+                c02 = mma(a0, b2, c02)
+                c03 = mma(a0, b3, c03)
+                c10 = mma(a1, b0, c10)
+                c11 = mma(a1, b1, c11)
+                c12 = mma(a1, b2, c12)
+                c13 = mma(a1, b3, c13)
+                barrier()
+                k0 += 32
+            }
+            frag_store(tc, c00, wr, wc, 68)
+            frag_store(tc, c01, wr, wc + 8, 68)
+            frag_store(tc, c02, wr, wc + 16, 68)
+            frag_store(tc, c03, wr, wc + 24, 68)
+            frag_store(tc, c10, wr + 16, wc, 68)
+            frag_store(tc, c11, wr + 16, wc + 8, 68)
+            frag_store(tc, c12, wr + 16, wc + 16, 68)
+            frag_store(tc, c13, wr + 16, wc + 24, 68)
+            barrier()
+            for q in 0..32 {
+                let e = t + 128 * q
+                let r = e / 64
+                let s = e % 64
+                if i0 + r < m && j0 + s < n { c[(i0 + r) * n + j0 + s] = tc[r * 68 + s] * scale }
+            }
+            barrier()
+            bj += grid_dim(0)
+        }
+        bi += grid_dim(1)
+    }
+}
+
+# An f32 tensor in f8e4m3 with its tensorwise scale: q = clamp(x / scale, -448, 448) and scale = max(amax(|x|),
+# 1e-12) / 448 as a 1-element tensor on x's device, as fp8.py's quantize_tensor.
+pub struct Fp8 {
+    q: Tensor<f8e4m3>
+    scale: Tensor<f32>
+}
+
+pub fn quantize_e4m3(x: Tensor<f32>) -> Fp8 {
+    let n = x.numel()
+    let per = 65536
+    var parts = (n + per - 1) / per
+    if parts == 0 { parts = 1 }
+    let part = gpu.empty_f32([parts], x.device())
+    absmax_part_f32.launch(parts, threads(), x, part, n, per)
+    let s = gpu.empty_f32([1], x.device())
+    fp8_scale_f32.launch(1, threads(), part, s, parts)
+    let q = gpu.empty_f8e4m3(x.shape(), x.device())
+    if n > 0 { quantize_e4m3_f32.launch((n + threads() - 1) / threads(), threads(), x, s, q) }
+    return Fp8 { q: q, scale: s }
+}
+
+# (a.q @ b.q^T) * a.scale * b.scale in bf16, for a [m, k] and b [n, k]: fp8.py's forward product, with any m, n and k.
+pub fn fp8_matmul_t(a: Fp8, b: Fp8) -> Tensor<bf16> {
+    let sa = a.q.shape()
+    let sb = b.q.shape()
+    need(sa.len() == 2 && sb.len() == 2 && sa[1] == sb[1], "fp8_matmul_t: cannot multiply " + shape_text(sa)
+        + " by the transpose of " + shape_text(sb))
+    let m = sa[0]
+    let n = sb[0]
+    let c = gpu.empty_bf16([m, n], a.q.device())
+    var gy = (m + 63) / 64
+    if gy > 65535 { gy = 65535 }
+    if m > 0 && n > 0 { mm_fp8t_bf16.launch([(n + 63) / 64, gy, 1], 128, a.q, b.q, a.scale, b.scale, c, m, n, sa[1]) }
+    return c
+}

@@ -1,0 +1,140 @@
+# std.path: file paths as text, with / as the separator (POSIX). Nothing here touches the file system; std.fs does.
+#
+#   import std.path
+#   path.join("src", "main.nls")          # "src/main.nls"
+#   path.ext("archive.tar.gz")            # ".gz"
+#   path.normalize("a/./b/../c//d/")      # "a/c/d"
+
+extern fn nls_str_join(parts: [str], sep: str) -> str
+
+# a and b joined with one /; b wins when it is absolute.
+pub fn join(a: str, b: str) -> str {
+    if a.len() == 0 || is_abs(b) { return b }
+    if b.len() == 0 { return a }
+    if a.ends_with("/") { return a + b }
+    return a + "/" + b
+}
+
+# Every part joined in order, as join does it two at a time.
+pub fn join_all(parts: [str]) -> str {
+    var out = ""
+    for p in parts { out = join(out, p) }
+    return out
+}
+
+pub fn is_abs(p: str) -> bool { return p.starts_with("/") }
+
+# The last part: base("a/b/c.txt") is "c.txt", base("a/b/") is "b", base("/") is "/".
+pub fn base(p: str) -> str {
+    let t = trim_end(p)
+    if t == "/" || t.len() == 0 { return t }
+    match last_slash(t) {
+        Some(i) => return t.slice(i + 1, t.len())
+        None => return t
+    }
+}
+
+# Everything before the last part: dir("a/b/c.txt") is "a/b", dir("c.txt") is ".", dir("/c") is "/".
+pub fn dir(p: str) -> str {
+    let t = trim_end(p)
+    if t == "/" { return "/" }
+    match last_slash(t) {
+        Some(i) => {
+            if i == 0 { return "/" }
+            return trim_end(t.slice(0, i))
+        }
+        None => return "."
+    }
+}
+
+# The extension of the last part, dot included: ".gz" for "a.tar.gz", "" for "README" and for ".bashrc".
+pub fn ext(p: str) -> str {
+    let b = base(p)
+    match last_dot(b) {
+        Some(i) => {
+            if i == 0 { return "" }
+            return b.slice(i, b.len())
+        }
+        None => return ""
+    }
+}
+
+# The last part without its extension: "a" for "dir/a.txt".
+pub fn stem(p: str) -> str {
+    let b = base(p)
+    let e = ext(p)
+    return b.slice(0, b.len() - e.len())
+}
+
+# p with its extension replaced (e may be "" to remove it, and need not start with a dot).
+pub fn with_ext(p: str, e: str) -> str {
+    let old = ext(p)
+    let t = trim_end(p)
+    var dot = e
+    if e.len() > 0 && !e.starts_with(".") { dot = "." + e }
+    return t.slice(0, t.len() - old.len()) + dot
+}
+
+# The non-empty parts between slashes: parts("/usr//lib/") is ["usr", "lib"].
+pub fn parts(p: str) -> [str] {
+    var out: [str] = []
+    for s in p.split("/") { if s.len() > 0 { out.push(s) } }
+    return out
+}
+
+# The shortest equivalent path, worked out from the text alone: . parts dropped, .. removes the part before it, and
+# repeated or trailing slashes collapse. A relative path keeps the .. parts that climb above its start.
+pub fn normalize(p: str) -> str {
+    var out: [str] = []
+    for s in parts(p) {
+        if s == "." { continue }
+        if s == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                let _ = out.pop()
+            } else if !is_abs(p) {
+                out.push("..")
+            }
+            continue
+        }
+        out.push(s)
+    }
+    let body = nls_str_join(out, "/")
+    if is_abs(p) { return "/" + body }
+    if body.len() == 0 { return "." }
+    return body
+}
+
+# The path to `to` from the directory `from`, both normalized first; None when one is absolute and the other not.
+pub fn relative(from: str, to: str) -> Option<str> {
+    if is_abs(from) != is_abs(to) { return None }
+    let a = parts(normalize(from))
+    let b = parts(normalize(to))
+    var i = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    var out: [str] = []
+    for k in i..a.len() {
+        if a[k] == ".." { return None }
+        out.push("..")
+    }
+    for k in i..b.len() { out.push(b[k]) }
+    if out.len() == 0 { return Some(".") }
+    return Some(join_all(out))
+}
+
+fn trim_end(p: str) -> str {
+    var t = p
+    while t.len() > 1 && t.ends_with("/") { t = t.slice(0, t.len() - 1) }
+    return t
+}
+
+fn last_slash(s: str) -> Option<int> { return last_byte(s, "/") }
+fn last_dot(s: str) -> Option<int> { return last_byte(s, ".") }
+
+fn last_byte(s: str, c: str) -> Option<int> {
+    var i = s.len() - 1
+    while i >= 0 {
+        if s.slice(i, i + 1) == c { return Some(i) }
+        i -= 1
+    }
+    return None
+}

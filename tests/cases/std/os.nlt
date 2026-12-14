@@ -1,0 +1,6 @@
+# Moved from tests/std/test_os.py. Format: tests/runner/README.md.
+=== test_exit_code_of_main
+--- src run
+fn main() -> int { return 7 }
+--- code
+7

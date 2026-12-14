@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels the run it replaces. Runs on main always finish (they save the build
+# cache that pull requests start from).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff==0.16.9"
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+        # The suite is split in two by a hash of each test's id (NEURALESE_TEST_SHARD in tests/conftest.py), and each
+        # part runs on every core of its runner with pytest-xdist.
+        shard: [1, 2]
+    name: test (${{ matrix.python-version }}, ${{ matrix.shard }}/2)
+    env:
+      NEURALESE_CACHE: ${{ github.workspace }}/.nls-cache
+      NEURALESE_TEST_SHARD: ${{ matrix.shard }}/2
+      NEURALESE_FLAKY_REPORT: ${{ github.workspace }}/flaky.tsv
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is the NLZ_TOKEN secret set
+        id: nlz
+        run: echo "set=${{ secrets.NLZ_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+      # The NLZ reference interpreter checks the kernel back end. Its repository is private, so it is fetched only when
+      # the NLZ_TOKEN secret (a token that can read it) is set; without it the kernel tests that need it are skipped.
+      - uses: actions/checkout@v4
+        if: steps.nlz.outputs.set == 'true'
+        continue-on-error: true
+        with:
+          repository: Elliot-Elikplim/nlz
+          path: .deps/nlz
+          token: ${{ secrets.NLZ_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # Node.js runs every program test a second time through the JavaScript target.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # React, react-dom, esbuild and jsdom, at the versions in tests/web/package-lock.json, for the web tests.
+      - run: npm ci --prefix tests/web
+      # Go's crypto/tls is the peer for the TLS interop tests (X25519MLKEM768 needs Go 1.24 or later).
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: pip install -e ".[dev]"
+      # Compiled test programs are cached by the hash of their C source and flags (see build() in
+      # src/neuralese/compiler), so most of them carry over between runs. The key names the runner image and the C
+      # compiler, because sanitized programs link the image's sanitizer runtimes.
+      - name: Cache key
+        id: key
+        run: echo "key=nls-$ImageOS-$ImageVersion-cc$(cc -dumpfullversion)-py${{ matrix.python-version }}-s${{ matrix.shard }}of2" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: .nls-cache
+          key: ${{ steps.key.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.key.outputs.key }}-
+      - name: Tests (a failed test is run once more; sanitizer reports never are)
+        run: |
+          mkdir -p "$NEURALESE_CACHE" && touch "$RUNNER_TEMP/started"
+          python -m pytest -n auto --reruns 1 \
+            --rerun-except "AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|runtime error"
+        env:
+          NLZ_PATH: ${{ github.workspace }}/.deps/nlz
+      # Keep only what this run used: build() touches every cached program it reuses. C sources are not needed once
+      # built, and kernel libraries are built with -march=native for whatever CPU the runner had.
+      - name: Trim the build cache
+        if: ${{ !cancelled() }}
+        run: |
+          find .nls-cache -type f ! -newer "$RUNNER_TEMP/started" -delete
+          find .nls-cache -type f \( -name '*.c' -o -name '*.tmp' -o -name 'nls_*' \) -delete
+          du -sh .nls-cache
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() }}
+        with:
+          path: .nls-cache
+          key: ${{ steps.key.outputs.key }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('flaky.tsv') != '' }}
+        with:
+          name: flaky-tests-py${{ matrix.python-version }}-s${{ matrix.shard }}
+          path: flaky.tsv
+          if-no-files-found: ignore
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install .
+      - name: Run an example from the installed package
+        run: cd /tmp && neuralese run "$GITHUB_WORKSPACE/examples/modules/app.nls"

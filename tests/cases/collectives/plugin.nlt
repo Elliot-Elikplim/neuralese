@@ -1,0 +1,135 @@
+# std.dist's transport plugins (src/neuralese/runtime/nls_dist_plugin.h; decision 0013, last addendum). Any name in
+# NLS_DIST_TRANSPORT other than shm and tcp is a shared library, NLS_DIST_PLUGIN or libnls_dist_NAME.so, opened when the
+# first collective runs. plugin_gather.c gathers every rank's input over the control connections; it must give the
+# same bits as the built-in tcp transport, and a plugin that is missing, refuses or was built for another interface
+# version must stop every rank with a message. Each step builds the plugin with cc and runs ranks with nlsc launch.
+
+=== plugin_matches_tcp_and_says_why_it_cannot_start
+timeout: 600
+--- file rank.nls
+import std.dist
+import std.fs
+import std.os
+
+# Every element type std.dist has, through all_to_all, and all_reduce where it reduces, on seeded inputs of several
+# shapes; each rank writes what it got to a file named for the transport and the rank.
+fn main() {
+    let g = dist.init().unwrap()
+    let n = g.size()
+    var out = ""
+    let sizes = [[1, 3], [3, 5], [64, 33], [2, 2]]
+    for round in 0..len(sizes) {
+        let shape = [n * sizes[round][0], sizes[round][1]]
+        let seed = 1000 * round + 17 * g.rank() + 5
+        let f: Tensor<f32> = Tensor.randn(shape, seed) * 3.0
+        out = out + str(g.all_to_all_f32(f).to_list()) + "\n"
+        out = out + str(g.all_reduce_f32(f, dist.Op.Sum).to_list()) + "\n"
+        out = out + str(g.all_reduce_f32(f, dist.Op.Max).to_list()) + "\n"
+        let d = f.f64()
+        out = out + str(g.all_reduce_f64(d, dist.Op.Min).to_list()) + "\n"
+        let b = f.bf16()
+        out = out + str(g.all_to_all_bf16(b).to_list()) + "\n"
+        out = out + str(g.all_reduce_bf16(b, dist.Op.Sum).to_list()) + "\n"
+        let h = f.f16()
+        out = out + str(g.all_reduce_f16(h, dist.Op.Sum).to_list()) + "\n"
+        let i: Tensor<i64> = (f * 100.0).i64()
+        out = out + str(g.all_reduce_i64(i, dist.Op.Sum).to_list()) + "\n"
+        let j: Tensor<i32> = (f * 10.0).i32()
+        out = out + str(g.all_reduce_i32(j, dist.Op.Max).to_list()) + "\n"
+        let u: Tensor<u8> = (f.abs() * 4.0).u8()
+        out = out + str(g.all_to_all_u8(u).to_list()) + "\n"
+        let e = f.f8e4m3()
+        out = out + str(g.all_to_all_f8e4m3(e).to_list()) + "\n"
+    }
+    let name = os.env("NLTEST_WORK").unwrap() + "/" + os.env("TAG").unwrap() + "_" + str(g.rank()) + ".txt"
+    let _ = fs.write(name, out).unwrap()
+    g.barrier()
+}
+--- src run
+import std.fs
+import std.os
+import std.strings
+
+fn env(name: str) -> str { return os.env(name).unwrap_or("") }
+
+fn sh(cmd: str) -> os.Output {
+    return os.run(cmd + " 2>&1").unwrap()
+}
+
+# n ranks of the built rank program on this machine, each with the given variables and its own file for errors, as
+# `neuralese launch` would start them; the errors of every rank. With net they meet over TCP, on a port k after one
+# picked from the process id; without it in shared memory.
+fn ranks(k: int, n: int, vars: str, net: bool) -> str {
+    let work = env("NLTEST_WORK")
+    var group = " NLS_WORLD=" + str(n) + " NLS_DIST_ID=nlt" + str(os.pid()) + "x" + str(k)
+    if net { group = group + " NLS_DIST_ADDR=127.0.0.1:" + str(20000 + (os.pid() * 16) % 40000 + k) }
+    var cmd = "cd " + work + "; "
+    for r in 0..n {
+        let one = ("env " + vars + group + " NLS_RANK=" + str(r) + " NLS_LOCAL_RANK=" + str(r) + " ./rank > /dev/null 2> run" +
+                   str(k) + "_" + str(r) + ".err & ")
+        cmd = cmd + one
+    }
+    let _ = sh(cmd + "wait")
+    var errs = ""
+    for r in 0..n { errs = errs + fs.read(work + "/run" + str(k) + "_" + str(r) + ".err").unwrap_or("") + "\n" }
+    return errs
+}
+
+fn launch(k: int, n: int, vars: str) -> str { return ranks(k, n, vars, true) }
+
+fn same(a: str, b: str, n: int) -> bool {
+    let work = env("NLTEST_WORK")
+    for r in 0..n {
+        let x = fs.read(work + "/" + a + "_" + str(r) + ".txt").unwrap_or("x")
+        let y = fs.read(work + "/" + b + "_" + str(r) + ".txt").unwrap_or("y")
+        if x != y { return false }
+    }
+    return true
+}
+
+fn says(out: str, msg: str, n: int) -> bool {
+    for r in 0..n {
+        if !out.contains("panic: rank " + str(r) + " of " + str(n) + ": " + msg) { return false }
+    }
+    return true
+}
+
+fn main() {
+    let work = env("NLTEST_WORK")
+    let so = work + "/libnls_dist_gather.so"
+    let cc = sh("cc -O2 -Wall -Wextra -Werror -shared -fPIC -I src/neuralese/runtime -o " + so +
+                " tests/cases/collectives/plugin_gather.c")
+    if cc.code != 0 { print("cc: " + cc.out) }
+    let b = sh("cd " + work + " && " + env("NLSC") + " build rank.nls -o rank")
+    if b.code != 0 { print("build: " + b.out) }
+    let _ = fs.write(work + "/empty.c", "int nothing_here(void) { return 0; }\n").unwrap()
+    let _ = sh("cc -shared -fPIC -o " + work + "/libempty.so " + work + "/empty.c")
+    for n in [2, 3] {
+        let _ = launch(10 * n, n, "TAG=tcp" + str(n))
+        let _ = launch(10 * n + 1, n, "TAG=plugin" + str(n) + " NLS_DIST_TRANSPORT=gather NLS_DIST_PLUGIN=" + so)
+        print(str(n) + " ranks, the plugin gives the bits tcp gives: " + str(same("tcp" + str(n), "plugin" + str(n), n)))
+    }
+    let _ = launch(3, 2, "TAG=named NLS_DIST_TRANSPORT=gather LD_LIBRARY_PATH=" + work)
+    print("found by name: " + str(same("tcp2", "named", 2)))
+    print("missing: " + str(says(launch(4, 2, "TAG=x NLS_DIST_TRANSPORT=verbs"), "NLS_DIST_TRANSPORT is verbs, which is " +
+          "not built in (shm, tcp), so it is a plugin, but libnls_dist_verbs.so could not be opened: ", 2)))
+    print("not a plugin: " + str(says(launch(5, 2, "TAG=x NLS_DIST_TRANSPORT=x NLS_DIST_PLUGIN=" + work + "/libempty.so"),
+          work + "/libempty.so is not a std.dist transport: it has no nls_dist_plugin_open", 2)))
+    print("refuses: " + str(says(launch(6, 2, "TAG=x NLS_DIST_TRANSPORT=gather PLUGIN_REFUSE=1 NLS_DIST_PLUGIN=" + so),
+          "the gather transport was told not to start (PLUGIN_REFUSE)", 2)))
+    print("other version: " + str(says(launch(7, 2, "TAG=x NLS_DIST_TRANSPORT=gather PLUGIN_VERSION=7 NLS_DIST_PLUGIN=" + so),
+          "the gather transport (" + so + ") was built for std.dist's plugin version 7; this program has version 1", 2)))
+    print("needs NLS_DIST_ADDR: " + str(says(ranks(9, 2, "TAG=x NLS_DIST_TRANSPORT=gather NLS_DIST_PLUGIN=" + so, false), "NLS_DIST_TRANSPORT is gather, a plugin, which needs NLS_DIST_ADDR " +
+          "(rank 0's host:port, the same for every rank): plugins set themselves up over TCP", 2)))
+}
+--- env
+NLSC=$NLSC
+--- out
+2 ranks, the plugin gives the bits tcp gives: true
+3 ranks, the plugin gives the bits tcp gives: true
+found by name: true
+missing: true
+not a plugin: true
+refuses: true
+other version: true
+needs NLS_DIST_ADDR: true

@@ -1,0 +1,16 @@
+# N tasks that each sleep 1 to 20 ms three times: the timer heap with many sleepers.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    var done: [int] = [0]
+    var ts: [Task<void>] = []
+    for i in 0..n {
+        ts.push(task(fn() {
+            for k in 0..3 { os.sleep_ms(1 + (i * 7 + k) % 20) }
+            done[0] += 1
+        }))
+    }
+    for t in ts { t.await }
+    print(done[0])
+}

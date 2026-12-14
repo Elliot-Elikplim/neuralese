@@ -1,0 +1,27 @@
+# 4 threads send N values in all into a channel of 64; 100 tasks on the main thread receive them.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    let c: Channel<int> = channel(64)
+    var ths: [Thread<int>] = []
+    for w in 0..4 {
+        ths.push(spawn(fn() -> int {
+            for i in 0..n / 4 { c.send(i) }
+            return 0
+        }))
+    }
+    var ts: [Task<int>] = []
+    for k in 0..100 {
+        ts.push(task(fn() -> int {
+            var s = 0
+            for v in c { s += v }
+            return s
+        }))
+    }
+    for th in ths { th.await }
+    c.close()
+    var s = 0
+    for t in ts { s += t.await }
+    print(s)
+}

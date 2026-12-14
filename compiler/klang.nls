@@ -1,0 +1,850 @@
+# The tensor kernel language (docs/reference/kernels.md): source text to NLZ version 0, the instruction set that
+# kc.nls compiles to C. It is a language of its own, separate from @kernel functions (kcheck.nls):
+#
+#   file    := (word | main)*
+#   word    := "word" NAME "(" params ")" "->" rets block
+#   main    := "main" "(" params ")" "->" rets block
+#   params  := [param ("," param)*]          param := NAME [":" shape]     shape := "[" [INT ("," INT)*] "]"
+#   rets    := NAME | "(" NAME ("," NAME)* ")"
+#   block   := "{" stmt* "}"
+#   stmt    := targets "=" expr
+#            | "loop" expr ["carry" "(" NAME ("," NAME)* ")"] block
+#   targets := NAME ("," NAME)*
+#   expr    := cmp ;  cmp := add [(">" | "<") add] ;  add := mul (("+"|"-") mul)* ;  mul := mm (("*"|"/") mm)*
+#   mm      := unary ("@" unary)* ;  unary := "-" unary | atom
+#   atom    := NUMBER | NAME | NAME "(" args ")" | "(" expr ")"
+#   args    := [arg ("," arg)*]   arg := expr | NAME "=" attr     attr := NUMBER | "true" | "false" | "[" ints "]"
+#
+# Statements end at a newline or ";"; newlines inside ( and [ do not end them. Comments start with "#".
+#
+# Lowering gives every expression node one NLZ instruction writing a temporary (_1, _2, ...); an assignment renames
+# the last temporary to its target, so `y = e / s` is the single instruction ["y", "div", "e", "s"]. Names are
+# checked before anything runs: an unknown function, a wrong number of arguments or a name read before it is written
+# is an error with the source line.
+
+import std.json
+import std.strings
+import source
+
+# An error: kind is "syntax" (with line and column) or "lower" (msg is the whole message).
+pub struct KErr { kind: str, line: int, col: int, msg: str }
+
+fn syntax(msg: str, line: int, col: int) -> KErr { return KErr { kind: "syntax", line: line, col: col, msg: msg } }
+
+fn repr(s: str) -> str { return source.py_repr(s) }
+
+# The error as nlsc prints it: error, kind, line, column and message separated by tabs.
+pub fn show_err(e: KErr) -> str {
+    return "error\t" + e.kind + "\t" + str(e.line) + "\t" + str(e.col) + "\t" + e.msg
+}
+
+# -- lexer ------------------------------------------------------------------------------------------------------
+
+# kind is one of num, name, kw, op, nl, eof.
+pub struct Tok { kind: str, text: str, line: int, col: int }
+
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57 }
+fn is_alpha(c: int) -> bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+
+fn is_keyword(s: str) -> bool {
+    return s == "word" || s == "main" || s == "loop" || s == "carry" || s == "true" || s == "false"
+}
+
+fn is_op(c: int) -> bool {
+    let ops = "-+*/@()[]{},=:;<>".bytes()
+    for o in ops { if o == c { return true } }
+    return false
+}
+
+# Characters in b[a..z]: every byte that does not continue a UTF-8 sequence starts one.
+fn chars_in(b: [int], a: int, z: int) -> int {
+    var n = 0
+    var i = a
+    while i < z {
+        if (b[i] & 192) != 128 { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn digits_end(b: [int], i: int) -> int {
+    var j = i
+    while j < b.len() && is_digit(b[j]) { j += 1 }
+    return j
+}
+
+# The end of an exponent ([eE][-+]?digits) starting at i, or i when there is none.
+fn exp_end(b: [int], i: int) -> int {
+    if i >= b.len() || (b[i] != 101 && b[i] != 69) { return i }
+    var k = i + 1
+    if k < b.len() && (b[k] == 43 || b[k] == 45) { k += 1 }
+    if k < b.len() && is_digit(b[k]) { return digits_end(b, k) }
+    return i
+}
+
+# The end of the number at i, or i when none starts there.
+fn num_end(b: [int], i: int) -> int {
+    let n = b.len()
+    if is_digit(b[i]) {
+        var j = digits_end(b, i)
+        if j < n && b[j] == 46 { j = digits_end(b, j + 1) }
+        return exp_end(b, j)
+    }
+    if b[i] == 46 && i + 1 < n && is_digit(b[i + 1]) { return exp_end(b, digits_end(b, i + 1)) }
+    return i
+}
+
+pub fn lex(src: str) -> Result<[Tok], KErr> {
+    let b = src.bytes()
+    let n = b.len()
+    var out: [Tok] = []
+    var pos = 0
+    var line = 1
+    var start = 0
+    while pos < n {
+        let c = b[pos]
+        let col = chars_in(b, start, pos) + 1
+        if c == 32 || c == 9 || c == 13 {
+            pos += 1
+        } else if c == 35 {
+            while pos < n && b[pos] != 10 { pos += 1 }
+        } else if c == 10 {
+            out.push(Tok { kind: "nl", text: "\n", line: line, col: col })
+            pos += 1
+            line += 1
+            start = pos
+        } else if num_end(b, pos) > pos {
+            let e = num_end(b, pos)
+            out.push(Tok { kind: "num", text: src.slice(pos, e), line: line, col: col })
+            pos = e
+        } else if is_alpha(c) {
+            var e = pos + 1
+            while e < n && (is_alpha(b[e]) || is_digit(b[e])) { e += 1 }
+            let text = src.slice(pos, e)
+            var kind = "name"
+            if is_keyword(text) { kind = "kw" }
+            out.push(Tok { kind: kind, text: text, line: line, col: col })
+            pos = e
+        } else if c == 45 && pos + 1 < n && b[pos + 1] == 62 {
+            out.push(Tok { kind: "op", text: "->", line: line, col: col })
+            pos += 2
+        } else if is_op(c) {
+            out.push(Tok { kind: "op", text: src.slice(pos, pos + 1), line: line, col: col })
+            pos += 1
+        } else {
+            var e = pos + 1
+            while e < n && (b[e] & 192) == 128 { e += 1 }
+            return Err(syntax("unexpected character " + repr(src.slice(pos, e)), line, col))
+        }
+    }
+    out.push(Tok { kind: "eof", text: "", line: line, col: chars_in(b, start, pos) + 1 })
+    return Ok(out)
+}
+
+# -- syntax tree ------------------------------------------------------------------------------------------------
+
+# As in ast.nls, a node holds others of its kind through lists.
+pub enum E {
+    ENum(float)
+    EName(str)
+    EBin(str, [E])                      # op (+ - * / @ > <), [left, right]
+    ENeg([E])
+    ECall(str, [E], {str: json.Json}, int)   # function, arguments, named arguments, line
+}
+
+pub enum S {
+    SAssign([str], E, int)              # targets, value, line
+    SLoop(E, [str], [S], int)           # count, carried names, body, line
+}
+
+pub struct Param { name: str, shaped: bool, shape: [int] }
+
+# A word or main: name is "main" for the program's entry point.
+pub struct Func { name: str, params: [Param], rets: [str], body: [S], line: int }
+
+pub struct Module { words: [Func], has_main: bool, main: Func }
+
+# -- parser -----------------------------------------------------------------------------------------------------
+
+fn show_tok(t: Tok) -> str {
+    if t.kind == "nl" { return "the end of the line" }
+    if t.kind == "eof" { return "the end of the file" }
+    return repr(t.text)
+}
+
+fn or_eof(t: Tok) -> str {
+    if t.text == "" { return repr("end of file") }
+    return repr(t.text)
+}
+
+fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for c in s.bytes() { if !is_digit(c) { return false } }
+    return true
+}
+
+struct Parser { toks: [Tok], i: int, depth: int }
+
+impl Parser {
+    fn last(self) -> int { return self.toks.len() - 1 }
+
+    fn peek(self) -> Tok {
+        var j = self.i
+        while self.depth > 0 && self.toks[j].kind == "nl" && j < self.last() { j += 1 }
+        return self.toks[j]
+    }
+
+    fn next(var self) -> Tok {
+        while self.depth > 0 && self.toks[self.i].kind == "nl" && self.i < self.last() { self.i += 1 }
+        let t = self.toks[self.i]
+        if self.i < self.last() { self.i += 1 }
+        return t
+    }
+
+    fn skip_nl(var self) {
+        while self.i < self.last() && (self.toks[self.i].kind == "nl" ||
+                                       (self.toks[self.i].kind == "op" && self.toks[self.i].text == ";")) {
+            self.i += 1
+        }
+    }
+
+    fn at(self, text: str) -> bool {
+        let t = self.peek()
+        return (t.kind == "op" || t.kind == "kw") && t.text == text
+    }
+
+    fn expect(var self, text: str) -> Result<Tok, KErr> {
+        let t = self.next()
+        if t.text != text || (t.kind != "op" && t.kind != "kw") {
+            return Err(syntax("expected " + repr(text) + ", found " + or_eof(t), t.line, t.col))
+        }
+        return Ok(t)
+    }
+
+    fn expect_name(var self) -> Result<str, KErr> {
+        let t = self.next()
+        if t.kind != "name" { return Err(syntax("expected a name, found " + or_eof(t), t.line, t.col)) }
+        return Ok(t.text)
+    }
+
+    fn here(self, msg: str) -> KErr {
+        let t = self.peek()
+        return syntax(msg, t.line, t.col)
+    }
+
+    fn module(var self) -> Result<Module, KErr> {
+        var words: [Func] = []
+        var has_main = false
+        var main = Func { name: "main", params: [], rets: [], body: [], line: 0 }
+        self.skip_nl()
+        while self.peek().kind != "eof" {
+            let t = self.peek()
+            if t.kind == "kw" && t.text == "word" {
+                self.next()
+                let name = self.expect_name()?
+                words.push(self.func(name, t.line)?)
+            } else if t.kind == "kw" && t.text == "main" {
+                self.next()
+                if has_main { return Err(syntax("a file has one main", t.line, t.col)) }
+                main = self.func("main", t.line)?
+                has_main = true
+            } else {
+                return Err(syntax("expected 'word' or 'main', found " + repr(t.text), t.line, t.col))
+            }
+            self.skip_nl()
+        }
+        return Ok(Module { words: words, has_main: has_main, main: main })
+    }
+
+    fn func(var self, name: str, line: int) -> Result<Func, KErr> {
+        let _ = self.expect("(")?
+        self.depth += 1
+        var params: [Param] = []
+        while !self.at(")") {
+            let pname = self.expect_name()?
+            var p = Param { name: pname, shaped: false, shape: [] }
+            if self.at(":") {
+                self.next()
+                p.shape = self.int_list()?
+                p.shaped = true
+            }
+            params.push(p)
+            if !self.at(")") { let _ = self.expect(",")? }
+        }
+        let _ = self.expect(")")?
+        self.depth -= 1
+        let _ = self.expect("->")?
+        var rets: [str] = []
+        if self.at("(") {
+            self.next()
+            self.depth += 1
+            rets.push(self.expect_name()?)
+            while self.at(",") {
+                self.next()
+                rets.push(self.expect_name()?)
+            }
+            let _ = self.expect(")")?
+            self.depth -= 1
+        } else {
+            rets.push(self.expect_name()?)
+        }
+        let body = self.block()?
+        return Ok(Func { name: name, params: params, rets: rets, body: body, line: line })
+    }
+
+    fn int_list(var self) -> Result<[int], KErr> {
+        let _ = self.expect("[")?
+        self.depth += 1
+        var out: [int] = []
+        while !self.at("]") {
+            var neg = false
+            if self.at("-") {
+                self.next()
+                neg = true
+            }
+            let t = self.next()
+            if t.kind != "num" || !all_digits(t.text) { return Err(syntax("expected a whole number", t.line, t.col)) }
+            match strings.parse_int(t.text) {
+                Some(v) => {
+                    if neg { out.push(-v) } else { out.push(v) }
+                }
+                None => return Err(syntax("expected a whole number", t.line, t.col))
+            }
+            if !self.at("]") { let _ = self.expect(",")? }
+        }
+        let _ = self.expect("]")?
+        self.depth -= 1
+        return Ok(out)
+    }
+
+    fn block(var self) -> Result<[S], KErr> {
+        self.skip_nl()
+        let _ = self.expect("{")?
+        var body: [S] = []
+        self.skip_nl()
+        while !self.at("}") {
+            if self.peek().kind == "eof" { return Err(self.here("missing '}'")) }
+            body.push(self.stmt()?)
+            let t = self.peek()
+            if !(t.kind == "nl" || (t.kind == "op" && (t.text == ";" || t.text == "}"))) {
+                return Err(syntax("expected the end of the statement, found " + repr(t.text), t.line, t.col))
+            }
+            self.skip_nl()
+        }
+        let _ = self.expect("}")?
+        return Ok(body)
+    }
+
+    fn stmt(var self) -> Result<S, KErr> {
+        let t = self.peek()
+        if t.kind == "kw" && t.text == "loop" {
+            self.next()
+            let count = self.expr()?
+            var carry: [str] = []
+            if self.at("carry") {
+                self.next()
+                let _ = self.expect("(")?
+                self.depth += 1
+                carry.push(self.expect_name()?)
+                while self.at(",") {
+                    self.next()
+                    carry.push(self.expect_name()?)
+                }
+                let _ = self.expect(")")?
+                self.depth -= 1
+            }
+            let body = self.block()?
+            return Ok(S.SLoop(count, carry, body, t.line))
+        }
+        var targets: [str] = [self.expect_name()?]
+        while self.at(",") {
+            self.next()
+            targets.push(self.expect_name()?)
+        }
+        let _ = self.expect("=")?
+        let value = self.expr()?
+        return Ok(S.SAssign(targets, value, t.line))
+    }
+
+    fn expr(var self) -> Result<E, KErr> {
+        var a = self.add()?
+        while self.at(">") || self.at("<") {
+            let op = self.next().text
+            let b = self.add()?
+            a = E.EBin(op, [a, b])
+        }
+        return Ok(a)
+    }
+
+    fn add(var self) -> Result<E, KErr> {
+        var a = self.mul()?
+        while self.at("+") || self.at("-") {
+            let op = self.next().text
+            let b = self.mul()?
+            a = E.EBin(op, [a, b])
+        }
+        return Ok(a)
+    }
+
+    fn mul(var self) -> Result<E, KErr> {
+        var a = self.mm()?
+        while self.at("*") || self.at("/") {
+            let op = self.next().text
+            let b = self.mm()?
+            a = E.EBin(op, [a, b])
+        }
+        return Ok(a)
+    }
+
+    fn mm(var self) -> Result<E, KErr> {
+        var a = self.unary()?
+        while self.at("@") {
+            self.next()
+            let b = self.unary()?
+            a = E.EBin("@", [a, b])
+        }
+        return Ok(a)
+    }
+
+    fn unary(var self) -> Result<E, KErr> {
+        if self.at("-") {
+            self.next()
+            let a = self.unary()?
+            match a {
+                ENum(v) => return Ok(E.ENum(-v))
+                _ => return Ok(E.ENeg([a]))
+            }
+        }
+        return self.atom()
+    }
+
+    fn atom(var self) -> Result<E, KErr> {
+        let t = self.next()
+        if t.kind == "num" { return Ok(E.ENum(float(t.text))) }
+        if t.kind == "op" && t.text == "(" {
+            self.depth += 1
+            let e = self.expr()?
+            let _ = self.expect(")")?
+            self.depth -= 1
+            return Ok(e)
+        }
+        if t.kind == "name" {
+            let p = self.peek()
+            if p.kind == "op" && p.text == "(" { return self.call(t) }
+            return Ok(E.EName(t.text))
+        }
+        return Err(syntax("expected a value, found " + show_tok(t), t.line, t.col))
+    }
+
+    # The index of the significant token after the one at or after j (newlines skipped inside brackets).
+    fn after(self, j0: int) -> int {
+        var j = j0
+        while self.toks[j].kind == "nl" && j < self.last() { j += 1 }
+        if j < self.last() { j += 1 }
+        while self.toks[j].kind == "nl" && j < self.last() { j += 1 }
+        return j
+    }
+
+    fn call(var self, name: Tok) -> Result<E, KErr> {
+        let _ = self.expect("(")?
+        self.depth += 1
+        var args: [E] = []
+        var attrs: {str: json.Json} = {}
+        var named = false
+        while !self.at(")") {
+            let t = self.peek()
+            let t2 = self.toks[self.after(self.i)]
+            if t.kind == "name" && t2.kind == "op" && t2.text == "=" {
+                self.next()
+                self.next()
+                attrs[t.text] = self.attr()?
+                named = true
+            } else {
+                if named { return Err(self.here("plain arguments come before named ones")) }
+                args.push(self.expr()?)
+            }
+            if !self.at(")") { let _ = self.expect(",")? }
+        }
+        let _ = self.expect(")")?
+        self.depth -= 1
+        return Ok(E.ECall(name.text, args, attrs, name.line))
+    }
+
+    fn attr(var self) -> Result<json.Json, KErr> {
+        if self.at("true") || self.at("false") { return Ok(json.Json.Bool(self.next().text == "true")) }
+        if self.at("[") {
+            var xs: [json.Json] = []
+            for v in self.int_list()? { xs.push(json.Json.Int(v)) }
+            return Ok(json.Json.Arr(xs))
+        }
+        var neg = false
+        if self.at("-") {
+            self.next()
+            neg = true
+        }
+        let t = self.next()
+        if t.kind != "num" {
+            return Err(syntax("expected a number, true, false or a list of whole numbers", t.line, t.col))
+        }
+        if all_digits(t.text) {
+            match strings.parse_int(t.text) {
+                Some(v) => {
+                    if neg { return Ok(json.Json.Int(-v)) }
+                    return Ok(json.Json.Int(v))
+                }
+                None => {}
+            }
+        }
+        let v = float(t.text)
+        if neg { return Ok(json.Json.Float(-v)) }
+        return Ok(json.Json.Float(v))
+    }
+}
+
+pub fn parse(src: str) -> Result<Module, KErr> {
+    var p = Parser { toks: lex(src)?, i: 0, depth: 0 }
+    return p.module()
+}
+
+# -- lowering to NLZ version 0 ----------------------------------------------------------------------------------
+
+# A base operation's number of value arguments, or -1 for a name that is not one.
+pub fn base_arity(op: str) -> int {
+    match op {
+        "neg" => return 1
+        "exp" => return 1
+        "log" => return 1
+        "tanh" => return 1
+        "sin" => return 1
+        "cos" => return 1
+        "relu" => return 1
+        "sqrt" => return 1
+        "recip" => return 1
+        "add" => return 2
+        "sub" => return 2
+        "mul" => return 2
+        "div" => return 2
+        "max" => return 2
+        "min" => return 2
+        "gt" => return 2
+        "const" => return 1
+        "fill" => return 2
+        "where" => return 3
+        "sum" => return 1
+        "maxr" => return 1
+        "matmul" => return 2
+        "transpose" => return 1
+        "reshape" => return 1
+        "scan" => return 2
+        "gather" => return 2
+        "shape" => return 1
+        "all_to_all" => return 1
+        "all_reduce_sum" => return 1
+        "sum_values" => return 1
+        "bf16" => return 1
+        "grad_bf16" => return 1
+        "fp8_e4m3" => return 1
+        "fp8_e5m2" => return 1
+        "grad_fp8_e5m2" => return 1
+        _ => return -1
+    }
+}
+
+fn infix(op: str) -> str {
+    match op {
+        "+" => return "add"
+        "-" => return "sub"
+        "*" => return "mul"
+        "/" => return "div"
+        "@" => return "matmul"
+        _ => return "gt"
+    }
+}
+
+fn jstr(x: str) -> json.Json { return json.Json.Str(x) }
+
+fn strs(xs: [str]) -> json.Json {
+    var out: [json.Json] = []
+    for x in xs { out.push(jstr(x)) }
+    return json.Json.Arr(out)
+}
+
+fn is_str(v: json.Json) -> bool {
+    match v {
+        Str(_) => return true
+        _ => return false
+    }
+}
+
+fn first_is(ins: json.Json, name: str) -> bool {
+    match ins {
+        Arr(xs) => {
+            match xs[0] {
+                Str(x) => return x == name
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn rename_first(ins: json.Json, name: str) {
+    match ins {
+        Arr(xs) => { xs[0] = jstr(name) }
+        _ => {}
+    }
+}
+
+struct Lower { words: {str: Func}, name: str, n: int }
+
+impl Lower {
+    fn tmp(var self) -> str {
+        self.n += 1
+        return "_" + str(self.n)
+    }
+
+    fn err(self, line: int, msg: str) -> KErr {
+        return KErr { kind: "lower", line: line, col: 0, msg: self.name + ", line " + str(line) + ": " + msg }
+    }
+
+    # An expression becomes instructions appended to out; the result is the argument holding it (a name or a number).
+    fn expr(var self, e: E, out: [json.Json], env: {str: bool}, line: int) -> Result<json.Json, KErr> {
+        match e {
+            ENum(v) => return Ok(json.Json.Float(v))
+            EName(x) => {
+                if !env.has(x) { return Err(self.err(line, repr(x) + " is read before it is written")) }
+                return Ok(jstr(x))
+            }
+            ENeg(xs) => {
+                let a = self.expr(xs[0], out, env, line)?
+                let d = self.tmp()
+                out.push(json.Json.Arr([jstr(d), jstr("neg"), a]))
+                return Ok(jstr(d))
+            }
+            EBin(op, xs) => {
+                var a = self.expr(xs[0], out, env, line)?
+                var b = self.expr(xs[1], out, env, line)?
+                var o = infix(op)
+                if op == "<" {
+                    let t = a
+                    a = b
+                    b = t
+                }
+                if o == "matmul" && !(is_str(a) && is_str(b)) {
+                    return Err(self.err(line, "@ needs tensors on both sides"))
+                }
+                let d = self.tmp()
+                out.push(json.Json.Arr([jstr(d), jstr(o), a, b]))
+                return Ok(jstr(d))
+            }
+            ECall(_, _, _, _) => return self.call(e, out, env, line, false, [])
+        }
+    }
+
+    fn call(var self, e: E, out: [json.Json], env: {str: bool}, line0: int, has_dst: bool,
+            dst: [str]) -> Result<json.Json, KErr> {
+        match e {
+            ECall(f, eargs, attrs, l) => {
+                var line = line0
+                if l != 0 { line = l }
+                var args: [json.Json] = []
+                for a in eargs { args.push(self.expr(a, out, env, line)?) }
+                if f == "grad" { return self.grad(eargs, args, attrs, out, line, has_dst, dst) }
+                if self.words.has(f) {
+                    let w = self.words[f]
+                    if attrs.len() > 0 { return Err(self.err(line, "word " + repr(f) + " takes no named arguments")) }
+                    if args.len() != w.params.len() {
+                        return Err(self.err(line, "word " + repr(f) + " takes " + str(w.params.len()) +
+                                            " arguments, got " + str(args.len())))
+                    }
+                    if has_dst && dst.len() != w.rets.len() {
+                        return Err(self.err(line, "word " + repr(f) + " returns " + str(w.rets.len()) + " values, " +
+                                            str(dst.len()) + " names given"))
+                    }
+                    if !has_dst && w.rets.len() != 1 {
+                        return Err(self.err(line, "word " + repr(f) + " returns " + str(w.rets.len()) +
+                                            " values; assign them to names"))
+                    }
+                    var d = strs(dst)
+                    if !has_dst { d = jstr(self.tmp()) }
+                    var ins: [json.Json] = [d, jstr("call"), jstr(f)]
+                    for a in args { ins.push(a) }
+                    out.push(json.Json.Arr(ins))
+                    return Ok(d)
+                }
+                let n = base_arity(f)
+                if n < 0 { return Err(self.err(line, "unknown function " + repr(f))) }
+                if has_dst { return Err(self.err(line, f + " returns one value")) }
+                if args.len() != n {
+                    return Err(self.err(line, f + " takes " + str(n) + " arguments, got " + str(args.len())))
+                }
+                if f == "const" {
+                    match args[0] {
+                        Float(_) => {}
+                        _ => return Err(self.err(line, "const takes a number"))
+                    }
+                }
+                let d = jstr(self.tmp())
+                var ins: [json.Json] = [d, jstr(f)]
+                for a in args { ins.push(a) }
+                if attrs.len() > 0 { ins.push(json.Json.Obj(attrs)) }
+                out.push(json.Json.Arr(ins))
+                return Ok(d)
+            }
+            _ => return self.expr(e, out, env, line0)
+        }
+    }
+
+    # grad(loss, x1, x2, ...): one gradient per value after the loss. kc.nls works it out (kgrad.nls).
+    fn grad(var self, eargs: [E], args: [json.Json], attrs: {str: json.Json}, out: [json.Json], line: int,
+            has_dst: bool, dst: [str]) -> Result<json.Json, KErr> {
+        if attrs.len() > 0 { return Err(self.err(line, "grad takes no named arguments")) }
+        if eargs.len() < 2 { return Err(self.err(line, "grad takes a loss and the values to differentiate by")) }
+        for k in 1..eargs.len() {
+            match eargs[k] {
+                EName(_) => {}
+                _ => return Err(self.err(line, "grad differentiates by names, not expressions"))
+            }
+        }
+        let n = eargs.len() - 1
+        if has_dst && dst.len() != n {
+            return Err(self.err(line, "grad gives " + str(n) + " gradients, " + str(dst.len()) + " names given"))
+        }
+        if !has_dst && n != 1 {
+            return Err(self.err(line, "grad gives " + str(n) + " gradients; assign them to names"))
+        }
+        var d = strs(dst)
+        if !has_dst { d = jstr(self.tmp()) }
+        var ins: [json.Json] = [d, jstr("grad")]
+        for a in args { ins.push(a) }
+        out.push(json.Json.Arr(ins))
+        return Ok(d)
+    }
+
+    fn body(var self, stmts: [S], env: {str: bool}) -> Result<[json.Json], KErr> {
+        var out: [json.Json] = []
+        for st in stmts {
+            match st {
+                SLoop(count, carry, body, line) => {
+                    let c = self.expr(count, out, env, line)?
+                    var inner: {str: bool} = {}
+                    for k in env.keys() { inner[k] = true }
+                    inner["i"] = true
+                    let b = self.body(body, inner)?
+                    for x in carry {
+                        if !inner.has(x) {
+                            return Err(self.err(line, "carried name " + repr(x) + " is not written in the loop"))
+                        }
+                    }
+                    var attrs: {str: json.Json} = {}
+                    attrs["carry"] = strs(carry)
+                    attrs["body"] = json.Json.Arr(b)
+                    out.push(json.Json.Arr([jstr("_"), jstr("loop"), c, json.Json.Obj(attrs)]))
+                    for x in carry { env[x] = true }
+                }
+                SAssign(targets, value, line) => {
+                    if targets.len() > 1 {
+                        var ok = false
+                        match value {
+                            ECall(f, _, _, _) => { ok = self.words.has(f) || f == "grad" }
+                            _ => {}
+                        }
+                        if !ok {
+                            return Err(self.err(line, "several names on the left need a word returning several values"))
+                        }
+                        let _ = self.call(value, out, env, line, true, targets)?
+                    } else {
+                        let t = targets[0]
+                        if t == "i" || t.starts_with("_") { return Err(self.err(line, repr(t) + " is reserved")) }
+                        match value {
+                            ENum(v) => out.push(json.Json.Arr([jstr(t), jstr("const"), json.Json.Float(v)]))
+                            EName(_) => {
+                                let a = self.expr(value, out, env, line)?
+                                out.push(json.Json.Arr([jstr(t), jstr("add"), a, json.Json.Float(0.0)]))   # a copy
+                            }
+                            _ => {
+                                let n0 = out.len()
+                                let a = self.expr(value, out, env, line)?
+                                var renamed = false
+                                match a {
+                                    Str(x) => {
+                                        if out.len() > n0 && first_is(out[out.len() - 1], x) {
+                                            rename_first(out[out.len() - 1], t)   # rename the last temporary
+                                            renamed = true
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if !renamed { out.push(json.Json.Arr([jstr(t), jstr("add"), a, json.Json.Float(0.0)])) }
+                            }
+                        }
+                    }
+                    for x in targets { env[x] = true }
+                }
+            }
+        }
+        return Ok(out)
+    }
+
+    fn func(var self, f: Func) -> Result<[json.Json], KErr> {
+        var env: {str: bool} = {}
+        for p in f.params { env[p.name] = true }
+        let body = self.body(f.body, env)?
+        for r in f.rets {
+            if !env.has(r) { return Err(self.err(f.line, "returned name " + repr(r) + " is never written")) }
+        }
+        return Ok(body)
+    }
+}
+
+fn whole(msg: str) -> KErr { return KErr { kind: "lower", line: 0, col: 0, msg: msg } }
+
+# The NLZ version 0 program for a parsed file, as JSON.
+pub fn lower(m: Module) -> Result<json.Json, KErr> {
+    var words: {str: Func} = {}
+    for w in m.words {
+        if words.has(w.name) || base_arity(w.name) >= 0 || w.name == "grad" {
+            return Err(whole("word " + repr(w.name) + " is defined twice or shadows a base operation"))
+        }
+        words[w.name] = w
+    }
+    var prog: {str: json.Json} = {}
+    prog["nlz"] = json.Json.Int(0)
+    var lowered: {str: json.Json} = {}
+    for w in m.words {
+        var lw = Lower { words: words, name: "word " + w.name, n: 0 }
+        let body = lw.func(w)?
+        var params: [str] = []
+        for p in w.params { params.push(p.name) }
+        var o: {str: json.Json} = {}
+        o["params"] = strs(params)
+        o["returns"] = strs(w.rets)
+        o["body"] = json.Json.Arr(body)
+        lowered[w.name] = json.Json.Obj(o)
+    }
+    prog["words"] = json.Json.Obj(lowered)
+    if !m.has_main { return Err(whole("no main")) }
+    var lm = Lower { words: words, name: "main", n: 0 }
+    let body = lm.func(m.main)?
+    var inputs: [str] = []
+    var shapes: {str: json.Json} = {}
+    for p in m.main.params {
+        inputs.push(p.name)
+        if p.shaped {
+            var dims: [json.Json] = []
+            for d in p.shape { dims.push(json.Json.Int(d)) }
+            shapes[p.name] = json.Json.Arr(dims)
+        }
+    }
+    prog["inputs"] = strs(inputs)
+    prog["body"] = json.Json.Arr(body)
+    prog["outputs"] = strs(m.main.rets)
+    if shapes.len() > 0 { prog["input_shapes"] = json.Json.Obj(shapes) }   # for kc.nls; NLZ ignores it
+    return Ok(json.Json.Obj(prog))
+}
+
+# Kernel source to its NLZ version 0 program.
+pub fn compile_source(src: str) -> Result<json.Json, KErr> {
+    let m = parse(src)?
+    return lower(m)
+}

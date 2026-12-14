@@ -1,0 +1,69 @@
+# nlsc lint (compiler/lint.nls, decision 0040): what it reports in .nls sources, and its exit codes.
+
+=== reports_each_kind_of_finding
+--- file bad.nls escaped
+import std.json
+import std.strings
+import std.os
+import std.os as os
+import site_parts
+
+fn main() {
+\\tprint(strings.join(["a"], ""))\x20\x20
+    <site_parts.Card />
+}
+
+
+--- file nonl.nls nonl
+fn main() { print(1) }
+--- file good.nls
+import std.os
+
+fn main() { print(os.cwd() != "") }
+--- src asan
+import std.fs
+import std.os
+
+fn lint(args: str) -> str {
+    let r = os.run(os.env("NLSC").unwrap_or("") + " lint " + args + " 2>&1; echo \"exit $?\"").unwrap()
+    return r.out.replace(os.env("NLTEST_WORK").unwrap_or("") + "/", "")
+}
+
+fn main() {
+    # An em dash, written here as an escape so that this file holds none.
+    let dash = "\u{2014}"
+    let em = os.env("NLTEST_WORK").unwrap_or("") + "/em.nls"
+    let _ = fs.write(em, "fn main() {\n    print(\"a " + dash + " b\")    # lint: ok NL01\n    print(\"a " + dash + " b\")\n}\n").unwrap()
+    print(lint(em))
+    print(lint(os.env("NLTEST_WORK").unwrap_or("") + "/bad.nls"))
+    print(lint(os.env("NLTEST_WORK").unwrap_or("") + "/nonl.nls"))
+    print(lint(os.env("NLTEST_WORK").unwrap_or("") + "/good.nls"))
+    print(lint(os.env("NLTEST_WORK").unwrap_or("") + "/nothere"))
+}
+--- env
+NLSC=$NLSC
+--- out
+em.nls:3:14: NL01 an em dash
+1 findings in 1 files
+exit 1
+
+bad.nls:1:1: F401 json is imported but not used
+bad.nls:3:1: F401 os is imported but not used
+bad.nls:4:1: F811 os is imported again (first on line 3)
+bad.nls:4:1: F401 os is imported but not used
+bad.nls:8:1: W191 a tab in the indentation
+bad.nls:8:32: W291 whitespace at the end of the line
+bad.nls:11:1: W391 blank lines at the end of the file
+7 findings in 1 files
+exit 1
+
+nonl.nls:1:23: W292 no line break at the end of the file
+1 findings in 1 files
+exit 1
+
+lint: 1 files, no findings
+exit 0
+
+lint: nothere: no such file or folder
+exit 2
+

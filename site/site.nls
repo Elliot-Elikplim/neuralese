@@ -1,0 +1,569 @@
+# The Neuralese site, written in Neuralese (site/BRIEF.md; design in docs/DESIGN.md).
+#
+#   neuralese dev site/site.nls        # live reload while working on it
+#   neuralese build --web site/site.nls -o site/dist
+
+import std.strings
+import std.web
+import field
+import code
+import pages
+
+site {
+    title = "Neuralese: kernels, clusters and pages in one compiled language"
+    description = "A compiled language that writes GPU kernels, trains a model without PyTorch, and builds its own web pages and server."
+    url = "https://neuralese-inky.vercel.app/"
+    image = "/og.png"
+    theme_color = "#0f1514"
+    lang = "en"
+    # the hero's title and lede, so their faces arrive with the script rather than after it
+    preload = "/fonts/instrument-serif-latin-400-normal.woff2 /fonts/ibm-plex-sans-latin-400-normal.woff2"
+}
+
+page "/" => Home
+page "/language" => LanguagePage "Language · Neuralese"
+page "/gpu" => GpuPage "GPU · Neuralese"
+page "/training" => TrainingPage "Training · Neuralese"
+page "/web" => WebPage "Web · Neuralese"
+page "/status" => StatusPage "Status · Neuralese"
+page "*" => NotFound "Not found · Neuralese"
+
+struct Link { label: str, href: str }
+
+fn links() -> [Link] {
+    return [
+        Link { label: "Language", href: "/language" },
+        Link { label: "GPU", href: "/gpu" },
+        Link { label: "Training", href: "/training" },
+        Link { label: "Web", href: "/web" },
+        Link { label: "Status", href: "/status" },
+    ]
+}
+
+component Mark() {
+    view {
+        <span class="grid grid-cols-2 gap-[2px] w-[18px] h-[18px]" aria-hidden="true">
+            <span class="bg-ember"></span><span class="bg-[#2b3a37]"></span>
+            <span class="bg-[#2b3a37]"></span><span class="bg-[#2b3a37]"></span>
+        </span>
+    }
+}
+
+component Nav(current: str) {
+    state open = false
+
+    fn close() {
+        open = false
+        web.lock_scroll(false)
+        web.focus("menu-button")
+    }
+
+    fn toggle() {
+        if open { close(); return }
+        open = true
+        web.lock_scroll(true)
+        web.focus("drawer-close")
+    }
+
+    view {
+        <a class="skip" href="#main">Skip to content</a>
+        <header class="border-b border-hairline">
+            <div class="frame flex items-center justify-between h-16 wide:h-[4.5rem]">
+                <a class="flex items-center gap-3 no-underline" href="/" aria-label="Neuralese, home">
+                    <Mark />
+                    <span class="font-mono font-medium text-[1.0625rem] wide:text-lg">neuralese</span>
+                </a>
+                <nav aria-label="Main" class="hidden wide:flex items-center gap-8">
+                    for l in links() {
+                        if l.href == current {
+                            <a class="navlink" href={l.href} aria-current="page">{l.label}</a>
+                        } else {
+                            <a class="navlink" href={l.href}>{l.label}</a>
+                        }
+                    }
+                </nav>
+                <button id="menu-button" class="wide:hidden -mr-2 flex flex-col justify-center gap-[5px] w-11 h-11 items-center"
+                        aria-label="Open menu" aria-expanded={open} aria-controls="drawer" on:click={toggle}>
+                    <span class="block w-6 h-[2px] bg-paper"></span>
+                    <span class="block w-6 h-[2px] bg-paper"></span>
+                    <span class="block w-6 h-[2px] bg-paper"></span>
+                </button>
+            </div>
+        </header>
+        if open {
+            <div class="overlay" on:click={close}></div>
+            <div id="drawer" class="drawer" role="dialog" aria-modal="true" aria-label="Menu"
+                 on:keydown={fn(k: str) { if k == "Escape" { close() } }}>
+                <span tabindex="0" on:focus={fn() { web.focus("drawer-last") }}></span>
+                <div class="flex justify-end">
+                    <button id="drawer-close" class="w-11 h-11 -mr-2 flex items-center justify-center text-2xl"
+                            aria-label="Close menu" on:click={close}>×</button>
+                </div>
+                <nav aria-label="Main" class="mt-6">
+                    for l in links() {
+                        if l.href == current {
+                            <a class="drawerlink" href={l.href} aria-current="page" on:click={close}>{l.label}</a>
+                        } else {
+                            <a class="drawerlink" href={l.href} on:click={close}>{l.label}</a>
+                        }
+                    }
+                </nav>
+                <a id="drawer-last" class="note block mt-10 no-underline" href="/" on:click={close}>Home</a>
+                <span tabindex="0" on:focus={fn() { web.focus("drawer-close") }}></span>
+            </div>
+        }
+    }
+}
+
+component Footer() {
+    view {
+        <footer class="border-t border-hairline mt-24 wide:mt-32">
+            <div class="frame py-10 wide:py-12 grid gap-8 wide:grid-cols-2">
+                <div>
+                    <a class="flex items-center gap-3 no-underline" href="/" aria-label="Neuralese, home">
+                        <Mark /><span class="font-mono font-medium text-lg">neuralese</span>
+                    </a>
+                    <p class="text-muted text-[0.9375rem] mt-3 mb-0">A compiled language for kernels, clusters and pages.</p>
+                </div>
+                <nav aria-label="Footer" class="flex flex-col gap-2 wide:flex-row wide:gap-8 wide:justify-end wide:items-start">
+                    for l in links() { <a class="navlink self-start" href={l.href}>{l.label}</a> }
+                </nav>
+                <p class="note m-0">Written in Neuralese.</p>
+                <p class="note m-0 wide:text-right">© 2026 Elliot Elikplim · Apache-2.0 or MIT</p>
+            </div>
+        </footer>
+    }
+}
+
+# The live field. The poster behind the canvas is the same field drawn once at build time, so the first paint
+# never waits for WebGL; the canvas fades in over it once its first frame is drawn.
+component Field() {
+    state ready = false
+    state seen = true
+    state running = false
+    state t = 40.0
+
+    fn go(s: field.Scene) {
+        if running { return }
+        running = true
+        web.frame(fn(dt: float) -> bool {
+            if !seen {
+                running = false
+                return false
+            }
+            t = t + dt
+            field.draw(s, t)
+            ready = true
+            return true
+        })
+    }
+
+    on mount {
+        var look = field.narrow()
+        if web.matches("(min-width: 900px)") { look = field.wide() }
+        match field.open("field", look) {
+            Ok(s) => {
+                if web.reduced_motion() || web.matches("(prefers-reduced-data: reduce)") {
+                    field.draw(s, 44.2)
+                    ready = true
+                } else {
+                    web.on_visible("field", fn(v: bool) {
+                        seen = v
+                        if v { go(s) }
+                    })
+                }
+            }
+            Err(e) => print("the field stays a picture: " + e)
+        }
+    }
+
+    on unmount { seen = false }
+
+    view {
+        <div class="contents">
+            <div class="fieldbox" aria-hidden="true">
+                <canvas id="field" class={pick(ready, "field ready", "field")}></canvas>
+            </div>
+            <p class={pick(running, "caption live note m-0", "caption note m-0")}>
+                {pick(running, "LIVE  64 × 64 tiles of a matrix product, drawn by std.webgl",
+                      pick(ready, "STILL  64 × 64 tiles of a matrix product, drawn once by std.webgl",
+                           "PICTURE  64 × 64 tiles of a matrix product, drawn ahead of time by a Neuralese program"))}
+            </p>
+        </div>
+    }
+}
+
+component Hero() {
+    view {
+        <section class="hero" aria-labelledby="hero-title">
+            <Field />
+            <div class="frame relative pt-10 pb-6 wide:pt-24 wide:pb-24">
+                <p class="label text-muted m-0">
+                    <span class="hidden wide:inline">A compiled language  ·  </span>Kernels  ·  Clusters  ·  Pages
+                </p>
+                <h1 id="hero-title" class="display mt-4 wide:mt-6">Neuralese</h1>
+                <div class="w-12 wide:w-16 h-[2px] bg-ember mt-6 wide:mt-8"></div>
+                <p class="tagline mt-4 wide:mt-6">Kernels, clusters and pages, in one compiled language.</p>
+                <p class="lede mt-5">
+                    Neuralese compiles through C to native programs and through its own compiler to GPU code. It trains
+                    a small sharded transformer step for step against PyTorch's own run, without PyTorch, and it built this page.
+                </p>
+                <div class="mt-8 flex flex-col gap-3 sm:flex-row sm:gap-4">
+                    <a class="btn main" href="/status">See what runs today</a>
+                    <a class="btn" href="#kernel">Read a kernel</a>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+struct Fact { tag: str, kind: str, number: str, text: str }
+
+fn facts() -> [Fact] {
+    return [
+        Fact { tag: "Ran on a GPU", kind: "gpu", number: "1,000,000",
+               text: "saxpy elements on an RTX 5060 Laptop GPU, the same as the CPU's answer." },
+        Fact { tag: "Tested on CPU", kind: "", number: "4e-7",
+               text: "the most any training step's loss differs from PyTorch's, relative, over 20 training steps." },
+        Fact { tag: "Tested on CPU", kind: "", number: "3",
+               text: "generations of the self-hosted compiler, each writing the same C." },
+        Fact { tag: "Measured on CPU, 13 Dec 2026", kind: "", number: "166,880",
+               text: "requests a second from one std.http process. Go's net/http on one core: 60,962." },
+    ]
+}
+
+component Proof() {
+    view {
+        <section class="bg-surface border-b border-hairline" aria-label="What runs today">
+            <ul class="frame list-none m-0 grid grid-cols-2 desk:grid-cols-4 gap-x-5 gap-y-8 py-8 wide:py-10">
+                for f in facts() {
+                    <li class="desk:border-l desk:border-hairline desk:pl-8 desk:first:border-l-0 desk:first:pl-0">
+                        <p class={"tag m-0 " + f.kind}>{f.tag}</p>
+                        <p class="num text-[1.625rem] wide:text-[2.5rem] mt-2 mb-0">{f.number}</p>
+                        <p class="text-muted text-[0.8125rem] wide:text-[0.9375rem] leading-normal mt-2 mb-0">{f.text}</p>
+                    </li>
+                }
+            </ul>
+        </section>
+    }
+}
+
+fn saxpy() -> str {
+    return strings.join([
+        "@kernel\n",
+        "fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {\n",
+        "    let i = global_id(0)\n",
+        "    if i < len(x) { y[i] = a * x[i] + y[i] }\n",
+        "}\n",
+        "\n",
+        "let xg = x.to(\"cuda\")\n",
+        "let yg = y.to(\"cuda\")\n",
+        "saxpy.launch((n + 255) / 256, 256, 3.0, xg, yg)\n",
+        "print(yg.to(\"cpu\").allclose(x * 3.0 + y))",
+    ], "")
+}
+
+fn field_sample() -> str {
+    return strings.join([
+        "component Field() {\n",
+        "    on mount {\n",
+        "        match field.open(\"field\", field.wide()) {\n",
+        "            Ok(s) => web.on_visible(\"field\", fn(v: bool) { if v { go(s) } })\n",
+        "            Err(e) => print(\"the field stays a picture: \" + e)\n",
+        "        }\n",
+        "    }\n",
+        "    view { <canvas id=\"field\"></canvas> }\n",
+        "}",
+    ], "")
+}
+
+component Beat(id: str, n: str, label: str, children: View) {
+    view {
+        <section id={id} class="frame pt-16 wide:pt-24 border-t border-hairline mt-16 wide:mt-24 first:border-t-0 first:mt-0"
+                 aria-labelledby={id + "-label"}>
+            <p id={id + "-label"} class="label text-ember m-0">{n}  {label}</p>
+            {children}
+        </section>
+    }
+}
+
+component Kernel() {
+    view {
+        <Beat id="kernel" n="01" label="Write the kernel">
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-10 wide:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] wide:gap-16 mt-6">
+                <div>
+                    <h2 class="h2">A function becomes PTX. No toolkit.</h2>
+                    <p class="prose mt-6">
+                        Mark a function @kernel and nlsc compiles it to PTX. The program opens the NVIDIA driver when
+                        it starts, so nothing from the CUDA toolkit is installed or linked. Kernels have shared arrays,
+                        barrier(), device functions, and exp and log within 1.1 ulps.
+                    </p>
+                    <div class="mt-8 grid gap-4">
+                        <div><p class="tag gpu m-0">Ran on a GPU</p><p class="text-soft text-[0.9375rem] mt-1 mb-0">saxpy, 1,000,000 elements, RTX 5060 Laptop GPU</p></div>
+                        <div><p class="tag m-0">Tested on CPU</p><p class="text-soft text-[0.9375rem] mt-1 mb-0">shared memory, barriers, exp and log, transformer forward layers</p></div>
+                    </div>
+                </div>
+                <div>
+                    <code.Sample file="examples/gpu/saxpy.nls" src={saxpy()} first={1} last={5} />
+                    <p class="note mt-4 mb-0">Prints true on the RTX 5060 Laptop GPU: the GPU's answer equals the CPU's.</p>
+                </div>
+            </div>
+            <blockquote class="m-0 mt-20 wide:mt-28">
+                <p class="tagline text-[clamp(2.125rem,1.4rem+2.2vw,3.5rem)] max-w-[22ch] m-0">“NVIDIA is the first target, not the foundation.”</p>
+                <footer class="label text-muted mt-5 text-[0.75rem] wide:text-[0.8125rem]">The project's rule  ·  docs/STATUS.md</footer>
+            </blockquote>
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-12 wide:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] wide:gap-16 mt-14">
+                <div>
+                    <h3 class="h3">Our own matrix product</h3>
+                    <p class="prose mt-3">
+                        Tiled 64 by 64 in shared memory with fused multiply-add, written in Neuralese in
+                        lib/std/gpu.nls. The start of a matrix product meant to match and then beat cuBLAS, which stays
+                        only as the baseline.
+                    </p>
+                    <p class="tag next mt-5 mb-0">Not run on a GPU yet · bit for bit on the CPU path</p>
+                </div>
+                <div>
+                    <h3 class="h3">Streams and CUDA graphs</h3>
+                    <p class="prose mt-3">
+                        Streams, events to order them, and graphs that capture work once and replay it. Kernels, the
+                        matrix product and the collectives all run on the current stream.
+                    </p>
+                    <p class="tag mt-5 mb-0">Tested on CPU · against a stand-in driver</p>
+                </div>
+            </div>
+        </Beat>
+    }
+}
+
+# Four ranks in a square, each holding its own column of tiles, with a route between every pair: all-to-all.
+component Ranks() {
+    let centers = [[90, 70], [410, 70], [90, 250], [410, 250]]
+    view {
+        <svg viewBox="0 0 500 320" class="w-full h-auto" role="img"
+             aria-label="Four ranks, each a 4 by 4 grid of tiles, joined by routes between every pair">
+            for a in 0..4 {
+                for b in a + 1..4 {
+                    <path d={route(centers[a], centers[b])} fill="none" stroke="#e2683c" stroke-opacity="0.35" stroke-width="1.2" />
+                }
+            }
+            for r in 0..4 {
+                for i in 0..4 {
+                    for j in 0..4 {
+                        <rect x={centers[r][0] - 44 + j * 22 + 1} y={centers[r][1] - 44 + i * 22 + 1} width="20" height="20"
+                              fill={pick(j == r, "#e2683c", "#1c2624")} stroke="#26302e" />
+                    }
+                }
+            }
+        </svg>
+    }
+}
+
+fn route(p: [int], q: [int]) -> str {
+    let mx = (p[0] + q[0]) / 2 + (q[1] - p[1]) * 18 / 100
+    let my = (p[1] + q[1]) / 2 - (q[0] - p[0]) * 18 / 100
+    return "M" + str(p[0]) + " " + str(p[1]) + " Q" + str(mx) + " " + str(my) + " " + str(q[0]) + " " + str(q[1])
+}
+
+component Cluster() {
+    view {
+        <Beat id="cluster" n="02" label="Spread it across GPUs">
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-10 wide:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] wide:gap-16 mt-6">
+                <div>
+                    <h2 class="h2">Four ranks, one exchange.</h2>
+                    <p class="prose mt-6">
+                        std.dist has all-to-all and all-reduce, a launcher that starts one process per GPU, and
+                        transports of its own in place of NCCL. Gradients pass through the collectives too, so a model
+                        split across ranks trains as one.
+                    </p>
+                    <p class="tag mt-6 mb-0">Tested on CPU, 1 to 3 ranks · real NICs not run yet</p>
+                </div>
+                <div>
+                    <Ranks />
+                    <ol class="list-none m-0 p-0 mt-6 grid gap-3 sm:grid-cols-2">
+                        <li><span class="num text-ember text-sm mr-3">01</span>GPU to GPU on one machine</li>
+                        <li><span class="num text-ember text-sm mr-3">02</span>Staged through the CPU</li>
+                        <li><span class="num text-ember text-sm mr-3">03</span>TCP across machines</li>
+                        <li><span class="num text-ember text-sm mr-3">04</span>InfiniBand and RoCE</li>
+                    </ol>
+                </div>
+            </div>
+        </Beat>
+    }
+}
+
+component Training() {
+    view {
+        <Beat id="training" n="03" label="Train the model">
+            <h2 class="h2 mt-6 max-w-[16ch]">Trained by Neuralese, checked against PyTorch.</h2>
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-10 wide:grid-cols-[repeat(3,minmax(0,1fr))] wide:gap-16 mt-10">
+                <div>
+                    <p class="num text-[2.75rem] wide:text-[3.5rem] m-0">4e-7</p>
+                    <p class="text-muted mt-1 mb-0">the largest relative gap in any step's loss, float32, on one rank and on two</p>
+                </div>
+                <div>
+                    <p class="num text-[1.75rem] wide:text-[2rem] m-0">5.6 → 4.1</p>
+                    <p class="text-muted mt-1 mb-0">the loss over 20 steps of a tiny sharded transformer</p>
+                </div>
+                <div>
+                    <p class="prose m-0">
+                        Every layer has its backward pass in the kernel language. The loop, AdamW included, runs as
+                        one kernel program per rank with no host work between steps. A run stopped at step 8 and
+                        resumed gives the same losses, bit for bit.
+                    </p>
+                    <p class="tag mt-6 mb-0">Tested on CPU · GPU backend next</p>
+                </div>
+            </div>
+        </Beat>
+    }
+}
+
+struct Bench { name: str, value: str, width: str, ours: bool }
+
+fn bench() -> [Bench] {
+    return [
+        Bench { name: "Rust tokio, current-thread runtime", value: "227,508", width: "w-full", ours: false },
+        Bench { name: "Neuralese std.http, a task per connection", value: "166,880", width: "w-[73.4%]", ours: true },
+        Bench { name: "Go net/http, GOMAXPROCS=1", value: "60,962", width: "w-[26.8%]", ours: false },
+    ]
+}
+
+component Web() {
+    view {
+        <Beat id="web" n="04" label="Serve the page">
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-12 wide:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] wide:gap-16 mt-6">
+                <div>
+                    <h2 class="h2">This page is Neuralese.</h2>
+                    <p class="prose mt-6">
+                        Components compile to React, Tailwind styles them, and std.webgl draws the field at the top.
+                        The page is a Neuralese program from its first line to its last.
+                    </p>
+                    <div class="mt-8"><code.Sample file="site/site.nls" src={field_sample()} /></div>
+                </div>
+                <div>
+                    <h3 class="text-lg font-semibold m-0">One process, keep-alive, requests a second</h3>
+                    <ul class="list-none m-0 p-0 mt-6 grid gap-5">
+                        for b in bench() {
+                            <li>
+                                <div class="flex justify-between gap-4 text-[0.9375rem]">
+                                    <span class={pick(b.ours, "text-paper font-medium", "text-soft")}>{b.name}</span>
+                                    <span class="num">{b.value}</span>
+                                </div>
+                                <div class={"bar mt-2 " + b.width + pick(b.ours, " ours", "")}></div>
+                            </li>
+                        }
+                    </ul>
+                    <p class="note mt-6 mb-0">
+                        Measured 13 Dec 2026 on a 4-processor cloud machine, best of three 4-second runs, 64
+                        connections, GET /hello. The tokio server writes a fixed answer; std.http builds a request and a
+                        response for each. bench/http/run.py
+                    </p>
+                </div>
+            </div>
+        </Beat>
+    }
+}
+
+component Status() {
+    view {
+        <Beat id="status" n="" label="Status as of 13 December 2026">
+            <h2 class="h2 mt-6">What has run, and where.</h2>
+            <div class="grid grid-cols-[minmax(0,1fr)] gap-10 desk:grid-cols-[repeat(3,minmax(0,1fr))] desk:gap-12 mt-10">
+                <div class="border-t-2 border-verified pt-4">
+                    <p class="label text-verified text-[0.75rem] m-0">Ran on a GPU</p>
+                    <p class="mt-4 mb-0 leading-[1.8]">saxpy on 1,000,000 elements matched the CPU on the owner's RTX 5060 Laptop GPU, compute capability 12.0.</p>
+                </div>
+                <div class="border-t-2 border-muted pt-4">
+                    <p class="label text-muted text-[0.75rem] m-0">Tested on CPU</p>
+                    <ul class="list-none m-0 p-0 mt-4 leading-[1.8]">
+                        <li>The self-hosted compiler, three generations</li>
+                        <li>Kernels and transformer layers against NumPy</li>
+                        <li>Streams and graphs on a stand-in driver</li>
+                        <li>Collectives and autograd on 1 to 3 ranks</li>
+                        <li>Sharded training, 20 steps, against PyTorch</li>
+                    </ul>
+                </div>
+                <div class="border-t-2 border-pending pt-4">
+                    <p class="label text-pending text-[0.75rem] m-0">Next, in order</p>
+                    <ol class="m-0 pl-5 mt-4 leading-[1.8]">
+                        <li>Run the kernels on the owner's GPU</li>
+                        <li>Flash-style attention for 8,192 tokens</li>
+                        <li>f16 and bf16 kernels</li>
+                        <li>Measure our matrix product against cuBLAS</li>
+                    </ol>
+                </div>
+            </div>
+        </Beat>
+    }
+}
+
+component Closing() {
+    view {
+        <section class="frame border-t border-hairline mt-16 wide:mt-24 pt-16 wide:pt-24" aria-labelledby="closing">
+            <h2 id="closing" class="h2 text-[clamp(2.75rem,1.6rem+3.4vw,4.5rem)]">Not released yet.<br />The first release will be 0.1.0.</h2>
+            <div class="mt-10 flex flex-col gap-3 sm:flex-row sm:gap-4">
+                <a class="btn main" href="/status">Read the status</a>
+                <a class="btn" href="/status#roadmap">See what comes next</a>
+            </div>
+        </section>
+    }
+}
+
+component Home() {
+    view {
+        <Nav current="/" />
+        <main id="main">
+            <Hero />
+            <Proof />
+            <div class="pt-16 wide:pt-24">
+                <Kernel />
+                <Cluster />
+                <Training />
+                <Web />
+                <Status />
+            </div>
+            <Closing />
+        </main>
+        <Footer />
+    }
+}
+
+component LanguagePage() {
+    view { <Nav current="/language" /><pages.Inner p={pages.language()} /><Footer /> }
+}
+
+component GpuPage() {
+    view { <Nav current="/gpu" /><pages.Inner p={pages.gpu()} /><Footer /> }
+}
+
+component TrainingPage() {
+    view { <Nav current="/training" /><pages.Inner p={pages.training()} /><Footer /> }
+}
+
+component WebPage() {
+    view { <Nav current="/web" /><pages.Inner p={pages.web_page()} /><Footer /> }
+}
+
+component StatusPage() {
+    view { <Nav current="/status" /><pages.Inner p={pages.status()} /><Footer /> }
+}
+
+component NotFound() {
+    view {
+        <Nav current="" />
+        <main id="main" class="frame py-24 wide:py-40">
+            <p class="label text-ember m-0">404</p>
+            <h1 class="h2 mt-6">There is no page at this address.</h1>
+            <p class="prose mt-6">The site has these pages:</p>
+            <ul class="list-none p-0 mt-6 grid gap-2">
+                for l in links() { <li><a class="navlink" href={l.href}>{l.label}</a></li> }
+            </ul>
+        </main>
+        <Footer />
+    }
+}
+
+# a when c holds, else b
+fn pick(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}

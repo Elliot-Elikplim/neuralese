@@ -1,0 +1,35 @@
+# Channel: 4 million ints sent by N producer threads (N from the command line, default: every processor) through
+# one channel that holds at most 1024, received and summed by the main thread. This measures what a channel costs
+# per value and how it holds up when several threads send at once.
+import std.os
+
+fn main() {
+    let a = os.args()
+    var n = os.cpus()
+    if len(a) > 1 {
+        n = int(a[1])
+    }
+    let total = 4000000
+    let c: Channel<int> = channel(1024)
+    var ts: [Thread<void>] = []
+    for k in 0..n {
+        let lo = total / n * k
+        var hi = total / n * (k + 1)
+        if k == n - 1 {
+            hi = total
+        }
+        ts.push(spawn(fn() {
+            for i in lo..hi {
+                c.send(i)
+            }
+        }))
+    }
+    var s = 0
+    for i in 0..total {
+        s += c.recv().unwrap()
+    }
+    for t in ts {
+        t.join()
+    }
+    print(s)
+}

@@ -1,0 +1,725 @@
+# A project: its manifest, the resolved package graph (minimal version selection), fetching and the lock file.
+# Ported from src/neuralese/pkg/project.py, with the same order of work, the same lock file and the same errors.
+
+import std.os
+import std.fs
+import std.json
+import std.lists
+import std.strings
+import std.crypto
+import semver
+import manifest
+import lockfile
+import pkgsrc
+import pkgutil
+import toml
+
+pub fn vendor_dir() -> str { return "vendor" }
+
+# One package in a resolved build: where its files are and which packages its imports may name.
+pub struct Package {
+    name: str
+    version: semver.Version
+    root: str
+    src: str
+    deps: [str]
+    c_sources: [str]
+}
+
+# What the compiler needs: the project itself and every package it builds with, by name (the project included).
+pub struct Packages {
+    root: Package
+    by_name: {str: Package}
+}
+
+struct Node {
+    name: str
+    version: semver.Version
+    source: str
+    commit: str
+    dir: str
+    manifest: Option<manifest.Manifest>
+    required_by: [str]
+}
+
+struct Todo {
+    requirer: str
+    dep: manifest.Dependency
+    from_path_pkg: bool
+}
+
+struct Pin {
+    version: semver.Version
+    requirer: str
+}
+
+struct From {
+    source: str
+    requirer: str
+}
+
+# The nearest folder at or above start holding a neuralese.toml, or None.
+pub fn find_project(start: str) -> Option<str> {
+    var d = pkgutil.abspath(start)
+    while true {
+        if fs.is_file(pkgutil.join(d, manifest.file_name())) { return Some(d) }
+        let parent = pkgutil.dirname(d)
+        if parent == d { return None }
+        d = parent
+    }
+    return None
+}
+
+pub struct Project {
+    root: str
+    manifest: manifest.Manifest
+}
+
+pub fn open(root: str) -> Result<Project, str> {
+    let r = pkgutil.abspath(root)
+    return Ok(Project { root: r, manifest: manifest.read(r)? })
+}
+
+fn sorted_deps(ds: {str: manifest.Dependency}) -> [manifest.Dependency] {
+    var out: [manifest.Dependency] = []
+    for n in lists.sorted(ds.keys()) { out.push(ds[n]) }
+    return out
+}
+
+# The names of a resolved node's own dependencies.
+fn dep_names(n: Node) -> [str] {
+    match n.manifest {
+        Some(m) => return m.deps.keys()
+        None => {}
+    }
+    panic("a node with no manifest")
+    return []
+}
+
+fn version_max(ns: [Node]) -> Node {
+    var best = ns[0]
+    for n in ns {
+        if n.version.compare(best.version) > 0 { best = n }
+    }
+    return best
+}
+
+fn sorted_set(xs: [str]) -> [str] {
+    var seen: {str: bool} = {}
+    var out: [str] = []
+    for x in xs {
+        if !seen.has(x) {
+            seen[x] = true
+            out.push(x)
+        }
+    }
+    return lists.sorted(out)
+}
+
+fn sorted_versions(vs: [semver.Version]) -> [semver.Version] {
+    var out: [semver.Version] = []
+    for v in vs { out.push(v) }
+    for i in 1..out.len() {
+        var j = i
+        while j > 0 && out[j - 1].compare(out[j]) > 0 {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    return out
+}
+
+fn slice_from(s: str, a: int) -> str {
+    if a >= s.len() { return "" }
+    return s.slice(a, s.len())
+}
+
+# The git URL of a locked package, or "" for a path package.
+fn git_of(l: lockfile.Locked) -> str {
+    match l.git() {
+        Some(g) => return g
+        None => return ""
+    }
+}
+
+fn first12(s: str) -> str {
+    if s.len() <= 12 { return s }
+    return s.slice(0, 12)
+}
+
+impl Project {
+    # -- what the resolution starts from ----------------------------------------------------------------------------
+
+    # A hash of the dependency tables the resolution starts from: the project's and those of its path dependencies.
+    # When it matches the lock's, the lock is used as it is, with no network.
+    fn inputs(self) -> Result<str, str> {
+        var data = bytes.with_capacity(0)
+        var seen: {str: bool} = {}
+        let _ = self.add_inputs(data, seen, self.manifest, true)?
+        return Ok("sha256:" + crypto.sha256(data).hex())
+    }
+
+    fn add_inputs(self, data: bytes, seen: {str: bool}, m: manifest.Manifest, with_dev: bool) -> Result<int, str> {
+        if seen.has(m.root) { return Ok(0) }
+        seen[m.root] = true
+        data.extend(bytes(pkgutil.relpath(m.root, self.root)))
+        data.push(0)
+        for d in sorted_deps(m.deps) {
+            data.extend(bytes(self.describe(d)))
+            data.push(0)
+            data.extend(bytes(d.name))
+            data.push(0)
+            match d.path {
+                Some(p) => { let _ = self.add_inputs(data, seen, manifest.read(p)?, false)? }
+                None => {}
+            }
+        }
+        if with_dev {
+            for d in sorted_deps(m.dev_deps) {
+                data.extend(b"dev\x00")
+                data.extend(bytes(self.describe(d)))
+                data.push(0)
+                data.extend(bytes(d.name))
+                data.push(0)
+                match d.path {
+                    Some(p) => { let _ = self.add_inputs(data, seen, manifest.read(p)?, false)? }
+                    None => {}
+                }
+            }
+        }
+        return Ok(0)
+    }
+
+    # A dependency as text that does not depend on where the project sits on disk.
+    fn describe(self, d: manifest.Dependency) -> str {
+        match d.path {
+            Some(p) => return "path " + pkgutil.relpath(p, self.root)
+            None => return d.describe()
+        }
+    }
+
+    # -- resolving --------------------------------------------------------------------------------------------------
+
+    # Minimal version selection over the whole graph; returns the chosen node of each package. Commits recorded in
+    # old are reused, so a tag that moved upstream is caught rather than followed.
+    fn resolve(self, old: Option<lockfile.Lock>) -> Result<{str: Node}, str> {
+        var known: {str: lockfile.Locked} = {}
+        match old {
+            Some(l) => { known = l.packages }
+            None => {}
+        }
+        var nodes: {str: Node} = {}
+        var tag_cache: {str: [pkgsrc.Tag]} = {}
+        var paths: {str: str} = {}
+        for d in self.manifest.deps.values() {
+            match d.path {
+                Some(p) => { paths[d.name] = p }
+                None => {}
+            }
+        }
+        for d in self.manifest.dev_deps.values() {
+            match d.path {
+                Some(p) => { paths[d.name] = p }
+                None => {}
+            }
+        }
+        var todo: [Todo] = []
+        for d in self.manifest.deps.values() { todo.push(Todo { requirer: self.manifest.name, dep: d, from_path_pkg: true }) }
+        for d in self.manifest.dev_deps.values() {
+            todo.push(Todo { requirer: self.manifest.name, dep: d, from_path_pkg: true })
+        }
+        var exact: {str: Pin} = {}
+        var sources: {str: From} = {}
+        var next = 0
+        while next < todo.len() {
+            let t = todo[next]
+            next += 1
+            let requirer = t.requirer
+            let dep = t.dep
+            if dep.name == self.manifest.name {
+                return Err(requirer + " depends on " + dep.name + ", the project itself")
+            }
+            var key = ""
+            if paths.has(dep.name) {
+                key = self.path_node(dep.name, paths[dep.name], nodes)?
+            } else {
+                match dep.path {
+                    Some(p) => {
+                        if !t.from_path_pkg {
+                            return Err(requirer + " uses a path dependency (" + dep.name + "); only the project and " +
+                                       "its path dependencies may use paths")
+                        }
+                        key = self.path_node(dep.name, p, nodes)?
+                    }
+                    None => {
+                        var git = ""
+                        match dep.git {
+                            Some(g) => { git = g }
+                            None => {}
+                        }
+                        let src = "git+" + git
+                        if !sources.has(dep.name) { sources[dep.name] = From { source: src, requirer: requirer } }
+                        let prev = sources[dep.name]
+                        if prev.source != src {
+                            return Err(dep.name + " comes from two places: " + slice_from(prev.source, 4) +
+                                       " (required by " + prev.requirer + ") and " + git + " (required by " + requirer +
+                                       ")")
+                        }
+                        key = self.git_node(dep, known, tag_cache, nodes, requirer)?
+                        match dep.requirement {
+                            Some(r) => {
+                                if r.exact {
+                                    let v = nodes[key].version
+                                    if !exact.has(dep.name) { exact[dep.name] = Pin { version: v, requirer: requirer } }
+                                    let pe = exact[dep.name]
+                                    if !pe.version.same(v) {
+                                        return Err(dep.name + " is pinned to " + pe.version.text() + " by " + pe.requirer +
+                                                   " and to " + v.text() + " by " + requirer)
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            nodes[key].required_by.push(requirer)
+            match nodes[key].manifest {
+                Some(_) => {}
+                None => {
+                    let n = nodes[key]
+                    let m = manifest.read(n.dir)?
+                    if m.name != n.name {
+                        var at = slice_from(n.source, 4)
+                        if at == "" { at = n.dir }
+                        return Err(requirer + " asks for " + n.name + ", but the package at " + at + " is named " + m.name)
+                    }
+                    nodes[key].manifest = Some(m)
+                    let is_path = n.source.starts_with("path+")
+                    if is_path && !m.version.same(n.version) { nodes[key].version = m.version }
+                    for d in m.deps.values() { todo.push(Todo { requirer: n.name, dep: d, from_path_pkg: is_path }) }
+                }
+            }
+        }
+        var by_name: {str: [Node]} = {}
+        for k in nodes.keys() {
+            let n = nodes[k]
+            if !by_name.has(n.name) { by_name[n.name] = [] }
+            by_name[n.name].push(n)
+        }
+        var chosen: {str: Node} = {}
+        for name in by_name.keys() {
+            let ns = by_name[name]
+            var lines: {str: bool} = {}
+            for n in ns { lines[n.version.line()] = true }
+            if lines.len() > 1 {
+                var parts: [str] = []
+                for n in ns { parts.push(n.version.text() + " by " + strings.join(sorted_set(n.required_by), ", ")) }
+                return Err(name + " is required at incompatible versions: " + strings.join(parts, "; "))
+            }
+            let best = version_max(ns)
+            if exact.has(name) && !exact[name].version.same(best.version) {
+                var who: [str] = []
+                for n in ns {
+                    if n.version.same(best.version) {
+                        for r in n.required_by { who.push(r) }
+                    }
+                }
+                return Err(name + " is pinned to " + exact[name].version.text() + " by " + exact[name].requirer +
+                           ", but " + strings.join(sorted_set(who), ", ") + " needs " + best.version.text())
+            }
+            chosen[name] = best
+        }
+        # The chosen versions' own dependencies decide the graph; versions only visited along the way drop out.
+        var reach: {str: bool} = {}
+        var stack: [str] = []
+        for n in self.manifest.deps.keys() { stack.push(n) }
+        for n in self.manifest.dev_deps.keys() { stack.push(n) }
+        while stack.len() > 0 {
+            let name = stack.pop()
+            if reach.has(name) { continue }
+            reach[name] = true
+            for n in dep_names(chosen[name]) { stack.push(n) }
+        }
+        var out: {str: Node} = {}
+        for k in chosen.keys() {
+            if reach.has(k) { out[k] = chosen[k] }
+        }
+        return Ok(out)
+    }
+
+    fn path_node(self, name: str, folder: str, nodes: {str: Node}) -> Result<str, str> {
+        for k in nodes.keys() {
+            if nodes[k].name == name && nodes[k].source.starts_with("path+") { return Ok(k) }
+        }
+        if !fs.is_file(pkgutil.join(folder, manifest.file_name())) {
+            return Err("path dependency " + name + ": no " + manifest.file_name() + " in " + folder)
+        }
+        let m = manifest.read(folder)?
+        let key = name + "\t" + m.version.text() + "\tpath"
+        nodes[key] = Node {
+            name: name, version: m.version, source: "path+" + pkgutil.relpath(folder, self.root), commit: "",
+            dir: folder, manifest: None, required_by: []
+        }
+        return Ok(key)
+    }
+
+    fn git_node(self, dep: manifest.Dependency, known: {str: lockfile.Locked}, tag_cache: {str: [pkgsrc.Tag]},
+                nodes: {str: Node}, requirer: str) -> Result<str, str> {
+        var git = ""
+        match dep.git {
+            Some(g) => { git = g }
+            None => {}
+        }
+        let has_lock = known.has(dep.name)
+        match dep.rev {
+            Some(rev) => {
+                var commit = rev
+                if has_lock {
+                    let l = known[dep.name]
+                    if git_of(l) == git && l.commit.starts_with(rev) { commit = l.commit }
+                }
+                for k in nodes.keys() {
+                    if nodes[k].name == dep.name && nodes[k].commit.starts_with(commit) { return Ok(k) }
+                }
+                let f = pkgsrc.fetch(dep.name, git, commit, None)?
+                let m = manifest.read(f.folder)?
+                let folder = pkgsrc.store(f.folder, dep.name, m.version, f.commit)?
+                let key = dep.name + "\t" + m.version.text()
+                if !nodes.has(key) {
+                    nodes[key] = Node {
+                        name: dep.name, version: m.version, source: "git+" + git, commit: f.commit, dir: folder,
+                        manifest: None, required_by: []
+                    }
+                }
+                return Ok(key)
+            }
+            None => {}
+        }
+        var req = semver.Requirement { minimum: semver.Version { major: 0, minor: 0, patch: 0 }, exact: false }
+        match dep.requirement {
+            Some(r) => { req = r }
+            None => {}
+        }
+        if !tag_cache.has(git) { tag_cache[git] = pkgsrc.tags(git)? }
+        let tags = tag_cache[git]
+        var all: [semver.Version] = []
+        var allowed: [semver.Version] = []
+        for t in tags {
+            all.push(t.version)
+            if req.allows(t.version) { allowed.push(t.version) }
+        }
+        let available = sorted_versions(allowed)
+        if available.len() == 0 {
+            var have: [str] = []
+            for v in sorted_versions(all) { have.push(v.text()) }
+            var shown = strings.join(have, ", ")
+            if shown == "" { shown = "no version tags" }
+            return Err(requirer + " needs " + dep.name + " " + req.text() + ", but " + git + " has " + shown)
+        }
+        let v = available[0]  # minimal version selection: the lowest version that meets this requirement
+        let key = dep.name + "\t" + v.text()
+        if nodes.has(key) { return Ok(key) }
+        var commit = ""
+        for t in tags {
+            if t.version.same(v) { commit = t.commit }
+        }
+        if has_lock {
+            let l = known[dep.name]
+            if git_of(l) == git && l.version.same(v) && l.commit != commit {
+                return Err(dep.name + ": tag v" + v.text() + " in " + git + " now points to " + first12(commit) +
+                           ", not " + first12(l.commit) + " as recorded in neuralese.lock; a published tag was moved")
+            }
+        }
+        var folder = pkgsrc.stored(dep.name, v, commit)
+        if !fs.is_dir(folder) {
+            let f = pkgsrc.fetch(dep.name, git, commit, Some(v))?
+            folder = pkgsrc.store(f.folder, dep.name, v, f.commit)?
+        }
+        nodes[key] = Node {
+            name: dep.name, version: v, source: "git+" + git, commit: commit, dir: folder, manifest: None,
+            required_by: []
+        }
+        return Ok(key)
+    }
+
+    # -- the lock, and the packages a build uses --------------------------------------------------------------------
+
+    # Bring the lock up to date with the manifest (or check that it is, with locked), make sure every locked package
+    # is in the cache with the recorded hash, and return the lock.
+    pub fn fetch(self, locked: bool) -> Result<lockfile.Lock, str> {
+        let old = lockfile.read(self.root)?
+        let inputs = self.inputs()?
+        match old {
+            Some(o) => {
+                if o.inputs == inputs {
+                    let _ = self.ensure(o)?
+                    return Ok(o)
+                }
+            }
+            None => {}
+        }
+        if locked {
+            var what = "neuralese.lock does not match neuralese.toml"
+            match old {
+                None => { what = "there is no neuralese.lock" }
+                Some(_) => {}
+            }
+            return Err(what + "; run neuralese fetch and commit the lock")
+        }
+        let chosen = self.resolve(old)?
+        var new = lockfile.Lock { inputs: inputs, packages: {} }
+        for name in chosen.keys() {
+            let n = chosen[name]
+            var h = ""
+            if !n.source.starts_with("path+") { h = pkgsrc.tree_hash(n.dir)? }
+            match old {
+                Some(o) => {
+                    if o.packages.has(name) {
+                        let prev = o.packages[name]
+                        if prev.source == n.source && prev.commit == n.commit && prev.hash != "" && prev.hash != h {
+                            return Err(name + " " + n.version.text() + ": its files do not match the hash in " +
+                                       "neuralese.lock (expected " + prev.hash + ", got " + h + ")")
+                        }
+                    }
+                }
+                None => {}
+            }
+            new.packages[name] = lockfile.Locked {
+                name: name, version: n.version, source: n.source, commit: n.commit, hash: h,
+                dependencies: lists.sorted(dep_names(n))
+            }
+        }
+        let _ = lockfile.write(self.root, new)?
+        return Ok(new)
+    }
+
+    fn folder(self, e: lockfile.Locked) -> str {
+        match e.path() {
+            Some(p) => return pkgutil.normpath(pkgutil.join(self.root, p))
+            None => {}
+        }
+        let vendored = pkgutil.join(pkgutil.join(self.root, vendor_dir()), e.name)
+        if fs.is_dir(vendored) { return vendored }
+        return pkgsrc.stored(e.name, e.version, e.commit)
+    }
+
+    # Copy every locked git package into vendor/NAME, where builds use it with no network; returns the names.
+    pub fn vendor(self) -> Result<[str], str> {
+        let lock = self.fetch(false)?
+        let dest_root = pkgutil.join(self.root, vendor_dir())
+        var done: [str] = []
+        for name in lists.sorted(lock.packages.keys()) {
+            let e = lock.packages[name]
+            match e.path() {
+                Some(_) => continue
+                None => {}
+            }
+            let dest = pkgutil.join(dest_root, e.name)
+            if fs.is_dir(dest) {
+                if pkgsrc.tree_hash(dest)? == e.hash {
+                    done.push(e.name)
+                    continue
+                }
+                let rm = os.run("rm -rf " + pkgsrc.quote(dest) + " 2>&1")?
+                if rm.code != 0 { return Err(pkgutil.strip(rm.out)) }
+            }
+            let from = pkgsrc.stored(e.name, e.version, e.commit)
+            let cp = os.run("(mkdir -p " + pkgsrc.quote(dest_root) + " && cp -R " + pkgsrc.quote(from) + " " +
+                            pkgsrc.quote(dest) + " && chmod -R u+w " + pkgsrc.quote(dest) + ") 2>&1")?
+            if cp.code != 0 { return Err(pkgutil.strip(cp.out)) }
+            done.push(e.name)
+        }
+        return Ok(done)
+    }
+
+    fn ensure(self, lock: lockfile.Lock) -> Result<int, str> {
+        for name in lock.packages.keys() {
+            let e = lock.packages[name]
+            match e.path() {
+                Some(_) => continue
+                None => {}
+            }
+            var folder = self.folder(e)
+            if !fs.is_dir(folder) {
+                if e.hash == "" {
+                    return Err("neuralese.lock has no hash for " + e.name + "; delete the lock and fetch again")
+                }
+                var git = ""
+                match e.git() {
+                    Some(g) => { git = g }
+                    None => {}
+                }
+                let f = pkgsrc.fetch(e.name, git, e.commit, None)?
+                if f.commit != e.commit {
+                    let _ = os.run("rm -rf " + pkgsrc.quote(f.folder))
+                    return Err(e.name + ": " + git + " returned commit " + first12(f.commit) + ", expected " +
+                               first12(e.commit))
+                }
+                folder = pkgsrc.store(f.folder, e.name, e.version, e.commit)?
+            }
+            let h = pkgsrc.tree_hash(folder)?
+            if h != e.hash {
+                return Err(e.name + " " + e.version.text() + ": the files in " + folder + " do not match the hash in " +
+                           "neuralese.lock (expected " + e.hash + ", got " + h + "); delete that folder to fetch it again")
+            }
+        }
+        return Ok(0)
+    }
+
+    # Fetch as needed and describe every package the build uses.
+    pub fn packages(self, locked: bool, dev: bool) -> Result<Packages, str> {
+        let lock = self.fetch(locked)?
+        let m = self.manifest
+        var root_deps = lists.sorted(m.deps.keys())
+        if dev {
+            for n in lists.sorted(m.dev_deps.keys()) { root_deps.push(n) }
+        }
+        let root = Package {
+            name: m.name, version: m.version, root: m.root, src: m.src(), deps: root_deps, c_sources: m.c_sources
+        }
+        var by_name: {str: Package} = {}
+        by_name[m.name] = root
+        for name in lock.packages.keys() {
+            let e = lock.packages[name]
+            let folder = self.folder(e)
+            let pm = manifest.read(folder)?
+            by_name[e.name] = Package {
+                name: e.name, version: e.version, root: folder, src: pm.src(), deps: e.dependencies,
+                c_sources: pm.c_sources
+            }
+        }
+        if !dev {
+            var keep: {str: bool} = {}
+            keep[m.name] = true
+            var stack: [str] = []
+            for n in m.deps.keys() { stack.push(n) }
+            while stack.len() > 0 {
+                let n = stack.pop()
+                if !keep.has(n) {
+                    keep[n] = true
+                    for d in by_name[n].deps { stack.push(d) }
+                }
+            }
+            var kept: {str: Package} = {}
+            for k in by_name.keys() {
+                if keep.has(k) { kept[k] = by_name[k] }
+            }
+            by_name = kept
+        }
+        return Ok(Packages { root: root, by_name: by_name })
+    }
+
+    # The resolved graph as indented lines.
+    pub fn tree(self) -> Result<[str], str> {
+        let pk = self.packages(false, true)?
+        var lines: [str] = [pk.root.name + " " + pk.root.version.text()]
+        var seen: {str: bool} = {}
+        walk(pk, pk.root.deps, 1, seen, lines)
+        return Ok(lines)
+    }
+}
+
+fn walk(pk: Packages, names: [str], depth: int, seen: {str: bool}, lines: [str]) {
+    for n in lists.sorted(names) {
+        let p = pk.by_name[n]
+        let again = seen.has(n)
+        var line = strings.repeat("  ", depth) + n + " " + p.version.text()
+        if again { line = line + " (shown above)" }
+        lines.push(line)
+        if !again {
+            seen[n] = true
+            walk(pk, p.deps, depth + 1, seen, lines)
+        }
+    }
+}
+
+# The packages file the compiler reads (NEURALESE_PACKAGES, see resolve.nls): one package a line, the project first,
+# as name, root, src folder and the names of its dependencies, separated by tabs.
+pub fn packages_text(pk: Packages) -> Result<str, str> {
+    var rows: [Package] = [pk.root]
+    for n in pk.by_name.keys() {
+        if n != pk.root.name { rows.push(pk.by_name[n]) }
+    }
+    var out: [str] = []
+    for p in rows {
+        for v in [p.name, p.root, p.src] {
+            if v.contains("\t") || v.contains("\n") {
+                return Err("package " + p.name + ": a tab or line break in " + pkgutil.repr(toml.Val.Str(v)))
+            }
+        }
+        out.push(p.name + "\t" + pkgutil.abspath(p.root) + "\t" + pkgutil.abspath(p.src) + "\t" +
+                 strings.join(p.deps, " ") + "\n")
+    }
+    return Ok(strings.join(out, ""))
+}
+
+fn package_json(p: Package) -> json.Json {
+    var ds: [json.Json] = []
+    for d in p.deps { ds.push(json.Json.Str(d)) }
+    var cs: [json.Json] = []
+    for c in p.c_sources { cs.push(json.Json.Str(c)) }
+    var o: {str: json.Json} = {}
+    o["name"] = json.Json.Str(p.name)
+    o["version"] = json.Json.Str(p.version.text())
+    o["root"] = json.Json.Str(p.root)
+    o["src"] = json.Json.Str(p.src)
+    o["deps"] = json.Json.Arr(ds)
+    o["c_sources"] = json.Json.Arr(cs)
+    return json.Json.Obj(o)
+}
+
+# The answer of one nlsc project command, as one line of JSON or error TAB message.
+fn answer(p: Project, action: str, flags: [str]) -> Result<str, str> {
+    if action == "packages" {
+        let pk = p.packages(lists.contains(flags, "locked"), lists.contains(flags, "dev"))?
+        var rows: [json.Json] = []
+        for n in pk.by_name.keys() { rows.push(package_json(pk.by_name[n])) }
+        var o: {str: json.Json} = {}
+        o["root"] = json.Json.Str(pk.root.name)
+        o["packages"] = json.Json.Arr(rows)
+        o["text"] = json.Json.Str(packages_text(pk)?)
+        return Ok(json.stringify(json.Json.Obj(o)))
+    }
+    if action == "fetch" {
+        let l = p.fetch(lists.contains(flags, "locked"))?
+        var names: [json.Json] = []
+        for n in l.packages.keys() { names.push(json.Json.Str(n)) }
+        return Ok(json.stringify(json.Json.Arr(names)))
+    }
+    if action == "vendor" {
+        var names: [json.Json] = []
+        for n in p.vendor()? { names.push(json.Json.Str(n)) }
+        return Ok(json.stringify(json.Json.Arr(names)))
+    }
+    if action == "tree" {
+        var lines: [json.Json] = []
+        for l in p.tree()? { lines.push(json.Json.Str(l)) }
+        return Ok(json.stringify(json.Json.Arr(lines)))
+    }
+    return Err("usage: nlsc project DIR packages [locked] [dev] | fetch [locked] | vendor | tree")
+}
+
+# For nlsc project DIR ACTION [FLAGS...] and nlsc find-project START.
+pub fn dump(args: [str]) -> str {
+    if args[0] == "find" && args.len() == 2 {
+        match find_project(args[1]) {
+            Some(d) => return json.stringify(json.Json.Str(d))
+            None => return "null"
+        }
+    }
+    if args.len() < 2 { return "error\tusage: nlsc project DIR ACTION [FLAGS...] | nlsc project find START" }
+    var flags: [str] = []
+    for i in 2..args.len() { flags.push(args[i]) }
+    match open(args[0]) {
+        Err(e) => return "error\t" + e
+        Ok(p) => {
+            match answer(p, args[1], flags) {
+                Err(e) => return "error\t" + e
+                Ok(s) => return s
+            }
+        }
+    }
+}

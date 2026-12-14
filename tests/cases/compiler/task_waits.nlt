@@ -1,0 +1,553 @@
+# Moved from tests/compiler/test_task_waits.py. Format: tests/runner/README.md.
+=== test_thread_await_without_tasks_is_join
+--- src
+fn main() {
+let th = spawn(fn() => [1, 2])
+print(th.await)
+let v = spawn(fn() { })
+v.await
+}
+--- out
+[1, 2]
+=== test_tasks_on_one_thread_pass_values_through_channels
+--- src
+fn main() {
+    let c: Channel<int> = channel(4)
+    let u: Channel<str> = channel()
+    var log: [str] = []
+    let sum = task(fn() -> int {
+        var s = 0
+        for v in c { s += v }
+        log.push("sum done")
+        return s
+    })
+    let count = task(fn() -> int {
+        var n = 0
+        for v in u { n += v.len() }
+        log.push("count done")
+        return n
+    })
+    let feed = task(fn() {
+        for i in 0..1000 {
+            c.send(i)
+            if i % 100 == 0 { u.send("ab") }
+        }
+        c.close()
+        u.close()
+        log.push("feed done")
+    })
+    log.push("main")
+    print(sum.await, count.await)
+    feed.await
+    print(log)
+}
+--- out
+499500 20
+["main", "feed done", "sum done", "count done"]
+--- src tsan
+fn main() {
+    let c: Channel<int> = channel(4)
+    let u: Channel<str> = channel()
+    var log: [str] = []
+    let sum = task(fn() -> int {
+        var s = 0
+        for v in c { s += v }
+        log.push("sum done")
+        return s
+    })
+    let count = task(fn() -> int {
+        var n = 0
+        for v in u { n += v.len() }
+        log.push("count done")
+        return n
+    })
+    let feed = task(fn() {
+        for i in 0..1000 {
+            c.send(i)
+            if i % 100 == 0 { u.send("ab") }
+        }
+        c.close()
+        u.close()
+        log.push("feed done")
+    })
+    log.push("main")
+    print(sum.await, count.await)
+    feed.await
+    print(log)
+}
+--- out
+499500 20
+["main", "feed done", "sum done", "count done"]
+=== test_threads_wake_tasks_waiting_on_a_channel
+--- src
+fn main() {
+    let c: Channel<int> = channel(8)
+    var ths: [Thread<int>] = []
+    for w in 0..4 {
+        ths.push(spawn(fn() -> int {
+            for i in 0..20000 { c.send(w * 100000 + i) }
+            return w
+        }))
+    }
+    var ticks = [0]
+    var got: [Task<int>] = []
+    for k in 0..8 {
+        got.push(task(fn() -> int {
+            var s = 0
+            var n = 0
+            while n < 10000 {
+                match c.recv() {
+                    Some(v) => { s += v
+                        n += 1 }
+                    None => { break }
+                }
+                ticks[0] += 1
+            }
+            return s
+        }))
+    }
+    var total = 0
+    for t in got { total += t.await }
+    var ids = 0
+    for th in ths { ids += th.await }
+    print(total, ids, ticks[0])
+}
+--- out
+12799960000 6 80000
+--- src tsan
+fn main() {
+    let c: Channel<int> = channel(8)
+    var ths: [Thread<int>] = []
+    for w in 0..4 {
+        ths.push(spawn(fn() -> int {
+            for i in 0..20000 { c.send(w * 100000 + i) }
+            return w
+        }))
+    }
+    var ticks = [0]
+    var got: [Task<int>] = []
+    for k in 0..8 {
+        got.push(task(fn() -> int {
+            var s = 0
+            var n = 0
+            while n < 10000 {
+                match c.recv() {
+                    Some(v) => { s += v
+                        n += 1 }
+                    None => { break }
+                }
+                ticks[0] += 1
+            }
+            return s
+        }))
+    }
+    var total = 0
+    for t in got { total += t.await }
+    var ids = 0
+    for th in ths { ids += th.await }
+    print(total, ids, ticks[0])
+}
+--- out
+12799960000 6 80000
+=== test_tasks_on_two_threads_wait_for_each_other
+--- src
+fn main() {
+    let a: Channel<int> = channel(1)
+    let b: Channel<int> = channel(1)
+    let left = spawn(fn() -> int {
+        var ts: [Task<int>] = []
+        for k in 0..4 {
+            ts.push(task(fn() -> int {
+                var s = 0
+                for i in 0..2000 {
+                    a.send(i)
+                    match b.recv() {
+                        Some(v) => { s += v }
+                        None => { }
+                    }
+                }
+                return s
+            }))
+        }
+        var s = 0
+        for t in ts { s += t.await }
+        return s
+    })
+    let right = spawn(fn() -> int {
+        var ts: [Task<int>] = []
+        for k in 0..4 {
+            ts.push(task(fn() -> int {
+                var n = 0
+                for i in 0..2000 {
+                    match a.recv() {
+                        Some(v) => {
+                            b.send(v * 2)
+                            n += 1
+                        }
+                        None => { }
+                    }
+                }
+                return n
+            }))
+        }
+        var n = 0
+        for t in ts { n += t.await }
+        return n
+    })
+    print(left.await, right.await)
+}
+--- out
+15992000 8000
+--- src tsan
+fn main() {
+    let a: Channel<int> = channel(1)
+    let b: Channel<int> = channel(1)
+    let left = spawn(fn() -> int {
+        var ts: [Task<int>] = []
+        for k in 0..4 {
+            ts.push(task(fn() -> int {
+                var s = 0
+                for i in 0..2000 {
+                    a.send(i)
+                    match b.recv() {
+                        Some(v) => { s += v }
+                        None => { }
+                    }
+                }
+                return s
+            }))
+        }
+        var s = 0
+        for t in ts { s += t.await }
+        return s
+    })
+    let right = spawn(fn() -> int {
+        var ts: [Task<int>] = []
+        for k in 0..4 {
+            ts.push(task(fn() -> int {
+                var n = 0
+                for i in 0..2000 {
+                    match a.recv() {
+                        Some(v) => {
+                            b.send(v * 2)
+                            n += 1
+                        }
+                        None => { }
+                    }
+                }
+                return n
+            }))
+        }
+        var n = 0
+        for t in ts { n += t.await }
+        return n
+    })
+    print(left.await, right.await)
+}
+--- out
+15992000 8000
+=== test_thread_await_lets_other_tasks_run
+--- src
+import std.os
+
+fn main() {
+    var ticks = [0]
+    let ticker = task(fn() {
+        for i in 0..5 {
+            os.sleep_ms(5)
+            ticks[0] += 1
+        }
+    })
+    let th = spawn(fn() -> [str] {
+        os.sleep_ms(80)
+        return ["from", "thread"]
+    })
+    let words = th.await
+    print(words, ticks[0])
+    ticker.await
+    let th2 = spawn(fn() => 3)
+    print(th2.join())
+}
+--- out
+["from", "thread"] 5
+3
+--- src tsan
+import std.os
+
+fn main() {
+    var ticks = [0]
+    let ticker = task(fn() {
+        for i in 0..5 {
+            os.sleep_ms(5)
+            ticks[0] += 1
+        }
+    })
+    let th = spawn(fn() -> [str] {
+        os.sleep_ms(80)
+        return ["from", "thread"]
+    })
+    let words = th.await
+    print(words, ticks[0])
+    ticker.await
+    let th2 = spawn(fn() => 3)
+    print(th2.join())
+}
+--- out
+["from", "thread"] 5
+3
+=== test_close_wakes_every_waiting_task
+--- src
+import std.os
+
+fn main() {
+    let c: Channel<int> = channel()
+    var ts: [Task<int>] = []
+    for k in 0..50 {
+        ts.push(task(fn() -> int {
+            var n = 0
+            for v in c { n += 1 }
+            return n + 1
+        }))
+    }
+    let closer = spawn(fn() {
+        os.sleep_ms(20)
+        c.close()
+    })
+    var n = 0
+    for t in ts { n += t.await }
+    closer.await
+    print(n)
+}
+--- out
+50
+--- src tsan
+import std.os
+
+fn main() {
+    let c: Channel<int> = channel()
+    var ts: [Task<int>] = []
+    for k in 0..50 {
+        ts.push(task(fn() -> int {
+            var n = 0
+            for v in c { n += 1 }
+            return n + 1
+        }))
+    }
+    let closer = spawn(fn() {
+        os.sleep_ms(20)
+        c.close()
+    })
+    var n = 0
+    for t in ts { n += t.await }
+    closer.await
+    print(n)
+}
+--- out
+50
+--- src run
+import std.os
+
+fn main() {
+    let full: Channel<int> = channel(1)
+    full.send(0)
+    let stuck = task(fn() {
+        full.send(1)
+    })
+    let closer = spawn(fn() {
+        os.sleep_ms(20)
+        full.close()
+    })
+    stuck.await
+}
+--- code
+101
+--- err-has
+line 7: send on a closed channel
+--- err-not
+ERROR
+--- src asan
+import std.os
+
+fn main() {
+    let full: Channel<int> = channel(1)
+    full.send(0)
+    let stuck = task(fn() {
+        full.send(1)
+    })
+    let closer = spawn(fn() {
+        os.sleep_ms(20)
+        full.close()
+    })
+    stuck.await
+}
+--- code
+101
+--- err-has
+line 7: send on a closed channel
+--- err-not
+ERROR
+=== test_a_thread_waits_for_its_own_waiting_tasks_before_it_ends
+--- src
+fn main() {
+    let jobs: Channel<int> = channel(2)
+    let done: Channel<int> = channel()
+    let worker = spawn(fn() {
+        for k in 0..3 {
+            let t = task(fn() {
+                for v in jobs { done.send(v * v) }
+            })
+        }
+    })
+    for i in 1..101 { jobs.send(i) }
+    jobs.close()
+    worker.join()
+    done.close()
+    var s = 0
+    for v in done { s += v }
+    print(s)
+}
+--- out
+338350
+--- src tsan
+fn main() {
+    let jobs: Channel<int> = channel(2)
+    let done: Channel<int> = channel()
+    let worker = spawn(fn() {
+        for k in 0..3 {
+            let t = task(fn() {
+                for v in jobs { done.send(v * v) }
+            })
+        }
+    })
+    for i in 1..101 { jobs.send(i) }
+    jobs.close()
+    worker.join()
+    done.close()
+    var s = 0
+    for v in done { s += v }
+    print(s)
+}
+--- out
+338350
+=== test_waiting_while_holding_a_mutex_holds_up_the_thread
+--- src
+import std.os
+
+fn main() {
+    let m: Mutex<int> = mutex(0)
+    let c: Channel<int> = channel()
+    var log: [str] = []
+    let holder = task(fn() {
+        m.with(fn(v) {
+            os.sleep_ms(10)
+            match c.recv() {
+                Some(x) => { print("got", x) }
+                None => { }
+            }
+        })
+    })
+    let other = task(fn() {
+        m.update(fn(v) => v + 1)
+        print("other", m.get())
+    })
+    let sender = spawn(fn() {
+        os.sleep_ms(30)
+        c.send(9)
+    })
+    holder.await
+    other.await
+    sender.await
+}
+--- out
+got 9
+other 1
+--- src tsan
+import std.os
+
+fn main() {
+    let m: Mutex<int> = mutex(0)
+    let c: Channel<int> = channel()
+    var log: [str] = []
+    let holder = task(fn() {
+        m.with(fn(v) {
+            os.sleep_ms(10)
+            match c.recv() {
+                Some(x) => { print("got", x) }
+                None => { }
+            }
+        })
+    })
+    let other = task(fn() {
+        m.update(fn(v) => v + 1)
+        print("other", m.get())
+    })
+    let sender = spawn(fn() {
+        os.sleep_ms(30)
+        c.send(9)
+    })
+    holder.await
+    other.await
+    sender.await
+}
+--- out
+got 9
+other 1
+=== test_waiting_errors_at_run_time[let m: Mutex<int> = mutex(0)\nlet t = task(fn() -> int {\nos.sleep_ms(10)\nreturn 5\n})\nlet u = task(fn() {\nm.with(fn(v) {\nprint(t.await)\n})\n})\nu.await-line 10: a task cannot await another task while it holds a Mutex]
+--- src run
+import std.os
+fn main() {
+let m: Mutex<int> = mutex(0)
+let t = task(fn() -> int {
+os.sleep_ms(10)
+return 5
+})
+let u = task(fn() {
+m.with(fn(v) {
+print(t.await)
+})
+})
+u.await
+}
+--- code
+101
+--- err-has
+line 10: a task cannot await another task while it holds a Mutex
+=== test_waiting_errors_at_run_time[let th = spawn(fn() => 1)\nprint(th.await)\nprint(th.join())-line 5: join on a thread that was already joined or awaited]
+--- src run
+import std.os
+fn main() {
+let th = spawn(fn() => 1)
+print(th.await)
+print(th.join())
+}
+--- code
+101
+--- err-has
+line 5: join on a thread that was already joined or awaited
+=== test_waiting_errors_at_run_time[let th = spawn(fn() => 1)\nprint(th.join())\nprint(th.await)-line 5: await on a thread that was already awaited or joined]
+--- src run
+import std.os
+fn main() {
+let th = spawn(fn() => 1)
+print(th.join())
+print(th.await)
+}
+--- code
+101
+--- err-has
+line 5: await on a thread that was already awaited or joined
+=== test_thread_await_types
+--- src error nonl
+fn main() {
+let th = spawn(fn() => 1)
+print(th.await())
+}
+--- error type
+await is written without parentheses
+--- src error nonl
+fn main() {
+let th = spawn(fn() => 1)
+let s: str = th.await
+}
+--- error type
+str

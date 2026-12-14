@@ -1,0 +1,73 @@
+enum Shape {
+    Circle(float)
+    Rect(float, float)
+    Label(str)
+    Empty
+}
+
+struct Account {
+    owner: str
+    balance: int
+    history: [int]
+}
+
+impl Account {
+    fn open(owner: str) -> Account {
+        return Account { owner: owner, balance: 0, history: [] }
+    }
+    fn deposit(var self, amount: int) {
+        self.balance += amount
+        self.history.push(amount)
+    }
+    fn describe(self) -> str {
+        return self.owner + ": " + str(self.balance)
+    }
+}
+
+impl Shape {
+    fn area(self) -> float {
+        match self {
+            Circle(r) => return 3.141592653589793 * r * r
+            Rect(w, h) => return w * h
+            _ => return 0.0
+        }
+    }
+}
+
+fn main() {
+    let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.5), Shape.Label("hi"), Shape.Empty]
+    for s in shapes {
+        match s {
+            Label(text) => print("label", text)
+            Empty => print("nothing")
+            _ => print(s, s.area())
+        }
+    }
+    var acc = Account.open("Ama")
+    acc.deposit(50)
+    acc.deposit(25)
+    print(acc.describe(), acc.history)
+    var accounts = [Account.open("Kofi")]
+    accounts[0].deposit(7)
+    print(accounts)
+
+    var counts: {str: int} = {}
+    for w in "the cat and the hat and the bat".split(" ") {
+        counts[w] = counts.get(w, 0) + 1
+    }
+    print(counts, counts["the"], counts.has("dog"), len(counts))
+    counts.remove("and")
+    for k in counts { print(k, counts[k]) }
+    var groups: {int: [str]} = {}
+    for w in ["a", "bb", "cc", "d", "eee"] {
+        if !groups.has(w.len()) { groups[w.len()] = [] }
+        groups[w.len()].push(w)
+    }
+    print(groups, groups.keys(), groups.values())
+    let code = 404
+    match code {
+        200 => print("ok")
+        404 => print("not found")
+        _ => print("other")
+    }
+}

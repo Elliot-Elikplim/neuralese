@@ -1,0 +1,357 @@
+# A small production back end in Neuralese: a JSON API for notes, ready to deploy on Render or Railway.
+#
+#   neuralese build examples/server/api.nls -o api
+#   PORT=8080 SITE_ORIGIN=https://example.com ./api
+#
+# Settings come from the environment, as hosts set them:
+#   PORT          the port to listen on (default 8080)
+#   WORKERS       processes to serve with (default 1); without DATABASE_URL notes are kept per process, so keep 1
+#   DATABASE_URL  postgres://user:password@host:port/database?sslmode=...: keep notes in PostgreSQL (none: in memory)
+#   DB_POOL       database connections per process (default 5)
+#   SITE_ORIGIN   the web site allowed to call the API from a browser (comma-separated for several; none by default)
+#   PROXIES       proxies in front that add x-forwarded-for (default 1, as on Render and Railway)
+#
+# GET  /healthz                     200 "ok" while the server runs, for the host's health check
+# GET  /api/version                 the build's name and version
+# GET  /api/notes?limit=20&after=ID notes, newest first, a page at a time (limit 1 to 100)
+# POST /api/notes                   {"text": "..."} (1 to 2000 characters): 201 with the note
+# GET  /api/notes/:id               one note, or 404
+# DELETE /api/notes/:id             204, or 404
+#
+# `api --check` asks a running server for /healthz and exits with 0 when it answers 200, for a container's health
+# check. With DATABASE_URL the notes table is made at start if it is missing; without it notes live in memory and
+# are lost on restart. If the database stops answering, the note routes answer 503 and the server keeps running.
+
+import std.http
+import std.io
+import std.json
+import std.os
+import std.pg
+import std.strings
+import std.time
+
+struct Note {
+    id: int
+    text: str
+    created: str
+}
+
+struct Page {
+    notes: [Note]             # newest first
+    next: int                 # the id to ask for after=, or -1 on the last page
+}
+
+# Where notes are kept: in memory, or in PostgreSQL. Each operation gives Err only when the storage failed.
+struct Store {
+    kind: str
+    list: fn(int, int) -> Result<Page, str>       # limit, after (-1: from the newest)
+    add: fn(str) -> Result<Note, str>
+    get: fn(int) -> Result<Option<Note>, str>
+    remove: fn(int) -> Result<bool, str>
+}
+
+fn memory_store() -> Store {
+    let notes: [Note] = []                         # oldest first
+    let next = [1]
+    return Store {
+        kind: "memory",
+        list: fn(limit: int, after: int) -> Result<Page, str> {
+            var out: [Note] = []
+            var i = notes.len() - 1
+            var more = false
+            while i >= 0 {
+                let n = notes[i]
+                if after < 0 || n.id < after {
+                    if out.len() == limit {
+                        more = true
+                        break
+                    }
+                    out.push(n)
+                }
+                i -= 1
+            }
+            var cursor = -1
+            if more { cursor = out[out.len() - 1].id }
+            return Ok(Page { notes: out, next: cursor })
+        },
+        add: fn(text: str) -> Result<Note, str> {
+            let n = Note { id: next[0], text: text, created: time.format(time.now()) }
+            next[0] += 1
+            notes.push(n)
+            return Ok(n)
+        },
+        get: fn(id: int) -> Result<Option<Note>, str> {
+            for n in notes {
+                if n.id == id { return Ok(Some(n)) }
+            }
+            return Ok(None)
+        },
+        remove: fn(id: int) -> Result<bool, str> {
+            var keep: [Note] = []
+            var found = false
+            for n in notes {
+                if n.id == id { found = true } else { keep.push(n) }
+            }
+            notes.clear()
+            for n in keep { notes.push(n) }
+            return Ok(found)
+        }
+    }
+}
+
+fn row_note(r: pg.Row) -> Note {
+    return Note { id: r.get_int("id").unwrap_or(0), text: r.text("text"), created: r.text("created") }
+}
+
+fn postgres_store(db: pg.Pool) -> Store {
+    let cols = "id, text, to_char(created at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as created"
+    return Store {
+        kind: "postgres",
+        list: fn(limit: int, after: int) -> Result<Page, str> {
+            var a: Option<str> = None
+            if after >= 0 { a = Some(str(after)) }
+            let rows = db.query_nulls("select " + cols + " from notes where $1::bigint is null or id < $1::bigint order by id desc limit $2",
+                                      [a, Some(str(limit + 1))])?
+            var out: [Note] = []
+            for r in rows.rows {
+                if out.len() < limit { out.push(row_note(r)) }
+            }
+            var cursor = -1
+            if rows.len() > limit { cursor = out[out.len() - 1].id }
+            return Ok(Page { notes: out, next: cursor })
+        },
+        add: fn(text: str) -> Result<Note, str> {
+            let rows = db.query("insert into notes (text) values ($1) returning " + cols, [text])?
+            return Ok(row_note(rows.rows[0]))
+        },
+        get: fn(id: int) -> Result<Option<Note>, str> {
+            let rows = db.query("select " + cols + " from notes where id = $1", [str(id)])?
+            if rows.len() == 0 { return Ok(None) }
+            return Ok(Some(row_note(rows.rows[0])))
+        },
+        remove: fn(id: int) -> Result<bool, str> { return Ok(db.exec("delete from notes where id = $1", [str(id)])? > 0) }
+    }
+}
+
+# Makes the notes table if it is missing. Runs once before the workers start, on a connection of its own; tries for
+# about 30 seconds, since a database can start after the server.
+fn migrate(cfg: pg.Config) -> Result<int, str> {
+    let schema = "create table if not exists notes (id bigint generated always as identity primary key, text text not null check (char_length(text) between 1 and 2000), created timestamptz not null default now())"
+    var last = ""
+    for attempt in 0..15 {
+        match pg.connect(cfg) {
+            Ok(c) => {
+                var db = c
+                let r = db.batch(schema)
+                db.close()
+                return r
+            }
+            Err(e) => last = e
+        }
+        if attempt < 14 { os.sleep_ms(2000) }
+    }
+    return Err(last)
+}
+
+fn note_json(n: Note) -> str {
+    return "{\"id\":" + str(n.id) + ",\"text\":" + json.quote(n.text) + ",\"created\":" + json.quote(n.created) + "}"
+}
+
+fn problem(status: int, message: str) -> http.Response {
+    return http.json(status, "{\"error\":" + json.quote(message) + "}")
+}
+
+# The database failed: logged for the operator, a plain 503 for the client.
+fn unavailable(req: http.Request, e: str) -> http.Response {
+    let _ = io.stderr().write_line("{\"event\":\"storage_error\",\"id\":" + json.quote(req.id) + ",\"message\":" + json.quote(e) + "}")
+    var r = problem(503, "storage is unavailable; try again shortly")
+    r.headers["retry-after"] = "5"
+    return r
+}
+
+fn env_int(name: str, default: int) -> int {
+    match os.env(name) {
+        Some(v) => {
+            match strings.parse_int(v.trim()) {
+                Some(n) => return n
+                None => return default
+            }
+        }
+        None => return default
+    }
+}
+
+# A note id from the path: a whole number from 1 up, or -1.
+fn note_id(s: str) -> int {
+    match strings.parse_int(s) {
+        Some(n) => {
+            if n >= 1 { return n }
+            return -1
+        }
+        None => return -1
+    }
+}
+
+fn list_notes(s: Store, req: http.Request) -> http.Response {
+    var limit = 20
+    match req.param("limit") {
+        Some(v) => {
+            match strings.parse_int(v) {
+                Some(n) => {
+                    if n < 1 || n > 100 { return problem(400, "limit must be 1 to 100") }
+                    limit = n
+                }
+                None => return problem(400, "limit must be a number")
+            }
+        }
+        None => {}
+    }
+    var after = -1
+    match req.param("after") {
+        Some(v) => {
+            match strings.parse_int(v) {
+                Some(n) => after = n
+                None => return problem(400, "after must be a note id")
+            }
+        }
+        None => {}
+    }
+    match s.list(limit, after) {
+        Ok(page) => {
+            var items: [str] = []
+            for n in page.notes { items.push(note_json(n)) }
+            var next = "null"
+            if page.next >= 0 { next = str(page.next) }
+            return http.json(200, "{\"notes\":[" + strings.join(items, ",") + "],\"next\":" + next + "}")
+        }
+        Err(e) => return unavailable(req, e)
+    }
+}
+
+fn create_note(s: Store, req: http.Request) -> http.Response {
+    if !req.headers.get("content-type", "").lower().starts_with("application/json") {
+        return problem(415, "send JSON with content-type application/json")
+    }
+    if req.body.len() > 16384 { return problem(413, "the body is over 16 KiB") }
+    match json.parse(req.body) {
+        Ok(v) => {
+            match v.get("text") {
+                Some(t) => {
+                    match t.as_str() {
+                        Some(text) => {
+                            let clean = text.trim()
+                            let chars = clean.chars().len()
+                            if chars < 1 || chars > 2000 { return problem(422, "text must be 1 to 2000 characters") }
+                            match s.add(clean) {
+                                Ok(n) => {
+                                    var r = http.json(201, note_json(n))
+                                    r.headers["location"] = "/api/notes/" + str(n.id)
+                                    return r
+                                }
+                                Err(e) => return unavailable(req, e)
+                            }
+                        }
+                        None => return problem(422, "text must be a string")
+                    }
+                }
+                None => return problem(422, "text is required")
+            }
+        }
+        Err(_) => return problem(400, "the body is not valid JSON")
+    }
+}
+
+fn get_note(s: Store, req: http.Request, id: str) -> http.Response {
+    let n = note_id(id)
+    if n < 0 { return problem(404, "no such note") }
+    match s.get(n) {
+        Ok(found) => {
+            match found {
+                Some(note) => return http.json(200, note_json(note))
+                None => return problem(404, "no such note")
+            }
+        }
+        Err(e) => return unavailable(req, e)
+    }
+}
+
+fn delete_note(s: Store, req: http.Request, id: str) -> http.Response {
+    let n = note_id(id)
+    if n < 0 { return problem(404, "no such note") }
+    match s.remove(n) {
+        Ok(gone) => {
+            if !gone { return problem(404, "no such note") }
+            return http.respond(204, "text/plain", "")
+        }
+        Err(e) => return unavailable(req, e)
+    }
+}
+
+# api --check: asks the running server for /healthz and exits with 0 when it answers 200 (a container's health check).
+fn check() -> int {
+    match http.get("http://127.0.0.1:" + str(http.port(8080)) + "/healthz") {
+        Ok(r) => {
+            if r.status == 200 { return 0 }
+            return 1
+        }
+        Err(_) => return 1
+    }
+}
+
+fn main() {
+    let args = os.args()
+    if args.len() > 1 && args[1] == "--check" { exit(check()) }
+    var store = memory_store()
+    match os.env("DATABASE_URL") {
+        Some(url) => {
+            if url.trim() != "" {
+                match pg.parse_url(url.trim()) {
+                    Ok(dbc) => {
+                        match migrate(dbc) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                print("{\"event\":\"error\",\"message\":" + json.quote("database: " + e) + "}")
+                                exit(1)
+                            }
+                        }
+                        store = postgres_store(pg.pool(dbc, max(1, env_int("DB_POOL", 5))))
+                    }
+                    Err(e) => {
+                        print("{\"event\":\"error\",\"message\":" + json.quote("DATABASE_URL: " + e) + "}")
+                        exit(1)
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    var app = http.router()
+    app.get("/healthz", fn(r: http.Request, p: {str: str}) => http.text(200, "ok\n"))
+    app.get("/api/version", fn(r: http.Request, p: {str: str}) => http.json(200, "{\"name\":\"neuralese-api\",\"version\":\"0.2.0\",\"storage\":" + json.quote(store.kind) + "}"))
+    app.get("/api/notes", fn(r: http.Request, p: {str: str}) => list_notes(store, r))
+    app.post("/api/notes", fn(r: http.Request, p: {str: str}) => create_note(store, r))
+    app.get("/api/notes/:id", fn(r: http.Request, p: {str: str}) => get_note(store, r, p["id"]))
+    app.delete("/api/notes/:id", fn(r: http.Request, p: {str: str}) => delete_note(store, r, p["id"]))
+    match os.env("SITE_ORIGIN") {
+        Some(o) => {
+            var origins: [str] = []
+            for x in o.split(",") {
+                if x.trim() != "" { origins.push(x.trim()) }
+            }
+            app.cors(origins)
+        }
+        None => {}
+    }
+    var cfg = http.config()
+    cfg.workers = env_int("WORKERS", 1)
+    cfg.proxies = env_int("PROXIES", 1)
+    print("{\"event\":\"start\",\"port\":" + str(cfg.port) + ",\"workers\":" + str(cfg.workers) + ",\"storage\":" + json.quote(store.kind) + "}")
+    let _ = io.stdout().flush()
+    match http.serve_with(cfg, fn(req) => http.hardened(app.handle(req), true)) {
+        Ok(_) => {}
+        Err(e) => {
+            print("{\"event\":\"error\",\"message\":" + json.quote(e) + "}")
+            exit(1)
+        }
+    }
+}

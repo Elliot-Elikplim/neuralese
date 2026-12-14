@@ -1,0 +1,145 @@
+# What nltest shows a person: differences between expected and actual output, exit codes by name, and the JUnit XML
+# file that other tools read.
+
+import std.strings
+
+pub fn signal_name(n: int) -> str {
+    let names = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL",
+        "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM"]
+    if n > 0 && n < names.len() { return names[n] }
+    return "signal " + str(n)
+}
+
+# An exit code as a person reads it: 101 is a panic, above 128 the signal that ended the program.
+pub fn exit_text(code: int) -> str {
+    if code == 101 { return "with code 101 (a panic)" }
+    if code > 128 && code < 160 { return "with code " + str(code) + " (" + signal_name(code - 128) + ")" }
+    return "with code " + str(code)
+}
+
+# A string shown with its escapes, so spaces at the end and line breaks can be seen.
+pub fn show(s: str) -> str {
+    var r = "\""
+    for ch in s.chars() {
+        if ch == "\n" { r = r + "\\n" } else if ch == "\t" { r = r + "\\t" } else if ch == "\r" { r = r + "\\r" } else if ch == "\"" {
+            r = r + "\\\""
+        } else if ch == "\\" { r = r + "\\\\" } else { r = r + ch }
+    }
+    return r + "\""
+}
+
+pub fn block(title: str, text: str) -> str {
+    if text == "" { return "  " + title + ": (empty)" }
+    var r = "  " + title + ":"
+    for ln in text.split("\n") { r = r + "\n    | " + ln }
+    return r
+}
+
+fn lines_of(s: str) -> [str] {
+    var ls = s.split("\n")
+    if ls.len() > 0 && ls[ls.len() - 1] == "" {
+        let _ = ls.pop()
+    }
+    return ls
+}
+
+# The two texts line by line: lines only in a with "-", only in b with "+", shared ones with two spaces, and long runs
+# of shared lines cut to three on each side of a change. Built from the longest common subsequence of lines, as
+# difflib does for pytest; for very long outputs the first difference is shown instead.
+pub fn diff(a_name: str, a: str, b_name: str, b: str) -> str {
+    let x = lines_of(a)
+    let y = lines_of(b)
+    var head = "  - " + a_name + "\n  + " + b_name
+    if a.ends_with("\n") != b.ends_with("\n") && x.len() == y.len() {
+        var same = true
+        for i in 0..x.len() {
+            if x[i] != y[i] { same = false }
+        }
+        if same {
+            var which = b_name
+            if a.ends_with("\n") { which = a_name }
+            return head + "\n  only the last line break differs: " + which + " ends with one"
+        }
+    }
+    if x.len() * y.len() > 4000000 { return head + "\n" + first_difference(x, y) }
+    let n = x.len()
+    let m = y.len()
+    # lcs[i][j]: the longest common subsequence of x[i..] and y[j..], in one flat list
+    var lcs: [int] = []
+    for _ in 0..(n + 1) * (m + 1) { lcs.push(0) }
+    var i = n - 1
+    while i >= 0 {
+        var j = m - 1
+        while j >= 0 {
+            if x[i] == y[j] { lcs[i * (m + 1) + j] = lcs[(i + 1) * (m + 1) + j + 1] + 1 } else {
+                lcs[i * (m + 1) + j] = max(lcs[(i + 1) * (m + 1) + j], lcs[i * (m + 1) + j + 1])
+            }
+            j = j - 1
+        }
+        i = i - 1
+    }
+    var ops: [str] = []
+    var a_at = 0
+    var b_at = 0
+    while a_at < n || b_at < m {
+        if a_at < n && b_at < m && x[a_at] == y[b_at] {
+            ops.push("  " + x[a_at])
+            a_at = a_at + 1
+            b_at = b_at + 1
+        } else if a_at < n && (b_at == m || lcs[(a_at + 1) * (m + 1) + b_at] >= lcs[a_at * (m + 1) + b_at + 1]) {
+            ops.push("- " + x[a_at])
+            a_at = a_at + 1
+        } else {
+            ops.push("+ " + y[b_at])
+            b_at = b_at + 1
+        }
+    }
+    var keep: [bool] = []
+    for _ in 0..ops.len() { keep.push(false) }
+    for k in 0..ops.len() {
+        if !ops[k].starts_with("  ") {
+            for d in 0..7 {
+                let t = k - 3 + d
+                if t >= 0 && t < ops.len() { keep[t] = true }
+            }
+        }
+    }
+    var out = head
+    var skipped = false
+    for k in 0..ops.len() {
+        if keep[k] {
+            out = out + "\n    " + ops[k]
+            skipped = false
+        } else if !skipped {
+            out = out + "\n    ..."
+            skipped = true
+        }
+    }
+    return out
+}
+
+fn first_difference(x: [str], y: [str]) -> str {
+    var k = 0
+    while k < x.len() && k < y.len() && x[k] == y[k] { k = k + 1 }
+    var a = "(end)"
+    var b = "(end)"
+    if k < x.len() { a = show(x[k]) }
+    if k < y.len() { b = show(y[k]) }
+    return "  first difference at line " + str(k + 1) + " of " + str(x.len()) + " and " + str(y.len()) + "\n    - " + a + "\n    + " + b
+}
+
+pub fn xml(s: str) -> str {
+    var r = ""
+    for ch in s.chars() {
+        if ch == "&" { r = r + "&amp;" } else if ch == "<" { r = r + "&lt;" } else if ch == ">" { r = r + "&gt;" } else if ch == "\"" {
+            r = r + "&quot;"
+        } else if ord(ch) < 32 && ch != "\n" && ch != "\t" { r = r + "?" } else { r = r + ch }
+    }
+    return r
+}
+
+pub fn seconds(ms: int) -> str {
+    let s = ms / 1000
+    let frac = (ms % 1000) / 10
+    return str(s) + "." + strings.pad_left(str(frac), 2, "0")
+}

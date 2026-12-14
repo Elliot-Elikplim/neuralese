@@ -1,0 +1,204 @@
+# The typed tree: the syntax tree after type checking, as src/neuralese/compiler/typecheck.py leaves the Python nodes.
+# Every expression carries its type; calls and methods carry what the C output needs to know about their target.
+# As in ast.nls, a node holds others of its kind through lists and a part that may be missing is a list of zero or
+# one element.
+
+import ast
+import types
+import kir
+
+# The function or method a call reaches: the parts of the Python Func the C output reads.
+pub struct Target {
+    owner: str
+    name: str
+    self_mode: str
+    param_types: [types.Ty]
+    ret_type: types.Ty
+}
+
+# value.name(args) or Type.name(args). For a call on a type (is_static), type_name is the name written and obj is
+# empty. func is empty for the built-in methods; builtin is "Option" or "Result" for their methods, else "".
+pub struct MethodX {
+    name: str
+    is_static: bool
+    type_name: str
+    obj: [X]
+    args: [X]
+    func: [Target]
+    builtin: str
+    bytes_static: bool
+    tensor_op: [TensorOp]   # the form of a tensor method that matched
+    tensor_static: str      # Tensor.name(...): the element type of the tensor it makes, "" otherwise
+    tensor_from: [int]      # Tensor.from(list): how deep the list nests and 1 when it holds floats (else 0)
+}
+
+# One form of a tensor method. params: int, float, bool, shape ([int]), T (a tensor of the same type), S (one
+# element: float or int by the tensor's type), TS (a tensor of the same type or a number), ints* (any number of
+# ints), ints*S (any number of ints, then one element). ret: T, S, int, bool, str, shape, list (a list of elements),
+# void, or T:d for a tensor of element type d. c: the C function; {s} becomes _f or _i. lead and extra are C
+# arguments put before the tensor and after the arguments.
+pub struct TensorOp { params: [str], ret: str, c: str, float_only: bool, lead: [str], extra: [str] }
+
+pub struct Capture { name: str, ty: types.Ty }
+
+# A closure: its parameter names, the variables it captures (in the order first used) and its checked body.
+pub struct LambdaX { params: [str], captures: [Capture], body: [S] }
+
+pub enum X {
+    XLit(ast.LitVal, types.Ty, int)
+    XName(str, types.Ty, int)
+    XFuncRef(str, types.Ty, int)                     # a named function used as a value
+    XEnumLit(str, str, [X], types.Ty, int)           # enum, variant, values
+    XUnary(str, [X], types.Ty, int)                  # op, [operand]
+    XBinary(str, [X], types.Ty, int)                 # op, [left, right]
+    XCall(str, bool, bool, [X], types.Ty, int)       # function, user (not built in), extern, args
+    XMethod(MethodX, types.Ty, int)
+    XField([X], str, types.Ty, int)                  # [object], field
+    XIndex([X], types.Ty, int)                       # [object, index]
+    XLambda(LambdaX, types.Ty, int)
+    XInvoke([X], [X], types.Ty, int)                 # [function value], args
+    XTry([X], types.Ty, types.Ty, int)               # [value], the result type of the function it returns from
+    XList([X], types.Ty, int)
+    XMap([X], [X], types.Ty, int)                    # keys, values
+    XStructLit(str, [str], [X], [str], types.Ty, int)  # struct, fields in declaration order, values, fields as written
+    XComp(str, str, types.Ty, int)                   # a component's own name: name, and prop, state, let or fn
+}
+
+pub enum TPat {
+    TPVariant(str, [str], int)
+    TPLit(X, int)
+    TPWild(int)
+}
+
+pub struct TArm { pat: TPat, body: [S] }
+
+pub enum S {
+    SLet(str, bool, types.Ty, X, int)        # name (a dropped value: _N_), mutable, type, value
+    SAssign(X, str, X, int)                  # target, op, value
+    SIf(X, [S], [S], int)
+    SWhile(X, [S], int)
+    SForRange(str, X, X, [S], int)
+    SForEach(str, X, [S], int)
+    SReturn([X], int)
+    SBreak(int)
+    SContinue(int)
+    SExpr(X, int)
+    SMatch(X, [TArm], int)
+}
+
+# A checked function or method. self_type is empty for a function; module is the prefix of the module it is written
+# in ("" for the main file and the prelude).
+pub struct TFunc {
+    line: int
+    name: str
+    owner: str
+    self_mode: str
+    self_type: [types.Ty]
+    params: [str]
+    param_types: [types.Ty]
+    ret_type: types.Ty
+    module: str
+    body: [S]
+}
+
+# What the C output needs: the types (structs and enums in the order they were made, with the generic instances),
+# the list and map types used, whether the thread runtime is needed, the extern functions and every function.
+pub struct StructT { name: str, fields: [str], types: [types.Ty] }
+pub struct EnumT { name: str, variants: [str], payloads: [[types.Ty]] }
+pub struct InstT { name: str, base: str, args: [types.Ty] }
+
+pub struct Checked {
+    structs: [StructT]
+    enums: [EnumT]
+    inst: [InstT]
+    list_types: [types.Ty]
+    map_types: [types.Ty]
+    uses_threads: bool
+    uses_tasks: bool
+    uses_tensors: bool
+    tensor_line: int            # the first line that uses a tensor
+    externs: [TFunc]
+    funcs: [TFunc]
+    kernels: [kir.KFunc]        # @kernel functions, in source order (docs/decisions/0012-gpu.md)
+    devices: [kir.KFunc]        # @device functions, each after the ones it calls (docs/decisions/0014-kernel-features.md)
+    uses_gpu: bool              # the C output needs runtime/nls_gpu.h
+    components: [TComponent]    # components (docs/decisions/0006-front-end-programs.md), in source order
+    themes: [ast.Theme]         # the theme block, if any (css.nls)
+    routes: [ast.Route]         # the pages of a web program, if it declares them
+    sites: [ast.Theme]          # the site block, if any (webbuild.nls)
+    js_externs: {str: str}      # extern fn ... from "module" (web programs): the module and export path by name
+}
+
+# A component after type checking: what the web output needs (src/neuralese/compiler/codegen_web.py reads the same
+# from the Python nodes). A name the component owns (a prop, state, let or fn) is an XComp in its expressions.
+pub struct TProp { name: str, ty: types.Ty, default: [X], line: int }
+pub struct TState { name: str, ty: types.Ty, value: X, line: int }
+pub struct THandler { event: str, target: [str], body: [S], line: int }
+pub struct TAttr { name: str, value: X, line: int }
+
+pub enum TMarkup {
+    TElement(str, bool, [TAttr], [TMarkup], int)     # tag, a component (else an HTML element), attributes, children
+    TText(str, int)
+    TEmbed(X, int)
+    TMIf(X, [TMarkup], [TMarkup], int)               # cond, then, else
+    TMFor(str, [X], [TMarkup], int)                  # var, [list] or [low, high], body
+}
+
+pub struct TComponent {
+    name: str
+    module: str
+    line: int
+    props: [TProp]
+    states: [TState]
+    lets: [S]
+    funcs: [TFunc]
+    handlers: [THandler]
+    view: [TMarkup]
+    style: str                  # its style block (css.nls), "" without one
+    style_line: int
+    extern_from: str            # the module of an extern component, "" otherwise
+}
+
+pub fn ty_of(e: X) -> types.Ty {
+    match e {
+        XLit(_, t, _) => return t
+        XName(_, t, _) => return t
+        XFuncRef(_, t, _) => return t
+        XEnumLit(_, _, _, t, _) => return t
+        XUnary(_, _, t, _) => return t
+        XBinary(_, _, t, _) => return t
+        XCall(_, _, _, _, t, _) => return t
+        XMethod(_, t, _) => return t
+        XField(_, _, t, _) => return t
+        XIndex(_, t, _) => return t
+        XLambda(_, t, _) => return t
+        XInvoke(_, _, t, _) => return t
+        XTry(_, t, _, _) => return t
+        XList(_, t, _) => return t
+        XMap(_, _, t, _) => return t
+        XStructLit(_, _, _, _, t, _) => return t
+        XComp(_, _, t, _) => return t
+    }
+}
+
+pub fn line_of(e: X) -> int {
+    match e {
+        XLit(_, _, l) => return l
+        XName(_, _, l) => return l
+        XFuncRef(_, _, l) => return l
+        XEnumLit(_, _, _, _, l) => return l
+        XUnary(_, _, _, l) => return l
+        XBinary(_, _, _, l) => return l
+        XCall(_, _, _, _, _, l) => return l
+        XMethod(_, _, l) => return l
+        XField(_, _, _, l) => return l
+        XIndex(_, _, l) => return l
+        XLambda(_, _, l) => return l
+        XInvoke(_, _, _, l) => return l
+        XTry(_, _, _, l) => return l
+        XList(_, _, l) => return l
+        XMap(_, _, _, l) => return l
+        XStructLit(_, _, _, _, _, l) => return l
+        XComp(_, _, _, l) => return l
+    }
+}

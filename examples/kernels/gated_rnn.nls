@@ -1,0 +1,16 @@
+# A gated linear recurrence (minGRU, Feng et al. 2024): each of the 16 channels keeps one number of state and moves it
+# toward a candidate by an amount the input chooses. scan runs the recurrence along the sequence.
+
+word sigmoid(z) -> y {
+    y = 1 / (1 + exp(-z))
+}
+
+word gated_rnn(x, Wz, Wh) -> h {
+    z = sigmoid(x @ Wz)                     # how far to move toward the candidate, per position and channel
+    c = x @ Wh                              # the candidate
+    h = scan(1 - z, z * c, axis=0)          # h[t] = (1 - z[t]) * h[t-1] + z[t] * c[t]
+}
+
+main(x: [64, 32], Wz: [32, 16], Wh: [32, 16]) -> h {
+    h = gated_rnn(x, Wz, Wh)
+}

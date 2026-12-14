@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Benchmark binaries built from the C baselines
+bench/programs/*_c
+.deps/
+bench/json/rust/target/
+
+# CI build cache and flaky test report
+.nls-cache/
+flaky.tsv

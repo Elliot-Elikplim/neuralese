@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# The compiler as C (decision 0034): made by nlsc, not edited by hand, and too big to read as a diff.
+bootstrap/nlsc.c linguist-generated=true -diff

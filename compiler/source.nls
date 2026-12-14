@@ -1,0 +1,85 @@
+# Source positions and diagnostics, shared by every pass.
+#
+# Lines of imported files are numbered from stride() * (file index), so one int carries both the file and the line
+# through the passes and into the generated C. Index 0 is the main file, shown as plain "line N".
+
+import std.strings
+
+# One error: its message, its line (with the file index folded in) and its column (counted in characters).
+pub struct Diag { msg: str, line: int, col: int }
+
+pub fn stride() -> int { return 10000000 }
+
+pub fn diag(msg: str, line: int, col: int) -> Diag { return Diag { msg: msg, line: line, col: col } }
+
+# "line 12" for the main file, "util.nls line 12" for an imported one.
+pub fn where_at(line: int, files: [str]) -> str {
+    let k = line / stride()
+    let n = line % stride()
+    if k == 0 || k >= files.len() { return "line " + str(n) }
+    return files[k] + " line " + str(n)
+}
+
+# The text of an error as the user sees it: "line 3: unknown name x".
+pub fn render(d: Diag, files: [str]) -> str { return where_at(d.line, files) + ": " + d.msg }
+
+# Is the code point shown as itself by Python's repr()? False for control characters, the separators other than the
+# space, format characters, private use and the noncharacters. Python also escapes unassigned code points, which
+# this table does not know.
+fn printable(c: int) -> bool {
+    if c < 32 || (c >= 127 && c <= 160) || c == 173 { return false }
+    if c < 1536 { return true }
+    if (c >= 1536 && c <= 1541) || c == 1564 || c == 1757 || c == 1807 || c == 6158 || c == 5760 { return false }
+    if (c >= 8192 && c <= 8207) || (c >= 8232 && c <= 8238) || c == 8239 || c == 8287 { return false }
+    if (c >= 8288 && c <= 8303) || c == 12288 || c == 65279 || (c >= 65529 && c <= 65531) { return false }
+    if (c >= 55296 && c <= 63743) || (c >= 64976 && c <= 65007) { return false }
+    if (c & 65535) >= 65534 { return false }
+    if c == 69821 || (c >= 119155 && c <= 119162) || c == 917505 || (c >= 917536 && c <= 917631) { return false }
+    if c >= 983040 { return false }
+    return true
+}
+
+fn hex_digits(v: int, width: int) -> str {
+    let digits = "0123456789abcdef"
+    var parts: [str] = []
+    var shift = (width - 1) * 4
+    while shift >= 0 {
+        let d = (v >>> shift) & 15
+        parts.push(digits.slice(d, d + 1))
+        shift -= 4
+    }
+    return strings.join(parts, "")
+}
+
+# Python's repr() of a string: single quotes unless the text has a single quote and no double quote.
+pub fn py_repr(s: str) -> str {
+    let q = if_else(s.contains("'") && !s.contains("\""), "\"", "'")
+    var parts: [str] = [q]
+    for ch in s.chars() {
+        let c = ord(ch)
+        if ch == q || ch == "\\" {
+            parts.push("\\" + ch)
+        } else if c == 9 {
+            parts.push("\\t")
+        } else if c == 10 {
+            parts.push("\\n")
+        } else if c == 13 {
+            parts.push("\\r")
+        } else if printable(c) {
+            parts.push(ch)
+        } else if c < 256 {
+            parts.push("\\x" + hex_digits(c, 2))
+        } else if c < 65536 {
+            parts.push("\\u" + hex_digits(c, 4))
+        } else {
+            parts.push("\\U" + hex_digits(c, 8))
+        }
+    }
+    parts.push(q)
+    return strings.join(parts, "")
+}
+
+fn if_else(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}

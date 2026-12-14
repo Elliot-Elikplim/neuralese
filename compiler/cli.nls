@@ -1,0 +1,1304 @@
+# The neuralese command in Neuralese: `nlsc neuralese ARGS...` does what `neuralese ARGS...` does. Ported from
+# src/neuralese/cli.py, with the same commands, output, messages and exit codes. The Python command hands every run
+# to this one, --interp too (the NLZ reference interpreter, compiler/nlzi.nls).
+#
+# Exit codes: 0 success, 1 compile or package error, 2 usage error; run returns the program's own code (101 on a
+# panic); test returns 1 if any test fails.
+
+import std.os
+import std.fs
+import std.io
+import std.json
+import std.lists
+import std.strings
+import std.crypto
+import std.kernels
+import std.launch
+import std.http
+import std.npy
+import dumps
+import driver
+import klang
+import kc
+import kgrad
+import lint
+import nlzi
+import manifest
+import pkgsrc
+import pkgutil
+import project
+import toml
+import webbuild
+
+pub fn usage_text() -> str {
+    let lines = [
+        "Programs (files with `fn main()`):",
+        "  neuralese check  prog.nls                     parse and type-check",
+        "  neuralese build  prog.nls [-o prog]           compile to a native executable",
+        "  neuralese run    prog.nls [args...]           build and run; stdin, stdout and the exit code pass through",
+        "  neuralese c      prog.nls [-o prog.c]         print the generated C",
+        "  neuralese js     prog.nls [-o prog.js]        compile to one JavaScript file (no OS modules; docs/reference/js.md)",
+        "  neuralese run    --js prog.nls [args...]      compile to JavaScript and run it with Node.js",
+        "",
+        "Web programs (files with an App component; docs/reference/web.md):",
+        "  neuralese web    app.nls [-o app.mjs]         print the JavaScript module (it imports React)",
+        "  neuralese build  --web app.nls [-o dist]      bundle into a folder: index.html with a strict CSP and one script",
+        "  neuralese dev    app.nls [--port 3000]        serve the web build, build again on save and reload the page",
+        "",
+        "Tensor kernels (files without `fn main()`):",
+        "  neuralese check  kernel.nls                   check; print the NLZ instruction count",
+        "  neuralese nlz    kernel.nls [-o out.json]     compile to NLZ version 0",
+        "  neuralese c      kernel.nls [-o kernel.c]     compile to C (inputs need shapes: x: [4, 8])",
+        "  neuralese plan   kernel.nls [-o plan.json]    the program as std.kplan runs it on a GPU (shapes as for c)",
+        "  neuralese run    kernel.nls x=data.npy n=10   run natively and print the outputs (-o DIR: write DIR/name.npy;",
+        "                                                --interp uses the NLZ reference interpreter)",
+        "",
+        "Projects (a folder with neuralese.toml; see docs/reference/packages.md):",
+        "  neuralese new    NAME                         a project folder with a manifest and src/main.nls",
+        "  neuralese add    NAME --git URL [--version V | --rev C] [--dev]   or   neuralese add NAME --path DIR [--dev]",
+        "  neuralese remove NAME                         drop a dependency",
+        "  neuralese fetch  [--locked]                   resolve, download, verify and write neuralese.lock",
+        "  neuralese tree                                the resolved dependency graph",
+        "  neuralese vendor                              copy the locked packages into vendor/",
+        "  neuralese test   [--locked]                   build and run every tests/*.nls with the dev dependencies",
+        "  neuralese check | build | run | c             with no file, the project's src/main.nls",
+        "  neuralese launch -n N [--nodes M --node K --addr HOST:PORT] FILE [ARGS...]",
+        "                                                FILE as N ranks, one process each (std.dist programs)",
+        "  neuralese lint   [PATH...]                    check .nls sources: whitespace, unused imports (decision 0040)",
+        "",
+        "Exit codes: 0 success, 1 compile or package error, 2 usage error; `run` returns the program's own code (101 on a",
+        "panic); `test` returns 1 if any test fails."
+    ]
+    return strings.join(lines, "\n")
+}
+
+fn say_err(msg: str) {
+    match io.stderr().write_line(msg) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+fn out_text(text: str) {
+    match io.stdout().write_str(text) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+fn usage_error(msg: str) -> int {
+    say_err("usage: neuralese COMMAND [FILE] [ARGS...] (neuralese --help lists the commands)")
+    say_err("neuralese: error: " + msg)
+    return 2
+}
+
+fn project_cmds() -> [str] { return ["new", "add", "remove", "fetch", "tree", "vendor", "test"] }
+
+fn file_cmds() -> [str] { return ["check", "nlz", "c", "plan", "js", "web", "run", "build"] }
+
+fn jget(j: json.Json, key: str) -> json.Json {
+    match j.get(key) {
+        Some(v) => return v
+        None => return json.Json.Null
+    }
+}
+
+fn jstr(j: json.Json) -> str { return j.as_str().unwrap_or("") }
+fn jint(j: json.Json) -> int { return j.as_int().unwrap_or(0) }
+fn jlist(j: json.Json) -> [json.Json] { return j.as_list().unwrap_or([]) }
+
+fn plural(n: int, word: str) -> str {
+    if n == 1 { return str(n) + " " + word }
+    return str(n) + " " + word + "s"
+}
+
+# n bytes in KB with one decimal, as Python's f"{n / 1024:.1f}" (n / 1024 is exact in binary, so a tie is exact
+# and rounds to even).
+pub fn kb(n: int) -> str {
+    let t = n * 10
+    var q = t / 1024
+    let r = t % 1024
+    if r > 512 || (r == 512 && q % 2 == 1) { q = q + 1 }
+    return str(q / 10) + "." + str(q % 10)
+}
+
+fn is_space(c: str) -> bool { return c == " " || c == "\t" || c == "\r" || (c.len() == 1 && (ord(c) == 11 || ord(c) == 12)) }
+
+fn skip_space(s: str, at: int) -> int {
+    var i = at
+    while i < s.len() && is_space(s.slice(i, i + 1)) { i = i + 1 }
+    return i
+}
+
+fn is_upper(c: str) -> bool { return c.len() == 1 && ord(c) >= 65 && ord(c) <= 90 }
+
+# Whether the line starts (after spaces) with `fn main(` or `[pub] component Name`: a program, not a kernel. The
+# regular expression cli.py uses, line by line.
+fn program_line(line: str) -> bool {
+    var i = skip_space(line, 0)
+    let rest = line.slice(i, line.len())
+    if rest.starts_with("fn") {
+        let j = skip_space(line, i + 2)
+        if j == i + 2 { return false }
+        if line.slice(j, line.len()).starts_with("main") {
+            let k = skip_space(line, j + 4)
+            return line.slice(k, k + 1) == "("
+        }
+        return false
+    }
+    if rest.starts_with("pub") {
+        let j = skip_space(line, i + 3)
+        if j > i + 3 && line.slice(j, line.len()).starts_with("component") { i = j }
+    }
+    if line.slice(i, line.len()).starts_with("component") {
+        let j = skip_space(line, i + 9)
+        return j > i + 9 && is_upper(line.slice(j, j + 1))
+    }
+    return false
+}
+
+pub fn is_program(src: str) -> bool {
+    for line in src.split("\n") {
+        if program_line(line) { return true }
+    }
+    return false
+}
+
+# The arguments of a file command, read as cli.py's argparse reads them.
+struct Opts {
+    cmd: str
+    file: str            # "" when none was given
+    inputs: [str]
+    out: str             # "" when no -o
+    interp: bool
+    js: bool
+    web: bool
+    locked: bool
+}
+
+fn parse(args: [str]) -> Result<Opts, str> {
+    var o = Opts { cmd: "", file: "", inputs: [], out: "", interp: false, js: false, web: false, locked: false }
+    # --js and --web go before the file; anything after the file belongs to the program
+    var end = args.len()
+    for i in 0..args.len() {
+        if end == args.len() && args[i].ends_with(".nls") { end = i }
+    }
+    var pos: [str] = []
+    var i = 0
+    while i < args.len() {
+        let a = args[i]
+        if args[0] == "run" && end < args.len() && i > end {
+            pos.push(a)  # the program's own arguments, options included
+        } else if i < end && (a == "--js" || a == "--web") {
+            if a == "--js" { o.js = true } else { o.web = true }
+        } else if a == "-o" || a == "--out" {
+            if i + 1 >= args.len() { return Err("argument -o/--out: expected one argument") }
+            o.out = args[i + 1]
+            i = i + 1
+        } else if a.starts_with("--out=") {
+            o.out = a.slice(6, a.len())
+        } else if a.starts_with("-o") && a.len() > 2 {
+            o.out = a.slice(2, a.len())
+        } else if a == "--interp" {
+            o.interp = true
+        } else if a == "--locked" {
+            o.locked = true
+        } else if a.starts_with("-") && a != "-" {
+            return Err("unrecognized arguments: " + a)
+        } else {
+            pos.push(a)
+        }
+        i = i + 1
+    }
+    if pos.len() == 0 { return Err("the following arguments are required: cmd") }
+    o.cmd = pos[0]
+    if !lists.contains(file_cmds(), o.cmd) {
+        return Err("argument cmd: invalid choice: '" + o.cmd + "'")
+    }
+    if pos.len() > 1 { o.file = pos[1] }
+    for j in 2..pos.len() { o.inputs.push(pos[j]) }
+    return Ok(o)
+}
+
+# The packages a program builds with: written to a file for the compiler (NEURALESE_PACKAGES, resolve.nls), with
+# the C files they bring.
+struct Built {
+    c_sources: [str]
+    file: str            # the packages file, "" outside a project
+}
+
+fn use_packages(pk: project.Packages) -> Result<Built, str> {
+    let text = project.packages_text(pk)?
+    let dir = pkgutil.join(pkgsrc.home(), "tmp")
+    let mk = os.run("mkdir -p " + pkgsrc.quote(dir) + " 2>&1")?
+    if mk.code != 0 { return Err(pkgutil.strip(mk.out)) }
+    let f = pkgutil.join(dir, "packages-" + str(os.pid()) + "-" + str(os.clock_ns()))
+    let _ = fs.write(f, text)?
+    if !os.set_env("NEURALESE_PACKAGES", f) { return Err("cannot set NEURALESE_PACKAGES") }
+    var cs: [str] = []
+    for n in pk.by_name.keys() {
+        for c in pk.by_name[n].c_sources { cs.push(c) }
+    }
+    return Ok(Built { c_sources: cs, file: f })
+}
+
+fn no_packages() -> Built {
+    let _ = os.set_env("NEURALESE_PACKAGES", "")
+    return Built { c_sources: [], file: "" }
+}
+
+fn drop_packages(b: Built) {
+    if b.file != "" {
+        match fs.remove(b.file) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+}
+
+# An error or unsupported line from dumps, as the command prints it: "FILE: line N: ..." for the main file, the
+# text as it is for an imported one.
+fn shown(out: str, file: str) -> str {
+    var msg = out
+    for _ in 0..3 {
+        match msg.find("\t") {
+            Some(i) => { msg = msg.slice(i + 1, msg.len()) }
+            None => {}
+        }
+    }
+    if msg.starts_with("line ") { return file + ": " + msg }
+    return msg
+}
+
+fn failed_line(out: str) -> bool { return out.starts_with("error\t") || out.starts_with("unsupported\t") }
+
+fn write_or_print(text: str, out: str) -> int {
+    if out != "" {
+        match fs.write(out, text) {
+            Ok(_) => return 0
+            Err(e) => {
+                say_err("cannot write " + out + ": " + e)
+                return 1
+            }
+        }
+    }
+    out_text(text)
+    return 0
+}
+
+# Build a program into an executable (the cache when out is ""), with its packages' C files.
+fn build_program(src: str, at: str, file: str, out: str, b: Built) -> Result<str, str> {
+    let c = dumps.c(src, at)
+    if failed_line(c) { return Err(shown(c, file)) }
+    return driver.build_with(c, out, b.c_sources)
+}
+
+fn node() -> str {
+    match os.env("NEURALESE_NODE") {
+        Some(n) => {
+            if n != "" { return n }
+        }
+        None => {}
+    }
+    match os.run("command -v node") {
+        Ok(r) => {
+            if r.code == 0 { return pkgutil.strip(r.out) }
+        }
+        Err(_) => {}
+    }
+    return ""
+}
+
+fn run_js(text: str, args: [str]) -> int {
+    let n = node()
+    if n == "" || n == "0" {
+        say_err("run --js needs Node.js: install it or set NEURALESE_NODE to the node binary")
+        return 1
+    }
+    let dir = driver.cache_dir()
+    match os.run("mkdir -p " + driver.quote(dir)) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    let f = pkgutil.join(dir, "prog_" + crypto.sha256(bytes(text)).hex().slice(0, 16) + ".js")
+    if !fs.exists(f) {
+        let tmp = f + ".tmp"
+        match fs.write(tmp, text) {
+            Ok(_) => {}
+            Err(e) => {
+                say_err("cannot write " + tmp + ": " + e)
+                return 1
+            }
+        }
+        match fs.rename(tmp, f) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    var cmd = driver.quote(n) + " --stack-size=4000 " + driver.quote(f)
+    for a in args { cmd = cmd + " " + driver.quote(a) }
+    match os.call(cmd) {
+        Ok(code) => return code
+        Err(e) => {
+            say_err(e)
+            return 1
+        }
+    }
+}
+
+fn build_web(src: str, at: str, o: Opts) -> int {
+    var dir = o.out
+    if dir == "" { dir = "dist" }
+    let got = webbuild.build(src, at, pkgutil.abspath(dir), "")
+    if got.starts_with("error\tbuild\t") {
+        say_err(got.slice(12, got.len()))
+        return 1
+    }
+    if failed_line(got) {
+        say_err(shown(got, o.file))
+        return 1
+    }
+    match json.parse(got) {
+        Err(e) => {
+            say_err("the web build gave " + e)
+            return 1
+        }
+        Ok(j) => {
+            let pages = jlist(jget(j, "pages"))
+            if pages.len() == 0 { print(pkgutil.join(dir, "index.html")) } else {
+                var ps: [str] = []
+                for p in pages { ps.push(jstr(p)) }
+                print(pkgutil.join(dir, "index.html") + " and " + plural(pages.len() - 1, "more page") + ": " +
+                      strings.join(ps, " "))
+            }
+            let script = jstr(jget(j, "script"))
+            print(script + ": " + kb(jint(jget(j, "script_bytes"))) + " KB, " + kb(jint(jget(j, "script_gzip"))) +
+                  " KB gzipped")
+            let style = jstr(jget(j, "style"))
+            if style != "" { print(style + ": " + kb(jint(jget(j, "style_bytes"))) + " KB") }
+            let copied = jint(jget(j, "public_files"))
+            if copied > 0 { print("public/: " + plural(copied, "file") + " copied") }
+            var seo: [str] = []
+            for n in jlist(jget(j, "seo")) { seo.push(jstr(n)) }
+            if seo.len() > 0 { print(strings.join(seo, " and ") + " for the site's url") }
+            for n in jlist(jget(j, "notes")) { say_err("note: " + jstr(n)) }
+            return 0
+        }
+    }
+}
+
+fn program(o: Opts, src: str, b: Built) -> int {
+    let at = pkgutil.abspath(o.file)
+    let cmd = o.cmd
+    if cmd == "plan" {
+        say_err("plan is for tensor kernels (files without fn main())")
+        return 2
+    }
+    if cmd == "check" {
+        let r = dumps.check_text(src, at)
+        if failed_line(r) {
+            say_err(shown(r, o.file))
+            return 1
+        }
+        print("ok")
+        return 0
+    }
+    if cmd == "c" || cmd == "js" || cmd == "web" || (cmd == "run" && o.js) {
+        var text = ""
+        if cmd == "c" { text = dumps.c(src, at) } else if cmd == "web" { text = dumps.web(src, at) } else {
+            text = dumps.js(src, at)
+        }
+        if failed_line(text) {
+            say_err(shown(text, o.file))
+            return 1
+        }
+        if cmd == "run" { return run_js(text, o.inputs) }
+        return write_or_print(text, o.out)
+    }
+    if cmd == "build" && o.web { return build_web(src, at, o) }
+    if cmd == "build" {
+        var out = o.out
+        if out == "" { out = driver.stem(o.file) }
+        match build_program(src, at, o.file, out, b) {
+            Err(e) => {
+                say_err(e)
+                return 1
+            }
+            Ok(exe) => {
+                print(exe)
+                return 0
+            }
+        }
+    }
+    if cmd == "run" {
+        match build_program(src, at, o.file, "", b) {
+            Err(e) => {
+                say_err(e)
+                return 1
+            }
+            Ok(exe) => {
+                match driver.run(exe, o.inputs) {
+                    Err(e) => {
+                        say_err(e)
+                        return 1
+                    }
+                    Ok(code) => return code
+                }
+            }
+        }
+    }
+    say_err(cmd + " is for tensor kernels; programs use check, c, js, web, build, run")
+    return 2
+}
+
+# -- tensor kernels ---------------------------------------------------------------------------------------------
+
+fn count(body: json.Json) -> int {
+    var n = 0
+    for i in jlist(body) {
+        n = n + 1
+        let parts = jlist(i)
+        if parts.len() > 1 && jstr(parts[1]) == "loop" { n = n + count(jget(parts[parts.len() - 1], "body")) }
+    }
+    return n
+}
+
+# The NLZ program for kernel source, with grad worked out (as `nlsc nlz` gives it).
+fn kernel_prog(src: str) -> Result<json.Json, klang.KErr> {
+    let p = klang.compile_source(src)?
+    if !kgrad.has_grad(p) { return Ok(p) }
+    match kgrad.expand(p) {
+        Err(e) => return Err(klang.KErr { kind: "lower", line: 0, col: 0, msg: e })
+        Ok(x) => return Ok(x)
+    }
+}
+
+fn kernel_error(e: klang.KErr, file: str) -> int {
+    if e.kind == "syntax" {
+        say_err(file + ": line " + str(e.line) + ", column " + str(e.col) + ": " + e.msg)
+    } else {
+        say_err(file + ": " + e.msg)
+    }
+    return 1
+}
+
+fn kernel(o: Opts, src: str) -> int {
+    if o.cmd == "js" || o.cmd == "web" || o.js || o.web {
+        say_err("the JavaScript and web targets are for programs (files with fn main() or components)")
+        return 2
+    }
+    if o.cmd == "build" {
+        say_err("build is for programs (files with fn main()); kernels use check, nlz, c, run")
+        return 2
+    }
+    match kernel_prog(src) {
+        Err(e) => return kernel_error(e, o.file)
+        Ok(p) => {
+            if o.cmd == "check" {
+                var n = count(jget(p, "body"))
+                let words = jget(p, "words").as_map().unwrap_or({})
+                for w in words.keys() { n = n + count(jget(words[w], "body")) }
+                print("ok: " + str(words.keys().len()) + " words, " + str(n) + " instructions")
+                return 0
+            }
+            if o.cmd == "nlz" { return write_or_print(json.pretty(p, 1) + "\n", o.out) }
+            if o.cmd == "plan" {
+                match kc.plan(p) {
+                    Err(e) => return kernel_error(klang.KErr { kind: "compile", line: 0, col: 0, msg: e }, o.file)
+                    Ok(j) => return write_or_print(json.stringify(j) + "\n", o.out)
+                }
+            }
+            if o.cmd == "c" {
+                match kc.compile(p, true) {
+                    Err(e) => return kernel_error(klang.KErr { kind: "compile", line: 0, col: 0, msg: e }, o.file)
+                    Ok(c) => return write_or_print(c.source + "\n", o.out)
+                }
+            }
+            if o.interp || lists.contains(o.inputs, "--interp") { return interp_kernel(o, p) }
+            match kc.compile(p, true) {
+                Err(e) => return kernel_error(klang.KErr { kind: "compile", line: 0, col: 0, msg: e }, o.file)
+                Ok(c) => return run_kernel(o, c.source)
+            }
+        }
+    }
+}
+
+# An input given as name=file.npy or name=number.
+fn kernel_input(v: str) -> Result<Tensor<f32>, str> {
+    if v.ends_with(".npy") { return npy.read_f32(v) }
+    match json.parse(v.trim()) {
+        Ok(j) => {
+            match j.as_float() {
+                Some(x) => {
+                    let t: Tensor<f32> = Tensor.from([x]).reshape([])
+                    return Ok(t)
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    return Err("'" + v + "' is neither a .npy file nor a number")
+}
+
+fn dims(s: [int]) -> str {
+    var parts: [str] = []
+    for d in s { parts.push(str(d)) }
+    return "[" + strings.join(parts, ", ") + "]"
+}
+
+# The command line's kernel inputs (name=file.npy or name=number) and -o DIR, for a kernel with these input names.
+struct KernelArgs { ins: {str: Tensor<f32>}, out: str }
+
+fn kernel_args(o: Opts, names: [str]) -> Result<KernelArgs, int> {
+    var ins: {str: Tensor<f32>} = {}
+    var out = o.out
+    var kvs: [str] = []
+    var i = 0
+    while i < o.inputs.len() {
+        let a = o.inputs[i]
+        if a == "-o" || a == "--out" {
+            if i + 1 >= o.inputs.len() {
+                say_err("argument -o/--out: expected one argument")
+                return Err(2)
+            }
+            out = o.inputs[i + 1]
+            i = i + 1
+        } else if a.starts_with("--out=") {
+            out = a.slice(6, a.len())
+        } else if a.starts_with("-o") && a.len() > 2 {
+            out = a.slice(2, a.len())
+        } else if a != "--interp" {
+            kvs.push(a)
+        }
+        i = i + 1
+    }
+    for kv in kvs {
+        match kv.find("=") {
+            None => {
+                say_err("kernel inputs are name=file.npy or name=number, not '" + kv + "'")
+                return Err(2)
+            }
+            Some(i) => {
+                let name = kv.slice(0, i)
+                if !lists.contains(names, name) {
+                    say_err(o.file + ": no input named " + name + " (it takes " + strings.join(names, ", ") + ")")
+                    return Err(2)
+                }
+                match kernel_input(kv.slice(i + 1, kv.len())) {
+                    Ok(t) => { ins[name] = t }
+                    Err(e) => {
+                        say_err(o.file + ": input " + name + ": " + e)
+                        return Err(1)
+                    }
+                }
+            }
+        }
+    }
+    return Ok(KernelArgs { ins: ins, out: out })
+}
+
+# Print each output (its name, its shape and its values), or with -o DIR write each to DIR/name.npy.
+fn kernel_outputs(names: [str], outs: {str: Tensor<f32>}, out: str) -> int {
+    if out != "" {
+        let _ = fs.mkdir(out)
+    }
+    for name in names {
+        let t = outs[name]
+        if out != "" {
+            let f = fs.join(out, name + ".npy")
+            match npy.write_f32(f, t) {
+                Ok(_) => print(f)
+                Err(e) => {
+                    say_err("cannot write " + f + ": " + e)
+                    return 1
+                }
+            }
+        } else {
+            print(name + " " + dims(t.shape()) + ":")
+            print(t)
+        }
+    }
+    return 0
+}
+
+# Run a kernel natively (std.kernels) on name=value inputs and print the outputs, or with -o DIR write each output
+# to DIR/name.npy.
+fn run_kernel(o: Opts, source: str) -> int {
+    match kernels.compile_c(source) {
+        Err(e) => {
+            say_err(o.file + ": " + e)
+            return 1
+        }
+        Ok(k) => {
+            var names: [str] = []
+            for a in k.inputs { names.push(a.name) }
+            match kernel_args(o, names) {
+                Err(code) => return code
+                Ok(ka) => {
+                    match k.run(ka.ins) {
+                        Err(e) => {
+                            say_err(o.file + ": " + e)
+                            return 1
+                        }
+                        Ok(outs) => {
+                            var outn: [str] = []
+                            for a in k.outputs { outn.push(a.name) }
+                            return kernel_outputs(outn, outs, ka.out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# Run a kernel's NLZ program in the reference interpreter (compiler/nlzi.nls): any shapes, nothing compiled.
+fn interp_kernel(o: Opts, p: json.Json) -> int {
+    match kernel_args(o, nlzi.inputs(p)) {
+        Err(code) => return code
+        Ok(ka) => {
+            match nlzi.run(p, ka.ins) {
+                Err(e) => {
+                    say_err(o.file + ": " + e)
+                    return 1
+                }
+                Ok(outs) => return kernel_outputs(nlzi.outputs(p), outs, ka.out)
+            }
+        }
+    }
+}
+
+# -- the file commands ------------------------------------------------------------------------------------------
+
+fn files(args: [str]) -> int {
+    var o = Opts { cmd: "", file: "", inputs: [], out: "", interp: false, js: false, web: false, locked: false }
+    match parse(args) {
+        Err(e) => return usage_error(e)
+        Ok(x) => { o = x }
+    }
+    if o.file != "" && !o.file.ends_with(".nls") && !fs.is_file(o.file) {
+        var ins: [str] = [o.file]
+        for x in o.inputs { ins.push(x) }
+        o.inputs = ins  # `neuralese run arg1 arg2` inside a project
+        o.file = ""
+    }
+    var b = no_packages()
+    var root_opt: Option<str> = None
+    if o.file == "" {
+        root_opt = project.find_project(os.cwd())
+    } else {
+        root_opt = project.find_project(pkgutil.dirname(pkgutil.abspath(o.file)))
+    }
+    match root_opt {
+        None => {
+            if o.file == "" {
+                say_err("give a .nls file, or run this inside a project (a folder with neuralese.toml)")
+                return 2
+            }
+        }
+        Some(root) => {
+            match project.open(root) {
+                Err(e) => {
+                    say_err("error: " + e)
+                    return 1
+                }
+                Ok(p) => {
+                    if o.file == "" {
+                        o.file = pkgutil.join(p.manifest.src(), "main.nls")
+                        if !fs.is_file(o.file) {
+                            say_err(root + ": no src/main.nls to build")
+                            return 2
+                        }
+                        if o.cmd == "build" && o.out == "" { o.out = pkgutil.join(root, p.manifest.name) }
+                    }
+                    let dev = pkgutil.abspath(o.file).starts_with(pkgutil.join(root, "tests") + "/")
+                    match p.packages(o.locked, dev) {
+                        Err(e) => {
+                            say_err("error: " + e)
+                            return 1
+                        }
+                        Ok(pk) => {
+                            match use_packages(pk) {
+                                Err(e) => {
+                                    say_err("error: " + e)
+                                    return 1
+                                }
+                                Ok(x) => { b = x }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match fs.read(o.file) {
+        Err(e) => {
+            drop_packages(b)
+            say_err("cannot read " + o.file + ": " + e)
+            return 1
+        }
+        Ok(src) => {
+            var code = 0
+            if is_program(src) { code = program(o, src, b) } else { code = kernel(o, src) }
+            drop_packages(b)
+            return code
+        }
+    }
+}
+
+# -- launch -----------------------------------------------------------------------------------------------------
+
+fn digits(s: str) -> bool {
+    if s == "" { return false }
+    for c in s.chars() {
+        if ord(c) < 48 || ord(c) > 57 { return false }
+    }
+    return true
+}
+
+fn launched(argv: [str]) -> int {
+    let usage = ("usage: neuralese launch -n N [--nodes M --node K --addr HOST:PORT] FILE [ARGS...]" +
+                 "  (FILE is a .nls program, built first, or an executable)")
+    if argv.len() < 3 || (argv[0] != "-n" && argv[0] != "--nprocs") || !digits(argv[1]) {
+        say_err(usage)
+        return 2
+    }
+    var n = 0
+    match strings.parse_int(argv[1]) {
+        Some(v) => { n = v }
+        None => {}
+    }
+    var nodes = 1
+    var node_k = 0
+    var addr = ""
+    var at = 2
+    while at + 1 < argv.len() && (argv[at] == "--nodes" || argv[at] == "--node" || argv[at] == "--addr") {
+        if argv[at] == "--addr" { addr = argv[at + 1] } else {
+            if !digits(argv[at + 1]) {
+                say_err(usage)
+                return 2
+            }
+            match strings.parse_int(argv[at + 1]) {
+                Some(v) => { if argv[at] == "--nodes" { nodes = v } else { node_k = v } }
+                None => {}
+            }
+        }
+        at = at + 2
+    }
+    if at >= argv.len() {
+        say_err(usage)
+        return 2
+    }
+    let file = argv[at]
+    var run: [str] = [file]
+    for i in at + 1..argv.len() { run.push(argv[i]) }
+    if !file.ends_with(".nls") { return launch.run_nodes(n, nodes, node_k, addr, run) }
+    var b = no_packages()
+    match project.find_project(pkgutil.dirname(pkgutil.abspath(file))) {
+        None => {}
+        Some(root) => {
+            match project.open(root) {
+                Err(e) => {
+                    say_err("error: " + e)
+                    return 1
+                }
+                Ok(p) => {
+                    match p.packages(false, false) {
+                        Err(e) => {
+                            say_err("error: " + e)
+                            return 1
+                        }
+                        Ok(pk) => {
+                            match use_packages(pk) {
+                                Err(e) => {
+                                    say_err("error: " + e)
+                                    return 1
+                                }
+                                Ok(x) => { b = x }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match fs.read(file) {
+        Err(e) => {
+            drop_packages(b)
+            say_err("cannot read " + file + ": " + e)
+            return 1
+        }
+        Ok(src) => {
+            let built = build_program(src, pkgutil.abspath(file), file, "", b)
+            drop_packages(b)
+            match built {
+                Err(e) => {
+                    say_err(e)
+                    return 1
+                }
+                Ok(exe) => {
+                    run[0] = exe
+                    return launch.run_nodes(n, nodes, node_k, addr, run)
+                }
+            }
+        }
+    }
+}
+
+# -- neuralese dev ----------------------------------------------------------------------------------------------
+
+# The script a page gets from `neuralese dev`: it asks the server for the build's version and loads the page again
+# when the version changes. A file of its own, so the page's Content-Security-Policy needs nothing new.
+fn dev_script() -> str {
+    return ("(async () => {\n" +
+            "  let v = null;\n" +
+            "  for (;;) {\n" +
+            "    try {\n" +
+            "      const r = await fetch(\"/_nls_dev/wait?v=\" + encodeURIComponent(v === null ? \"\" : v));\n" +
+            "      const t = await r.text();\n" +
+            "      if (v !== null && t !== v) { location.reload(); return; }\n" +
+            "      v = t;\n" +
+            "    } catch (e) {\n" +
+            "      await new Promise((ok) => setTimeout(ok, 1000));\n" +
+            "    }\n" +
+            "  }\n" +
+            "})();\n")
+}
+
+# What a change to the program's folder looks like from outside: the times and sizes of its source files.
+fn dev_stamp(dir: str) -> str {
+    let cmd = ("find " + pkgsrc.quote(dir) + " -type f \\( -name '*.nls' -o -name '*.css' -o -name '*.ts' -o -name " +
+               "'*.tsx' -o -name '*.js' -o -name '*.jsx' -o -name '*.json' -o -path '*/public/*' \\) -not -path " +
+               "'*/node_modules/*' -not -path '*/.git/*' -not -path '*/dist/*' -not -name '.*' -printf '%T@ %s %p\\n' " +
+               "2>/dev/null | sort | cksum")
+    match os.run(cmd) {
+        Ok(r) => return r.out
+        Err(_) => return ""
+    }
+}
+
+# Build the program into out for `neuralese dev`, with the reload script in each of its pages; the build's message
+# when it fails.
+fn dev_build(file: str, out: str) -> str {
+    match fs.read(file) {
+        Err(e) => return "cannot read " + file + ": " + e
+        Ok(src) => {
+            let got = webbuild.build(src, pkgutil.abspath(file), out, "")
+            if got.starts_with("error\tbuild\t") { return got.slice(12, got.len()) }
+            if failed_line(got) { return shown(got, file) }
+            let _ = fs.write(pkgutil.join(out, "_nls_dev.js"), dev_script())
+            match os.run("find " + pkgsrc.quote(out) + " -name '*.html'") {
+                Ok(r) => {
+                    for f in r.out.split("\n") {
+                        if f == "" { continue }
+                        match fs.read(f) {
+                            Ok(h) => {
+                                let tag = "<script defer src=\"/_nls_dev.js\"></script>\n</head>"
+                                let _ = fs.write(f, h.replace("</head>", tag))
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            return ""
+        }
+    }
+}
+
+# The page shown while the program does not build: the message, and the reload script, so that the page comes back
+# by itself once the program builds again.
+fn dev_error_page(msg: str) -> str {
+    return ("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Build failed</title>\n" +
+            "<script defer src=\"/_nls_dev.js\"></script>\n</head>\n<body>\n<pre>" + webbuild.escape(msg) +
+            "</pre>\n</body>\n</html>\n")
+}
+
+# `neuralese dev app.nls [--port N]`: serve the web build at http://localhost:N, build again when a source file in
+# the program's folder changes, and have the open pages load again.
+fn dev(args: [str]) -> int {
+    var file = ""
+    var port = 3000
+    var i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() {
+            match strings.parse_int(args[i + 1]) {
+                Some(v) => { port = v }
+                None => return usage_error("argument --port: a number, not " + args[i + 1])
+            }
+            i += 1
+        } else if a.starts_with("-") {
+            return usage_error("unrecognized arguments: " + a)
+        } else if file == "" {
+            file = a
+        } else {
+            return usage_error("unrecognized arguments: " + a)
+        }
+        i += 1
+    }
+    if file == "" {
+        match project.find_project(os.cwd()) {
+            Some(root) => { file = pkgutil.join(pkgutil.join(root, "src"), "main.nls") }
+            None => return usage_error("neuralese dev needs a web program: neuralese dev app.nls")
+        }
+    }
+    if !fs.is_file(file) {
+        say_err("cannot read " + file)
+        return 1
+    }
+    let out = pkgutil.join(driver.cache_dir(), "dev-" + str(os.pid()))
+    let mk = os.run("mkdir -p " + pkgsrc.quote(out))
+    match mk {
+        Ok(_) => {}
+        Err(e) => {
+            say_err(e)
+            return 1
+        }
+    }
+    let dir = pkgutil.dirname(pkgutil.abspath(file))
+    var state: [str] = ["", "1", dev_stamp(dir)]    # the build's error, its version and the folder's stamp
+    state[0] = dev_build(file, out)
+    if state[0] != "" { say_err(state[0]) }
+    print("serving " + file + " at http://localhost:" + str(port) + " (it builds again when you save)")
+    let watcher = task(fn() {
+        while true {
+            os.sleep_ms(300)
+            let now = dev_stamp(dir)
+            if now != state[2] {
+                state[2] = now
+                let e = dev_build(file, out)
+                state[0] = e
+                var n = 1
+                match strings.parse_int(state[1]) {
+                    Some(v) => { n = v + 1 }
+                    None => {}
+                }
+                state[1] = str(n)
+                if e != "" { say_err(e) } else { print("built again") }
+            }
+        }
+    })
+    let served = http.serve(port, fn(req: http.Request) -> http.Response {
+        if req.path == "/_nls_dev.js" { return http.respond(200, "text/javascript; charset=utf-8", dev_script()) }
+        if req.path == "/_nls_dev/wait" {
+            let seen = req.param("v").unwrap_or("")
+            var waited = 0
+            while seen == state[1] && waited < 25000 {
+                os.sleep_ms(200)
+                waited += 200
+            }
+            var r = http.text(200, state[1])
+            r.headers["cache-control"] = "no-store"
+            return r
+        }
+        if state[0] != "" && (req.path.ends_with("/") || req.path.ends_with(".html") || !req.path.contains(".")) {
+            return http.html(500, dev_error_page(state[0]))
+        }
+        var r = http.file(out, req.path)
+        r.headers["cache-control"] = "no-store"
+        return r
+    })
+    match served {
+        Err(e) => {
+            say_err("cannot serve on port " + str(port) + ": " + e)
+            return 1
+        }
+        Ok(_) => {}
+    }
+    let _ = watcher
+    return 0
+}
+
+# -- projects ---------------------------------------------------------------------------------------------------
+
+struct PArgs {
+    cmd: str
+    name: str
+    git: str
+    req: str
+    rev: str
+    path: str
+    dev: bool
+    locked: bool
+}
+
+fn parse_project(args: [str]) -> Result<PArgs, str> {
+    var a = PArgs { cmd: args[0], name: "", git: "", req: "", rev: "", path: "", dev: false, locked: false }
+    var i = 1
+    while i < args.len() {
+        let x = args[i]
+        let valued = x == "--git" || x == "--version" || x == "--rev" || x == "--path"
+        if x == "--dev" { a.dev = true } else if x == "--locked" { a.locked = true } else if valued {
+            if i + 1 >= args.len() { return Err("argument " + x + ": expected one argument") }
+            let v = args[i + 1]
+            if x == "--git" { a.git = v } else if x == "--version" { a.req = v } else if x == "--rev" { a.rev = v } else {
+                a.path = v
+            }
+            i = i + 1
+        } else if x.starts_with("-") && x != "-" {
+            return Err("unrecognized arguments: " + x)
+        } else if a.name == "" {
+            a.name = x
+        } else {
+            return Err("unrecognized arguments: " + x)
+        }
+        i = i + 1
+    }
+    return Ok(a)
+}
+
+fn new_project(name: str) -> int {
+    if name == "" {
+        say_err("neuralese new needs a project name")
+        return 2
+    }
+    match manifest.check_name(toml.Val.Str(name), "the project name") {
+        Err(e) => {
+            say_err("error: " + e)
+            return 1
+        }
+        Ok(_) => {}
+    }
+    if fs.exists(name) {
+        say_err(name + " already exists")
+        return 1
+    }
+    let made = make_project(name)
+    match made {
+        Err(e) => {
+            say_err("error: " + e)
+            return 1
+        }
+        Ok(_) => {}
+    }
+    print("created " + name + ": neuralese run inside it builds and runs src/main.nls")
+    return 0
+}
+
+fn make_project(name: str) -> Result<int, str> {
+    let _ = fs.mkdir(name)?
+    let _ = fs.mkdir(pkgutil.join(name, "src"))?
+    let _ = fs.mkdir(pkgutil.join(name, "tests"))?
+    let _ = fs.write(pkgutil.join(name, manifest.file_name()),
+                     "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n\n[dependencies]\n")?
+    let _ = fs.write(pkgutil.join(pkgutil.join(name, "src"), "main.nls"),
+                     "fn main() {\n    print(\"hello from " + name + "\")\n}\n")?
+    let _ = fs.write(pkgutil.join(name, ".gitignore"), "/" + name + "\n")?
+    return Ok(0)
+}
+
+# Change one dependency line, then fetch; put the manifest back if the fetch fails.
+fn edit(root: str, name: str, spec: Option<toml.Val>, dev: bool, done: str) -> Result<int, str> {
+    let path = pkgutil.join(root, manifest.file_name())
+    let before = fs.read(path)?
+    let _ = manifest.write_dependency(root, name, spec, dev)?
+    var fetched: Result<int, str> = Ok(0)
+    var version = ""
+    match project.open(root) {
+        Err(e) => { fetched = Err(e) }
+        Ok(p) => {
+            match p.fetch(false) {
+                Err(e) => { fetched = Err(e) }
+                Ok(lock) => {
+                    if lock.packages.has(name) { version = " " + lock.packages[name].version.text() }
+                }
+            }
+        }
+    }
+    match fetched {
+        Err(e) => {
+            let _ = fs.write(path, before)?
+            return Err(e)
+        }
+        Ok(_) => {}
+    }
+    print(done + version)
+    return Ok(0)
+}
+
+fn add(root: str, a: PArgs) -> Result<int, str> {
+    let _ = manifest.check_name(toml.Val.Str(a.name), "the dependency name")?
+    var spec: {str: toml.Val} = {}
+    if a.path != "" {
+        spec["path"] = toml.Val.Str(pkgutil.relpath(pkgutil.abspath(a.path), root))
+    } else if a.rev != "" {
+        spec["git"] = toml.Val.Str(a.git)
+        spec["rev"] = toml.Val.Str(a.rev)
+    } else {
+        var req = a.req
+        if req == "" {
+            if !a.git.starts_with("https://") {
+                return Err("git sources must be https URLs, not " + pkgutil.repr(toml.Val.Str(a.git)))
+            }
+            let tags = pkgsrc.tags(a.git)?
+            if tags.len() == 0 {
+                return Err(a.git + " has no version tags (vMAJOR.MINOR.PATCH); give --rev COMMIT")
+            }
+            var best = tags[0].version
+            for t in tags {
+                if t.version.compare(best) > 0 { best = t.version }
+            }
+            req = best.text()
+        }
+        spec["git"] = toml.Val.Str(a.git)
+        spec["version"] = toml.Val.Str(req)
+    }
+    return edit(root, a.name, Some(toml.Val.Table(spec)), a.dev, "added " + a.name)
+}
+
+fn remove(root: str, name: str) -> Result<int, str> {
+    let m = manifest.read(root)?
+    if !m.deps.has(name) && !m.dev_deps.has(name) {
+        return Err(name + " is not a dependency of " + m.name)
+    }
+    return edit(root, name, None, m.dev_deps.has(name), "removed " + name)
+}
+
+# Build and run every tests/*.nls with the dev dependencies; a test passes when it exits with 0.
+fn test_all(p: project.Project, locked: bool) -> Result<int, str> {
+    let dir = pkgutil.join(p.root, "tests")
+    var names: [str] = []
+    if fs.is_dir(dir) {
+        for f in fs.list(dir)? {
+            if f.ends_with(".nls") { names.push(f) }
+        }
+    }
+    names = lists.sorted(names)
+    if names.len() == 0 {
+        print("no tests: put programs with fn main() in tests/*.nls; a test passes when it exits with 0")
+        return Ok(0)
+    }
+    let pk = p.packages(locked, true)?
+    let b = use_packages(pk)?
+    var failed = 0
+    for name in names {
+        let path = pkgutil.join(dir, name)
+        var exe = ""
+        var why = ""
+        match fs.read(path) {
+            Err(e) => { why = "cannot read " + path + ": " + e }
+            Ok(src) => {
+                match build_program(src, path, path, "", b) {
+                    Err(e) => { why = e }
+                    Ok(x) => { exe = x }
+                }
+            }
+        }
+        if exe == "" {
+            var msg = why
+            if msg.starts_with(path + ": line ") { msg = name + " " + msg.slice(path.len() + 2, msg.len()) }
+            print("FAIL " + name + ": " + msg)
+            failed = failed + 1
+            continue
+        }
+        var code = 0
+        match os.call("cd " + driver.quote(p.root) + " && " + driver.quote(exe)) {
+            Ok(c) => { code = c }
+            Err(e) => {
+                drop_packages(b)
+                return Err(e)
+            }
+        }
+        if code == 0 { print("ok   " + name) } else {
+            print("FAIL " + name + " (exit code " + str(code) + ")")
+            failed = failed + 1
+        }
+    }
+    drop_packages(b)
+    print(str(names.len() - failed) + " passed, " + str(failed) + " failed")
+    if failed > 0 { return Ok(1) }
+    return Ok(0)
+}
+
+fn project_cmd(args: [str]) -> int {
+    var a = PArgs { cmd: "", name: "", git: "", req: "", rev: "", path: "", dev: false, locked: false }
+    match parse_project(args) {
+        Err(e) => return usage_error(e)
+        Ok(x) => { a = x }
+    }
+    if a.cmd == "new" { return new_project(a.name) }
+    var root = ""
+    match project.find_project(os.cwd()) {
+        None => {
+            say_err("not inside a project (no neuralese.toml here or above); start one with neuralese new NAME")
+            return 2
+        }
+        Some(r) => { root = r }
+    }
+    if (a.cmd == "add" || a.cmd == "remove") && a.name == "" {
+        say_err("neuralese " + a.cmd + " needs a package name")
+        return 2
+    }
+    if a.cmd == "add" && (a.git == "") == (a.path == "") {
+        say_err("neuralese add needs --git URL or --path DIR")
+        return 2
+    }
+    let got = project_work(root, a)
+    match got {
+        Err(e) => {
+            say_err("error: " + e)
+            return 1
+        }
+        Ok(code) => return code
+    }
+}
+
+fn project_work(root: str, a: PArgs) -> Result<int, str> {
+    if a.cmd == "add" { return add(root, a) }
+    if a.cmd == "remove" { return remove(root, a.name) }
+    let p = project.open(root)?
+    if a.cmd == "fetch" {
+        let lock = p.fetch(a.locked)?
+        print(plural(lock.packages.keys().len(), "package") + " locked")
+        return Ok(0)
+    }
+    if a.cmd == "tree" {
+        print(strings.join(p.tree()?, "\n"))
+        return Ok(0)
+    }
+    if a.cmd == "vendor" {
+        let names = p.vendor()?
+        print("vendored " + plural(names.len(), "package") + " into vendor/")
+        return Ok(0)
+    }
+    return test_all(p, a.locked)
+}
+
+# `nlsc neuralese ARGS...`: args are what follows `neuralese` on its command line.
+pub fn main(args: [str]) -> int {
+    if args.len() > 0 && lists.contains(project_cmds(), args[0]) { return project_cmd(args) }
+    if args.len() > 0 && args[0] == "dev" {
+        var rest: [str] = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        return dev(rest)
+    }
+    if args.len() > 0 && args[0] == "lint" {
+        var rest: [str] = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        if rest.len() == 0 { rest.push(".") }
+        return lint.run(rest)
+    }
+    if args.len() > 0 && args[0] == "launch" {
+        var rest: [str] = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        return launched(rest)
+    }
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        print("usage: neuralese COMMAND [FILE] [ARGS...]\n")
+        print(usage_text())
+        return 0
+    }
+    if args.len() > 0 && args[0] == "--version" {
+        var v = "unknown"
+        match os.env("NEURALESE_VERSION") {
+            Some(x) => { v = x }
+            None => {}
+        }
+        print("neuralese " + v)
+        return 0
+    }
+    return files(args)
+}

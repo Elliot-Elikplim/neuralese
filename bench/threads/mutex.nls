@@ -1,0 +1,32 @@
+# Mutex and Atomic: 4 million increments of one shared counter split across N threads (N from the command line,
+# default: every processor), first through a Mutex<int>, then through an Atomic. Every increment is contended, so this
+# measures the cost of the lock and of the atomic instruction, not scaling.
+import std.os
+
+fn main() {
+    let a = os.args()
+    var n = os.cpus()
+    if len(a) > 1 {
+        n = int(a[1])
+    }
+    let total = 4000000
+    let m = mutex(0)
+    let at = atomic(0)
+    var ts: [Thread<void>] = []
+    for k in 0..n {
+        var count = total / n
+        if k == n - 1 {
+            count = total - total / n * (n - 1)
+        }
+        ts.push(spawn(fn() {
+            for i in 0..count {
+                m.update(fn(v) => v + 1)
+                at.add(1)
+            }
+        }))
+    }
+    for t in ts {
+        t.join()
+    }
+    print(m.get() + at.get())
+}

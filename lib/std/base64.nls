@@ -1,0 +1,99 @@
+# std.base64: Base64 (RFC 4648 section 4), the encoding of PEM files, and its URL-safe form (section 5).
+#
+#   import std.base64
+#   print(base64.encode(b"hi!"))                    # aGkh
+#   print(base64.decode("aGkh").unwrap())            # b"hi!"
+#
+# decode accepts padded or unpadded input and skips spaces, tabs and line breaks; any other character outside the
+# alphabet, misplaced padding, or leftover bits that are not zero is an error.
+
+fn alphabet(url: bool) -> str {
+    if url { return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" }
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+fn encoded(data: bytes, url: bool) -> str {
+    let a = bytes(alphabet(url))
+    let out = bytes.with_capacity((len(data) + 2) / 3 * 4)
+    var i = 0
+    while i + 3 <= len(data) {
+        let v = data[i] << 16 | data[i + 1] << 8 | data[i + 2]
+        out.push(a[v >> 18 & 63])
+        out.push(a[v >> 12 & 63])
+        out.push(a[v >> 6 & 63])
+        out.push(a[v & 63])
+        i += 3
+    }
+    let rest = len(data) - i
+    if rest > 0 {
+        var v = data[i] << 16
+        if rest == 2 { v = v | data[i + 1] << 8 }
+        out.push(a[v >> 18 & 63])
+        out.push(a[v >> 12 & 63])
+        if rest == 2 { out.push(a[v >> 6 & 63]) } else if !url { out.push(61) }
+        if !url { out.push(61) }
+    }
+    return out.to_str().unwrap()
+}
+
+# Standard Base64 with = padding.
+pub fn encode(data: bytes) -> str { return encoded(data, false) }
+
+# URL-safe Base64 (- and _), without padding.
+pub fn encode_url(data: bytes) -> str { return encoded(data, true) }
+
+fn value(c: int, url: bool) -> int {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 71 }
+    if c >= 48 && c <= 57 { return c + 4 }
+    if url {
+        if c == 45 { return 62 }
+        if c == 95 { return 63 }
+    } else {
+        if c == 43 { return 62 }
+        if c == 47 { return 63 }
+    }
+    return -1
+}
+
+fn decoded(text: str, url: bool) -> Result<bytes, str> {
+    let s = bytes(text)
+    let out = bytes.with_capacity(len(s) / 4 * 3 + 3)
+    var acc = 0
+    var n = 0
+    var pad = 0
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 { continue }
+        if c == 61 {
+            pad += 1
+            continue
+        }
+        if pad > 0 { return Err("base64: data after padding at byte " + str(i)) }
+        let v = value(c, url)
+        if v < 0 { return Err("base64: unexpected character at byte " + str(i)) }
+        acc = acc << 6 | v
+        n += 1
+        if n == 4 {
+            out.push(acc >> 16 & 255)
+            out.push(acc >> 8 & 255)
+            out.push(acc & 255)
+            acc = 0
+            n = 0
+        }
+    }
+    if n == 1 { return Err("base64: the input ends in the middle of a byte") }
+    if pad > 0 && (n == 0 || n + pad != 4) { return Err("base64: wrong padding") }
+    if n == 2 {
+        if acc & 15 != 0 { return Err("base64: leftover bits are not zero") }
+        out.push(acc >> 4)
+    } else if n == 3 {
+        if acc & 3 != 0 { return Err("base64: leftover bits are not zero") }
+        out.push(acc >> 10 & 255)
+        out.push(acc >> 2 & 255)
+    }
+    return Ok(out)
+}
+
+pub fn decode(text: str) -> Result<bytes, str> { return decoded(text, false) }
+pub fn decode_url(text: str) -> Result<bytes, str> { return decoded(text, true) }

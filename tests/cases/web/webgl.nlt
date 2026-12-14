@@ -1,0 +1,246 @@
+# Moved from tests/compiler/test_web_gl.py. Format: tests/runner/README.md.
+# std.webgl in jsdom: tests/web/dom.mjs's {"gl": true} gives canvases a fake WebGL 2 context that logs every call.
+=== test_draws_a_triangle
+--- src web
+import std.web
+import std.webgl
+
+fn vertex() -> str {
+    return "#version 300 es\nin vec3 pos;\nuniform mat4 mvp;\nvoid main() { gl_Position = mvp * vec4(pos, 1.0); }\n"
+}
+
+fn fragment() -> str {
+    return "#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n"
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        match webgl.open(canvas) {
+            Ok(gl) => {
+                match gl.program(vertex(), fragment()) {
+                    Ok(p) => {
+                        let tri = gl.buffer([0.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0])
+                        let order = gl.indices([0, 1, 2])
+                        web.frame(fn(dt: float) -> bool {
+                            frames += 1
+                            let size = gl.resize()
+                            let aspect = float(size[0]) / float(size[1])
+                            let mvp = webgl.multiply(webgl.perspective(1.0, aspect, 0.1, 100.0), webgl.translate(0.0, 0.0, -3.0))
+                            gl.clear(0.0, 0.0, 0.1, 1.0)
+                            gl.depth_test(true)
+                            gl.use(p)
+                            gl.attribute(p, "pos", tri, 3)
+                            gl.uniform(p, "mvp", mvp)
+                            gl.draw_indexed("triangles", order, 3)
+                            return frames < 2
+                        })
+                    }
+                    Err(e) => { problem = e }
+                }
+            }
+            Err(e) => { problem = e }
+        }
+    }
+    view { <canvas id={canvas}></canvas><p>{frames} {problem}</p> }
+}
+
+component App() {
+    on mount {
+        print(webgl.multiply(webgl.translate(1.0, 2.0, 3.0), webgl.scale(2.0, 2.0, 2.0)))
+        print(webgl.multiply(webgl.rotate_z(0.0), webgl.identity()))
+    }
+    view {
+        <main>
+            <Scene canvas="good" />
+            <Scene canvas="bad" />
+        </main>
+    }
+}
+--- dom
+[{"gl": true}, {"wait": 200}, {"html": true}]
+--- out-has
+html: <main><canvas id="good" width="1" height="1"></canvas><p>2 </p><canvas id="bad"></canvas><p>0 vertex shader: ERROR: 0:1: bad</p></main>
+log: gl bufferData ARRAY_BUFFER Float32Array[0,1,0,-1,-1,0,1,-1,0] STATIC_DRAW
+log: gl bufferData ELEMENT_ARRAY_BUFFER Uint16Array[0,1,2] STATIC_DRAW
+log: gl viewport 0 0 1 1
+log: gl clearColor 0 0 0.1 1
+log: gl enable DEPTH_TEST
+log: gl useProgram program3
+log: gl vertexAttribPointer 0 3 FLOAT false 0 0
+log: gl uniformMatrix4fv uniform7 false [1.83,0,0,0,0,1.83,0,0,0,0,-1.002,-1,0,0,2.806,3]
+log: gl uniformMatrix4fv uniform8 false [1.83,0,0,0,0,1.83,0,0,0,0,-1.002,-1,0,0,2.806,3]
+log: gl drawElements TRIANGLES 3 UNSIGNED_SHORT 0
+log: [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 1.0, 2.0, 3.0, 1.0]
+[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+--- out-not
+gl uniformMatrix4fv uniform9
+=== test_no_canvas
+--- src web
+import std.web
+import std.webgl
+
+fn vertex() -> str {
+    return "#version 300 es\nin vec3 pos;\nuniform mat4 mvp;\nvoid main() { gl_Position = mvp * vec4(pos, 1.0); }\n"
+}
+
+fn fragment() -> str {
+    return "#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n"
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        match webgl.open(canvas) {
+            Ok(gl) => {
+                match gl.program(vertex(), fragment()) {
+                    Ok(p) => {
+                        let tri = gl.buffer([0.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0])
+                        let order = gl.indices([0, 1, 2])
+                        web.frame(fn(dt: float) -> bool {
+                            frames += 1
+                            let size = gl.resize()
+                            let aspect = float(size[0]) / float(size[1])
+                            let mvp = webgl.multiply(webgl.perspective(1.0, aspect, 0.1, 100.0), webgl.translate(0.0, 0.0, -3.0))
+                            gl.clear(0.0, 0.0, 0.1, 1.0)
+                            gl.depth_test(true)
+                            gl.use(p)
+                            gl.attribute(p, "pos", tri, 3)
+                            gl.uniform(p, "mvp", mvp)
+                            gl.draw_indexed("triangles", order, 3)
+                            return frames < 2
+                        })
+                    }
+                    Err(e) => { problem = e }
+                }
+            }
+            Err(e) => { problem = e }
+        }
+    }
+    view { <p>{frames} {problem}</p> }
+}
+
+component App() {
+    on mount {
+        print(webgl.multiply(webgl.translate(1.0, 2.0, 3.0), webgl.scale(2.0, 2.0, 2.0)))
+        print(webgl.multiply(webgl.rotate_z(0.0), webgl.identity()))
+    }
+    view {
+        <main>
+            <Scene canvas="good" />
+            <Scene canvas="bad" />
+        </main>
+    }
+}
+--- dom
+[{"gl": true}, {"html": true}]
+--- out-has
+<p>0 no &lt;canvas&gt; with the id good on the page</p>
+=== test_uniform_size_is_checked
+--- src web
+import std.web
+import std.webgl
+
+fn vertex() -> str {
+    return "#version 300 es\nin vec3 pos;\nuniform mat4 mvp;\nvoid main() { gl_Position = mvp * vec4(pos, 1.0); }\n"
+}
+
+fn fragment() -> str {
+    return "#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n"
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        match webgl.open(canvas) {
+            Ok(gl) => {
+                match gl.program(vertex(), fragment()) {
+                    Ok(p) => {
+                        let tri = gl.buffer([0.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0])
+                        let order = gl.indices([0, 1, 2])
+                        web.frame(fn(dt: float) -> bool {
+                            frames += 1
+                            let size = gl.resize()
+                            let aspect = float(size[0]) / float(size[1])
+                            let mvp = webgl.multiply(webgl.perspective(1.0, aspect, 0.1, 100.0), webgl.translate(0.0, 0.0, -3.0))
+                            gl.clear(0.0, 0.0, 0.1, 1.0)
+                            gl.depth_test(true)
+                            gl.use(p)
+                            gl.attribute(p, "pos", tri, 3)
+                            gl.uniform(p, "mvp", [1.0, 2.0, 3.0, 4.0, 5.0])
+                            gl.draw_indexed("triangles", order, 3)
+                            return frames < 2
+                        })
+                    }
+                    Err(e) => { problem = e }
+                }
+            }
+            Err(e) => { problem = e }
+        }
+    }
+    view { <canvas id={canvas}></canvas><p>{frames} {problem}</p> }
+}
+
+component App() {
+    on mount {
+        print(webgl.multiply(webgl.translate(1.0, 2.0, 3.0), webgl.scale(2.0, 2.0, 2.0)))
+        print(webgl.multiply(webgl.rotate_z(0.0), webgl.identity()))
+    }
+    view {
+        <main>
+            <Scene canvas="good" />
+            <Scene canvas="bad" />
+        </main>
+    }
+}
+--- dom
+[{"gl": true}, {"wait": 100}, {"html": true}]
+--- err-has
+a uniform takes 1 to 4 floats or 16 (a mat4), not 5
+=== test_reserved_word_fails_like_a_real_gpu
+# GLSL ES 3.00 keeps words like "active" and "filter" for later use; real drivers refuse them,
+# and so does the fake context, so a shader that only a GPU would reject fails here too.
+--- src web
+import std.web
+import std.webgl
+
+fn vertex() -> str {
+    return "#version 300 es\nin vec3 pos;\nvoid main() {\n  float active = 1.0;\n  gl_Position = vec4(pos, active);\n}\n"
+}
+
+fn fragment() -> str {
+    return "#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n"
+}
+
+component App() {
+    state problem = ""
+    on mount {
+        match webgl.open("c") {
+            Ok(gl) => {
+                match gl.program(vertex(), fragment()) {
+                    Ok(p) => { problem = "compiled" }
+                    Err(e) => { problem = e }
+                }
+            }
+            Err(e) => { problem = e }
+        }
+    }
+    view { <main><canvas id="c"></canvas><p>{problem}</p></main> }
+}
+--- dom
+[{"gl": true}, {"wait": 50}, {"html": true}]
+--- out-has
+html: <main><canvas id="c"></canvas><p>vertex shader: ERROR: 0:4: 'active' : Illegal use of reserved word</p></main>
+
+=== test_native_program_refuses_webgl
+--- src error
+import std.webgl
+
+fn main() {
+    print(webgl.identity())
+}
+--- error
+std.webgl is for web programs

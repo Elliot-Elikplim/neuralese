@@ -1,0 +1,196 @@
+# Moved from tests/compiler/test_derive.py. Format: tests/runner/README.md.
+=== test_derive_eq_and_ord
+--- src
+import std.lists
+
+@derive(Eq, Ord)
+struct Version { major: int, minor: int, tag: str }
+
+@derive(Eq)
+struct Pair<T> {
+    a: T
+    b: T
+}
+
+@derive(Eq, Ord)
+enum Shape {
+    Dot
+    Circle(float)
+    Rect(float, float)
+}
+
+@derive(Eq, Ord)
+struct Empty { }
+
+@derive(Eq)
+struct Outer { v: Version, shapes: [Shape], name: str }
+
+fn main() {
+    let v1 = Version { major: 1, minor: 2, tag: "a" }
+    let v2 = Version { major: 1, minor: 3, tag: "a" }
+    print(v1 == v2, v1 == v1, v1 != v2, v1 < v2, v2 <= v1, v1.cmp(v2), v2.cmp(v1), v1.cmp(v1))
+    print(lists.sorted([v2, Version { major: 0, minor: 9, tag: "z" }, v1]))
+    let p = Pair { a: "x", b: "y" }
+    print(p == Pair { a: "x", b: "y" }, p == Pair { a: "y", b: "y" })
+    print(Shape.Circle(1.0) == Shape.Circle(1.0), Shape.Circle(1.0) == Shape.Circle(2.0))
+    print(Shape.Dot == Shape.Dot, Shape.Dot == Shape.Circle(1.0), Shape.Rect(1.0, 2.0) != Shape.Rect(1.0, 3.0))
+    print(Shape.Dot < Shape.Circle(5.0), Shape.Rect(1.0, 2.0) < Shape.Rect(1.0, 3.0), Shape.Rect(0.0, 0.0) > Shape.Circle(9.0))
+    print(Shape.Circle(2.0).cmp(Shape.Circle(1.0)), Shape.Dot.cmp(Shape.Dot))
+    print(Empty { } == Empty { }, Empty { }.cmp(Empty { }))
+    let o = Outer { v: v1, shapes: [Shape.Dot], name: "o" }
+    print(o == Outer { v: v1, shapes: [Shape.Dot], name: "o" }, o == Outer { v: v2, shapes: [Shape.Dot], name: "o" })
+}
+--- out
+false true true true false -1 1 0
+[Version { major: 0, minor: 9, tag: "z" }, Version { major: 1, minor: 2, tag: "a" }, Version { major: 1, minor: 3, tag: "a" }]
+true false
+true false
+true false true
+true true true
+1 0
+true 0
+true false
+=== test_derive_with_lists_maps_and_options
+--- src
+@derive(Eq, Ord)
+struct Row { ids: [int], tag: Option<str>, nested: [[Option<int>]] }
+
+@derive(Eq)
+struct Index { by_name: {str: [int]}, rows: [Row] }
+
+@derive(Eq, Ord)
+enum Tree<T> {
+    Leaf(T)
+    Node([Tree<T>])
+}
+
+fn row(ids: [int], tag: Option<str>) -> Row { return Row { ids: ids, tag: tag, nested: [[Some(1), None]] } }
+
+fn main() {
+    let a = row([1, 2], Some("x"))
+    print(a == row([1, 2], Some("x")), a == row([1, 2], None), a == row([1, 2, 3], Some("x")))
+    print(a.cmp(row([1, 2, 3], Some("x"))), a.cmp(row([1, 1, 9], Some("x"))), a.cmp(row([1, 2], None)), row([], None).cmp(row([], None)))
+    var m: {str: [int]} = {}
+    m["a"] = [1]
+    var m2: {str: [int]} = {}
+    m2["a"] = [1]
+    print(Index { by_name: m, rows: [a] } == Index { by_name: m2, rows: [a] })
+    m2["a"] = [2]
+    print(Index { by_name: m, rows: [a] } == Index { by_name: m2, rows: [a] })
+    let t1 = Tree.Node([Tree.Leaf(1), Tree.Leaf(2)])
+    print(t1 == Tree.Node([Tree.Leaf(1), Tree.Leaf(2)]), t1 == Tree.Node([Tree.Leaf(1)]), Tree.Leaf(1) < t1, t1.cmp(Tree.Node([Tree.Leaf(1), Tree.Leaf(3)])))
+}
+--- out
+true false false
+-1 1 1 0
+true
+false
+true false true -1
+=== test_derive_errors[struct Box { f: fn(int) -> int }\n@derive(Eq)\nstruct H {\n    n: int\n    b: Box\n}\nfn main() { }-line 5: Box does not implement Eq]
+--- src error nonl
+struct Box { f: fn(int) -> int }
+@derive(Eq)
+struct H {
+    n: int
+    b: Box
+}
+fn main() { }
+--- error
+line 5: Box does not implement Eq
+=== test_derive_errors[@derive(Show)\nstruct A { n: int }\nfn main() { }-line 1: Show cannot be derived (derivable traits: Eq, Ord]
+--- src error nonl
+@derive(Show)
+struct A { n: int }
+fn main() { }
+--- error
+line 1: Show cannot be derived (derivable traits: Eq, Ord
+=== test_derive_errors[@derive(Eq, Eq)\nstruct A { n: int }\nfn main() { }-line 1: Eq is derived twice for A]
+--- src error nonl
+@derive(Eq, Eq)
+struct A { n: int }
+fn main() { }
+--- error
+line 1: Eq is derived twice for A
+=== test_derive_errors[@derive\nstruct A { n: int }\nfn main() { }-line 1: @derive needs the traits to derive]
+--- src error nonl
+@derive
+struct A { n: int }
+fn main() { }
+--- error
+line 1: @derive needs the traits to derive
+=== test_derive_errors[@derive("Eq")\nstruct A { n: int }\nfn main() { }-line 1: @derive takes trait names]
+--- src error nonl
+@derive("Eq")
+struct A { n: int }
+fn main() { }
+--- error
+line 1: @derive takes trait names
+=== test_derive_errors[@derive(nope.Eq)\nstruct A { n: int }\nfn main() { }-line 1: unknown module 'nope' in @derive(nope.Eq)]
+--- src error nonl
+@derive(nope.Eq)
+struct A { n: int }
+fn main() { }
+--- error
+line 1: unknown module 'nope' in @derive(nope.Eq)
+=== test_derive_errors[@inline\nstruct A { n: int }\nfn main() { }-line 1: unknown attribute @inline on A]
+--- src error nonl
+@inline
+struct A { n: int }
+fn main() { }
+--- error
+line 1: unknown attribute @inline on A
+=== test_derive_errors[@derive(Eq)\nfn main() { }-line 1: an attribute such as @derive(...) goes before a struct]
+--- src error nonl
+@derive(Eq)
+fn main() { }
+--- error
+line 1: an attribute such as @derive(...) goes before a struct
+=== test_derive_errors[@derive(Eq)\nstruct A {\n    @json("x") n: int\n}\nfn main() { }-line 3: no derive on A reads @json (on n)]
+--- src error nonl
+@derive(Eq)
+struct A {
+    @json("x") n: int
+}
+fn main() { }
+--- error
+line 3: no derive on A reads @json (on n)
+=== test_derive_errors[struct A {\n    @json("x") n: int\n}\nfn main() { }-line 2: @json on n is read by a derive, and A has no]
+--- src error nonl
+struct A {
+    @json("x") n: int
+}
+fn main() { }
+--- error
+line 2: @json on n is read by a derive, and A has no
+=== test_derive_errors[@derive(Eq)\nstruct A { n: int, }\n@derive(Ord)\nstruct B { a: A }\nfn main() { }-Ord]
+--- src error nonl
+@derive(Eq)
+struct A { n: int, }
+@derive(Ord)
+struct B { a: A }
+fn main() { }
+--- error
+Ord
+=== test_derive_errors[@derive(Eq(1))\nstruct A { n: int }\nfn main() { }-line 1:]
+--- src error nonl
+@derive(Eq(1))
+struct A { n: int }
+fn main() { }
+--- error
+line 1:
+=== test_derive_in_another_module
+--- src at=$WORK/main.nls
+import geo.shapes
+fn main() {
+    let a = shapes.Pt { x: 1, y: 2 }
+    print(a == shapes.Pt { x: 1, y: 2 }, a < shapes.Pt { x: 1, y: 3 }, shapes.Dir.Up == shapes.Dir.Down)
+}
+--- dir geo
+--- file geo/shapes.nls
+@derive(Eq, Ord)
+pub struct Pt { x: int, y: int }
+
+@derive(Eq)
+pub enum Dir { Up  Down }
+--- out
+true true false

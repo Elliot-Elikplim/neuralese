@@ -1,0 +1,72 @@
+# Neuralese programs against hand-written C (cc -O2) and CPython, best of three wall-clock runs each.
+#
+#   bin/neuralese run bench/programs/run.nls        (make bench)
+#
+# Run from the repository's root. The C and Python columns show "-" when there is no such version of a program or no
+# python3 on the path; the outputs of the versions that ran must agree.
+
+import std.fs
+import std.os
+
+fn ms(ns: int) -> str {
+    let s = str((ns + 500000) / 1000000)
+    var pad = ""
+    for i in s.len()..6 { pad = pad + " " }
+    return pad + s + "ms"
+}
+
+fn col(s: str, w: int) -> str {
+    var r = s
+    while r.len() < w { r = r + " " }
+    return r
+}
+
+struct Timed { ns: int, out: str, ok: bool }
+
+# The fastest of three runs of cmd, and what it printed.
+fn best(cmd: str) -> Timed {
+    var t = Timed { ns: 0, out: "", ok: false }
+    for i in 0..3 {
+        let start = os.clock_ns()
+        match os.run(cmd + " 2>/dev/null") {
+            Ok(r) => {
+                let took = os.clock_ns() - start
+                if r.code != 0 { return Timed { ns: 0, out: "", ok: false } }
+                if !t.ok || took < t.ns { t = Timed { ns: took, out: r.out.trim(), ok: true } }
+            }
+            Err(_) => return Timed { ns: 0, out: "", ok: false }
+        }
+    }
+    return t
+}
+
+fn main() {
+    let here = "bench/programs"
+    let tmp = os.env("TMPDIR").unwrap_or("/tmp")
+    let python = os.run("command -v python3").unwrap().out.trim()
+    print(col("program", 10) + "  Neuralese     C -O2    Python  outputs agree")
+    for name in ["fib", "sieve", "records", "maps", "closures"] {
+        let exe = tmp + "/nls_bench_" + name
+        let b = os.run("bin/neuralese build " + here + "/" + name + ".nls -o " + exe + " 2>&1").unwrap()
+        if b.code != 0 {
+            print(name + ": does not build\n" + b.out)
+            continue
+        }
+        let n = best(exe)
+        var c = Timed { ns: 0, out: "", ok: false }
+        if fs.exists(here + "/" + name + ".c") {
+            let cexe = tmp + "/nls_bench_" + name + "_c"
+            if os.run("cc -O2 " + here + "/" + name + ".c -o " + cexe).unwrap().code == 0 { c = best(cexe) }
+        }
+        var p = Timed { ns: 0, out: "", ok: false }
+        if python != "" && fs.exists(here + "/" + name + ".py") { p = best(python + " " + here + "/" + name + ".py") }
+        var agree = n.ok
+        if c.ok && c.out != n.out { agree = false }
+        if p.ok && p.out != n.out { agree = false }
+        var cc = "       -  "
+        if c.ok { cc = ms(c.ns) + "  " }
+        var pc = "       -"
+        if p.ok { pc = ms(p.ns) }
+        print(col(name, 10) + "  " + ms(n.ns) + "  " + cc + pc + "  " + str(agree) + "  (" + n.out + ")")
+    }
+}

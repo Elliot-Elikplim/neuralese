@@ -1,0 +1,53 @@
+# bin/neuralese, the command without Python (decision 0038), and bootstrap/install.sh. The steps run the shell
+# scripts with std.os and check what they print; NEURALESE_NLSC keeps the checkout's launcher from building a compiler.
+
+=== runs_from_the_checkout
+--- src asan
+import std.os
+
+fn main() {
+    let r = os.run("cd /tmp && " + os.cwd() + "/bin/neuralese run " + os.cwd() + "/examples/first.nls 2>&1").unwrap()
+    print(r.out.split("\n")[0])
+    print(os.run(os.cwd() + "/bin/neuralese --version").unwrap().out.trim())
+    let bad = os.run(os.cwd() + "/bin/neuralese run nothere.nls 2>&1; echo \"exit $?\"").unwrap().out
+    print(bad.trim().split("\n")[bad.trim().split("\n").len() - 1])
+}
+--- env
+NEURALESE_NLSC=$NLSC
+--- out
+fib(20) = 6765
+neuralese 0.1.0
+exit 1
+=== installs_and_runs_without_the_checkout
+--- src asan
+import std.os
+
+fn env(name: str) -> str { return os.env(name).unwrap_or("") }
+
+fn main() {
+    let prefix = env("NLTEST_WORK") + "/prefix"
+    let inst = os.run("sh bootstrap/install.sh " + prefix + " " + env("COMPILER") + " 2>&1").unwrap()
+    print(inst.code)
+    # Run from elsewhere, with none of the variables that point into the checkout, through a link on the path.
+    let clean = "env -u NEURALESE_NLSC -u NEURALESE_STD -u NEURALESE_RUNTIME -u NEURALESE_PACKAGES"
+    let _ = os.run("mkdir -p " + env("NLTEST_WORK") + "/path && ln -s " + prefix + "/bin/neuralese " +
+        env("NLTEST_WORK") + "/path/neuralese").unwrap()
+    let r = os.run("cd " + env("NLTEST_WORK") + " && PATH=" + env("NLTEST_WORK") + "/path:$PATH " + clean +
+        " neuralese run " + os.cwd() + "/examples/first.nls 2>&1").unwrap()
+    print(r.out.split("\n")[0])
+    print(os.run(prefix + "/bin/neuralese --version").unwrap().out.trim())
+    for f in ["lib/neuralese/nlsc", "lib/neuralese/std/os.nls", "lib/neuralese/runtime/nls_core.h", "lib/neuralese/version"] {
+        let there = os.run("test -f " + prefix + "/" + f + " && echo yes || echo no").unwrap().out.trim()
+        print(f + " " + there)
+    }
+}
+--- env
+COMPILER=$NLSC
+--- out
+0
+fib(20) = 6765
+neuralese 0.1.0
+lib/neuralese/nlsc yes
+lib/neuralese/std/os.nls yes
+lib/neuralese/runtime/nls_core.h yes
+lib/neuralese/version yes

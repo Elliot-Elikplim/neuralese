@@ -1,0 +1,230 @@
+# Kernels that call barrier() on CPU tensors (nls_kcpu.h): a block's threads take turns on the launching thread, each on
+# its own stack, and switch at every barrier.
+=== test_cpu_barrier_block_sums
+# 1024 blocks of 1024 threads, three kinds of barrier round each: a million GPU threads, in about a second.
+--- src run
+@kernel
+fn sums(x: Tensor<i64>, y: Tensor<i64>, r: Tensor<i64>) {
+    let tile: Shared<i64> = shared(1024)
+    let t = thread_id(0)
+    let n = block_dim(0)
+    let base = block_id(0) * n
+    tile[t] = x[base + t]
+    barrier()
+    r[base + t] = tile[n - 1 - t]
+    barrier()
+    var half = n / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { y[block_id(0)] = tile[0] }
+}
+
+fn main() {
+    let blocks = 1024
+    let n = 1024
+    var xs: [int] = []
+    for i in 0..blocks * n { xs.push((i * 7919) % 1000003) }
+    let x = Tensor.from(xs).i64()
+    let y: Tensor<i64> = Tensor.zeros([blocks]).i64()
+    let r: Tensor<i64> = Tensor.zeros([blocks * n]).i64()
+    sums.launch(blocks, n, x, y, r)
+    let ys = y.to_list()
+    let rs = r.to_list()
+    var ok = true
+    var rev = true
+    for b in 0..blocks {
+        var s = 0
+        for t in 0..n {
+            s += xs[b * n + t]
+            if rs[b * n + t] != xs[b * n + n - 1 - t] { rev = false }
+        }
+        if ys[b] != s { ok = false }
+    }
+    print(ok, rev)
+}
+--- out
+true true
+=== test_cpu_barrier_threads_that_return_and_2d_blocks
+--- src run
+# threads that return before the barrier count as arrived; a 2D block numbers x first
+@kernel
+fn early(y: Tensor<i64>) {
+    let tile: Shared<i64> = shared(64)
+    let t = thread_id(0)
+    if t >= 5 { return }
+    tile[t] = t * 10
+    barrier()
+    let v = tile[t] + tile[4 - t] * 2
+    barrier()
+    tile[t] = v
+    barrier()
+    y[block_id(0) * 5 + t] = tile[t] + block_id(0)
+}
+
+@kernel
+fn transpose(x: Tensor<i64>, y: Tensor<i64>) {
+    let tile: Shared<i64> = shared(128)
+    let tx = thread_id(0)
+    let ty = thread_id(1)
+    tile[ty * 16 + tx] = x[ty * 16 + tx]
+    barrier()
+    y[tx * 8 + ty] = tile[ty * 16 + tx]
+}
+
+fn main() {
+    let y: Tensor<i64> = Tensor.zeros([15]).i64()
+    early.launch(3, 32, y)
+    print(y.to_list())
+    var xs: [int] = []
+    for i in 0..128 { xs.push(i) }
+    let x = Tensor.from(xs).i64()
+    let z: Tensor<i64> = Tensor.zeros([128]).i64()
+    transpose.launch(1, [16, 8, 1], x, z)
+    let zs = z.to_list()
+    var ok = true
+    for r in 0..8 {
+        for c in 0..16 { if zs[c * 8 + r] != r * 16 + c { ok = false } }
+    }
+    print(ok)
+}
+--- out
+[80, 70, 60, 50, 40, 81, 71, 61, 51, 41, 82, 72, 62, 52, 42]
+true
+=== test_cpu_barrier_under_sanitizers
+needs: tsan
+# The switches tell AddressSanitizer and ThreadSanitizer which stack runs.
+--- src asan
+@kernel
+fn sums(x: Tensor<i64>, y: Tensor<i64>, r: Tensor<i64>) {
+    let tile: Shared<i64> = shared(1024)
+    let t = thread_id(0)
+    let n = block_dim(0)
+    let base = block_id(0) * n
+    tile[t] = x[base + t]
+    barrier()
+    r[base + t] = tile[n - 1 - t]
+    barrier()
+    var half = n / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { y[block_id(0)] = tile[0] }
+}
+
+fn main() {
+    let blocks = 16
+    let n = 64
+    var xs: [int] = []
+    for i in 0..blocks * n { xs.push((i * 7919) % 1000003) }
+    let x = Tensor.from(xs).i64()
+    let y: Tensor<i64> = Tensor.zeros([blocks]).i64()
+    let r: Tensor<i64> = Tensor.zeros([blocks * n]).i64()
+    sums.launch(blocks, n, x, y, r)
+    let ys = y.to_list()
+    let rs = r.to_list()
+    var ok = true
+    var rev = true
+    for b in 0..blocks {
+        var s = 0
+        for t in 0..n {
+            s += xs[b * n + t]
+            if rs[b * n + t] != xs[b * n + n - 1 - t] { rev = false }
+        }
+        if ys[b] != s { ok = false }
+    }
+    print(ok, rev)
+}
+--- out
+true true
+--- src tsan
+@kernel
+fn sums(x: Tensor<i64>, y: Tensor<i64>, r: Tensor<i64>) {
+    let tile: Shared<i64> = shared(1024)
+    let t = thread_id(0)
+    let n = block_dim(0)
+    let base = block_id(0) * n
+    tile[t] = x[base + t]
+    barrier()
+    r[base + t] = tile[n - 1 - t]
+    barrier()
+    var half = n / 2
+    while half > 0 {
+        if t < half { tile[t] = tile[t] + tile[t + half] }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { y[block_id(0)] = tile[0] }
+}
+
+fn main() {
+    let blocks = 16
+    let n = 64
+    var xs: [int] = []
+    for i in 0..blocks * n { xs.push((i * 7919) % 1000003) }
+    let x = Tensor.from(xs).i64()
+    let y: Tensor<i64> = Tensor.zeros([blocks]).i64()
+    let r: Tensor<i64> = Tensor.zeros([blocks * n]).i64()
+    sums.launch(blocks, n, x, y, r)
+    let ys = y.to_list()
+    let rs = r.to_list()
+    var ok = true
+    var rev = true
+    for b in 0..blocks {
+        var s = 0
+        for t in 0..n {
+            s += xs[b * n + t]
+            if rs[b * n + t] != xs[b * n + n - 1 - t] { rev = false }
+        }
+        if ys[b] != s { ok = false }
+    }
+    print(ok, rev)
+}
+--- out
+true true
+=== test_cpu_barrier_inside_tasks
+# Tasks switch stacks with the same code (nls_task.h); a program with both has it once.
+--- src run
+import std.nn as nn
+
+# a kernel with barrier() launched from tasks, which switch stacks too
+fn norm(seed: int) -> float {
+    let x = Tensor.randn([64, 256], seed)
+    let w = Tensor.ones([256])
+    let y = nn.rms_norm(x, w, 1e-6)
+    return (y * y).mean()
+}
+
+fn main() {
+    let a = task(fn() -> float { return norm(1) })
+    let b = task(fn() -> float { return norm(2) })
+    let ra = a.await
+    let rb = b.await
+    print(abs(ra - 1.0) < 1e-4, abs(rb - 1.0) < 1e-4)
+}
+--- out
+true true
+--- src tsan
+import std.nn as nn
+
+# a kernel with barrier() launched from tasks, which switch stacks too
+fn norm(seed: int) -> float {
+    let x = Tensor.randn([64, 256], seed)
+    let w = Tensor.ones([256])
+    let y = nn.rms_norm(x, w, 1e-6)
+    return (y * y).mean()
+}
+
+fn main() {
+    let a = task(fn() -> float { return norm(1) })
+    let b = task(fn() -> float { return norm(2) })
+    let ra = a.await
+    let rb = b.await
+    print(abs(ra - 1.0) < 1e-4, abs(rb - 1.0) < 1e-4)
+}
+--- out
+true true

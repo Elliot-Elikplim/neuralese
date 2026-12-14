@@ -1,0 +1,51 @@
+# A pool of worker threads: jobs go out on one channel, results come back on another, a Mutex keeps the longest
+# word seen so far (the first in alphabetical order on a tie) and an Atomic counts the jobs done.
+import std.os
+
+fn main() {
+    var lines: [str] = []
+    lines.push("threads share nothing they can change")
+    lines.push("values sent on a channel are copied")
+    lines.push("a mutex guards one value at a time")
+    lines.push("an atomic holds one int")
+    let jobs: Channel<str> = channel(16)
+    let results: Channel<int> = channel()
+    let longest = mutex("")
+    let done = atomic(0)
+
+    var workers: [Thread<void>] = []
+    for w in 0..os.cpus() {
+        workers.push(spawn(fn() {
+            for line in jobs {
+                let words = line.split(" ")
+                for word in words {
+                    longest.update(fn(best) {
+                        if len(word) > len(best) || (len(word) == len(best) && word < best) {
+                            return word
+                        }
+                        return best
+                    })
+                }
+                results.send(len(words))
+                done.add(1)
+            }
+        }))
+    }
+
+    for i in 0..50 {
+        for line in lines {
+            jobs.send(line)
+        }
+    }
+    jobs.close()
+    for w in workers {
+        w.join()
+    }
+    results.close()
+
+    var words = 0
+    for n in results {
+        words += n
+    }
+    print("jobs " + str(done.get()) + ", words " + str(words) + ", longest '" + longest.get() + "'")
+}

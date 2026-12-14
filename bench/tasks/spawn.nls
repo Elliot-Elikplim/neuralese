@@ -1,0 +1,11 @@
+# Start N tasks that each return a number, then await them all: the cost of a task's start, first run and end.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    var ts: [Task<int>] = []
+    for i in 0..n { ts.push(task(fn() => i % 7)) }
+    var s = 0
+    for t in ts { s += t.await }
+    print(s)
+}

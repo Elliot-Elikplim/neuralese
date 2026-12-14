@@ -1,0 +1,1093 @@
+# Checking a @kernel or @device function (docs/decisions/0012-gpu.md, 0014-kernel-features.md): the syntax tree in, a
+# kir.KFunc out, or the first error with its line. Kernels have their own scalar types (bool, i32, int = i64, f32,
+# float = f64) and take tensors as their elements in order; the host checker in check.nls handles launches.
+#
+# Decision 0014 adds shared arrays (let tile: Shared<f32> = shared(256)), barrier(), @device functions that kernels
+# call, exp and log (written in Neuralese in std.gpu as @device functions, so every back end runs the same steps),
+# and the bit casts f32_bits, f32_from_bits, f64_bits and f64_from_bits.
+
+import std.strings
+import std.bits
+import ast
+import kir
+import source
+
+pub fn specials() -> [str] { return ["thread_id", "block_id", "block_dim", "grid_dim", "global_id"] }
+fn maths() -> [str] { return ["sqrt", "abs", "min", "max", "floor", "ceil", "exp", "log", "tanh", "sin", "cos", "pow"] }
+fn bitcasts() -> [str] { return ["f32_bits", "f32_from_bits", "f64_bits", "f64_from_bits"] }
+# The warp-wide operations on tensor-core fragments (decision 0030).
+fn frag_fns() -> [str] { return ["frag_a", "frag_b", "frag_bt", "frag_zero", "mma"] }
+
+# The most shared memory one block may declare, in bytes: what every NVIDIA GPU since Maxwell gives a kernel without
+# asking for more, and well within what other GPUs give a workgroup.
+pub fn max_shared_bytes() -> int { return 48 * 1024 }
+
+# The @device function in std.gpu that computes a maths function the hardware has no exact instruction for: exp_f32
+# for exp on an f32.
+pub fn maths_fn(f: str, t: str) -> str { return "std.gpu." + f + "_" + t }
+# The element types of a kernel's tensors and shared arrays, as messages list them.
+fn elem_list() -> str { return "f32, f64, i32, i64, f16, bf16, f8e4m3 or f8e5m2" }
+
+# Element i of array at ([its name, its element type]). An f16, bf16 or FP8 element is read as its code and turned
+# into the f32 it stands for with std.gpu's dec function (decision 0035); every such value is an f32 exactly.
+fn load(at: [str], i: kir.K, l: int) -> kir.K {
+    if !kir.is_narrow(at[1]) { return kir.K.KIndex(at[0], [i], at[1], l) }
+    return kir.K.KCall(kir.cname("nlsd_", "std.gpu." + at[1] + "_dec"), [kir.K.KIndex(at[0], [i], "i32", l)], "f32", l)
+}
+
+fn casts() -> [str] { return ["f32", "f64", "i32", "i64", "int", "float"] }
+
+fn repr(s: str) -> str { return source.py_repr(s) }
+
+fn has(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+fn fail(line: int, msg: str) -> source.Diag { return source.diag(msg, line, 0) }
+
+# The kernel type a written name stands for, "" for none.
+fn scalar(name: str) -> str {
+    if name == "int" || name == "i64" { return "i64" }
+    if name == "float" || name == "f64" { return "f64" }
+    if name == "i32" || name == "f32" || name == "bool" { return name }
+    return ""
+}
+
+fn cast_to(name: str) -> str {
+    if name == "int" { return "i64" }
+    if name == "float" { return "f64" }
+    return name
+}
+
+fn hexw(x: int, digits: int) -> str {
+    let d = "0123456789abcdef"
+    var out = ""
+    var shift = (digits - 1) * 4
+    while shift >= 0 {
+        let k = (x >>> shift) & 15
+        out = out + d.slice(k, k + 1)
+        shift -= 4
+    }
+    return out
+}
+
+# A float constant as PTX writes it: 0f3F800000 for 1.0 as f32, 0d3FF0000000000000 as f64.
+pub fn float_lit(v: float, t: str) -> str {
+    if t == "f32" { return "0f" + hexw(bits.f32_bits(v), 8).upper() }
+    return "0d" + hexw(bits.f64_bits(v), 16).upper()
+}
+
+fn is_finite(v: float) -> bool { return v == v && v - v == 0.0 }
+
+struct Local { uniq: str, ty: str, mutable: bool }
+
+# A call that makes a matrix fragment: the KFrag op, the fragment's type, the names and the values it takes after its
+# destination (kir.KS.KFrag).
+struct FragCall { op: str, ty: str, names: [str], args: [kir.K] }
+
+fn frag_example(f: str) -> str {
+    if f == "frag_a" { return "let fa = frag_a(ta, row, col, ld)" }
+    if f == "frag_b" { return "let fb = frag_b(tb, row, col, ld)" }
+    if f == "frag_bt" { return "let fb = frag_bt(tbt, row, col, ld)" }
+    if f == "frag_zero" { return "var acc = frag_zero()" }
+    return "acc = mma(fa, fb, acc)"
+}
+
+fn frag_kind_text(kind: str) -> str {
+    if kind == "FA:" { return "a fragment from frag_a()" }
+    if kind == "FB:" { return "a fragment from frag_b() or frag_bt()" }
+    return "accumulators from frag_zero() or mma()"
+}
+
+pub struct KCheck {
+    scopes: [{str: Local}]
+    count: int
+    loops: int
+    tensors: {str: str}     # parameter name -> its tensor type (T:f32)
+    devs: {str: kir.KSig}   # the program's @device functions, by name
+    ret: str                # the type a @device function returns; "" in a kernel
+    device: bool
+    shared_bytes: int       # shared memory declared so far, in bytes
+    # Whether the threads of a warp run together (decision 0030): a warp-wide operation must be reached by the whole
+    # warp at once, so it cannot sit under a condition whose value can differ between the threads of a warp.
+    varying: {str: bool}    # locals (unique names) whose value can differ between threads
+    diverge: [str]          # the enclosing conditions that can differ between threads, as messages name them
+    exited: str             # a return some threads may have taken, as messages name it; "" for none
+    loop_base: [int]        # for each enclosing loop, diverge.len() at its start
+    loop_div: [bool]        # for each enclosing loop, whether a break or continue under such a condition leaves it
+}
+
+fn new_kcheck(devs: {str: kir.KSig}, ret: str, device: bool) -> KCheck {
+    var first: {str: Local} = {}
+    var ts: {str: str} = {}
+    var vy: {str: bool} = {}
+    var dv: [str] = []
+    var lb: [int] = []
+    var ld: [bool] = []
+    return KCheck { scopes: [first], count: 0, loops: 0, tensors: ts, devs: devs, ret: ret,
+                    device: device, shared_bytes: 0, varying: vy, diverge: dv, exited: "", loop_base: lb,
+                    loop_div: ld }
+}
+
+# Whether a value can differ between the threads of a warp: it depends on thread_id or global_id, on an element of a
+# tensor or shared array, or on a local that does.
+fn varies(x: kir.K, vy: {str: bool}) -> bool {
+    match x {
+        KLit(_, _, _) => return false
+        KVar(u, _, _) => return vy.has(u) && vy[u]
+        KSpecial(name, _, _) => return name == "thread_id" || name == "global_id"
+        KIndex(_, _, _, _) => return true
+        KLen(_, _) => return false
+        KUnary(_, xs, _, _) => return varies_any(xs, vy)
+        KBinary(_, xs, _, _) => return varies_any(xs, vy)
+        KCmp(_, xs, _, _) => return varies_any(xs, vy)
+        KLogic(_, xs, _) => return varies_any(xs, vy)
+        KCast(_, xs, _) => return varies_any(xs, vy)
+        KMath(_, xs, _, _) => return varies_any(xs, vy)
+        KCall(_, xs, _, _) => return varies_any(xs, vy)
+    }
+}
+
+fn varies_any(xs: [kir.K], vy: {str: bool}) -> bool {
+    for x in xs { if varies(x, vy) { return true } }
+    return false
+}
+
+# How many locals declared before the start-th declaration (unique names v1_x .. v<start>_y) differ between
+# threads: a loop is checked again while this grows, since a value changed in the loop is seen by its next round.
+fn outer_varying(m: {str: bool}, start: int) -> int {
+    var n = 0
+    for k in m.keys() {
+        if m[k] && k.starts_with("v") {
+            var i = 1
+            var num = 0
+            var digits = 0
+            while i < k.len() && k.slice(i, i + 1) >= "0" && k.slice(i, i + 1) <= "9" {
+                num = num * 10 + int(k.slice(i, i + 1))
+                digits += 1
+                i += 1
+            }
+            if digits > 0 && num <= start { n += 1 }
+        }
+    }
+    return n
+}
+
+fn zero(t: str, l: int) -> kir.K {
+    if kir.is_float(t) { return kir.K.KLit(float_lit(0.0, t), t, l) }
+    return kir.K.KLit("0", t, l)
+}
+
+# A literal (or a literal with a minus sign in front): its type follows what it meets.
+fn is_lit(e: ast.Expr) -> bool {
+    match e {
+        Lit(v, _) => {
+            match v {
+                LInt(_) => return true
+                LFloat(_) => return true
+                _ => return false
+            }
+        }
+        Unary(op, xs, _) => return op == "-" && is_lit(xs[0])
+        _ => return false
+    }
+}
+
+impl KCheck {
+    fn find(self, name: str) -> [Local] {
+        var i = self.scopes.len() - 1
+        while i >= 0 {
+            if self.scopes[i].has(name) { return [self.scopes[i][name]] }
+            i -= 1
+        }
+        return []
+    }
+
+    fn declare(var self, name: str, ty: str, mutable: bool) -> str {
+        self.count += 1
+        let u = "v" + str(self.count) + "_" + name
+        let top = self.scopes.len() - 1
+        self.scopes[top][name] = Local { uniq: u, ty: ty, mutable: mutable }
+        return u
+    }
+
+    fn push(var self) {
+        var s: {str: Local} = {}
+        self.scopes.push(s)
+    }
+
+    fn pop(var self) { let _ = self.scopes.pop() }
+
+    # A written type in a kernel: a scalar for a local, and also a tensor for a parameter.
+    fn ty(self, t: ast.Type, param: bool) -> Result<str, source.Diag> {
+        match t {
+            TName(n, args, l) => {
+                if args.len() == 0 && scalar(n) != "" { return Ok(scalar(n)) }
+                if n == "Tensor" && args.len() == 1 && param {
+                    match args[0] {
+                        TName(d, a2, _) => {
+                            if a2.len() == 0 && kir.is_elem(d) { return Ok("T:" + d) }
+                            return Err(fail(l, "a kernel takes a tensor of " + elem_list() + ", not Tensor<" + d + ">"))
+                        }
+                        _ => return Err(fail(l, "a kernel takes a tensor of " + elem_list()))
+                    }
+                }
+                if n == "Tensor" && !param {
+                    return Err(fail(l, "a tensor can only be a kernel's parameter, not a variable inside it"))
+                }
+                return Err(fail(l, "kernels work on bool, i32, int, f32, float and tensors; " + repr(n) + " is not one of them"))
+            }
+            TList(_, l) => return Err(fail(l, "kernels have no lists yet; pass a tensor"))
+            TFn(_, _, l) => return Err(fail(l, "kernels cannot take functions"))
+            TMap(_, l) => return Err(fail(l, "kernels have no maps"))
+        }
+    }
+
+    # value changed to type t where the language allows it without writing: the same type, or an int where a
+    # float is expected.
+    fn coerce(self, x: kir.K, t: str, what: str) -> Result<kir.K, source.Diag> {
+        let xt = kir.ty_of(x)
+        if xt == t { return Ok(x) }
+        if xt == "i64" && t == "f64" { return Ok(kir.K.KCast("f64", [x], kir.line_of(x))) }
+        return Err(fail(kir.line_of(x), what + " needs " + kir.show(t) + ", found " + kir.show(xt) +
+                        hint(xt, t)))
+    }
+
+    fn expr(var self, e: ast.Expr, want: str) -> Result<kir.K, source.Diag> {
+        match e {
+            Lit(v, l) => return self.lit(v, want, l, false)
+            Name(n, l) => {
+                let found = self.find(n)
+                if found.len() == 0 {
+                    if self.tensors.has(n) {
+                        return Err(fail(l, "a tensor parameter is used by its elements in a kernel: " + n + "[i], len(" + n + ")"))
+                    }
+                    return Err(fail(l, "unknown name " + repr(n)))
+                }
+                if kir.is_shared(found[0].ty) {
+                    return Err(fail(l, "a shared array is used by its elements: " + n + "[i], len(" + n + ")"))
+                }
+                if kir.is_frag(found[0].ty) {
+                    return Err(fail(l, n + " is a matrix fragment: it is used only by mma() and frag_store()"))
+                }
+                return Ok(kir.K.KVar(found[0].uniq, found[0].ty, l))
+            }
+            Unary(op, xs, l) => {
+                if op == "-" && is_lit(xs[0]) {
+                    match xs[0] {
+                        Lit(v, _) => return self.lit(v, want, l, true)
+                        _ => {}
+                    }
+                }
+                let a = self.expr(xs[0], want)?
+                let t = kir.ty_of(a)
+                if op == "!" {
+                    if t != "bool" { return Err(fail(l, "! needs a bool, found " + kir.show(t))) }
+                    return Ok(kir.K.KUnary("!", [a], "bool", l))
+                }
+                if op == "~" {
+                    if !kir.is_int(t) { return Err(fail(l, "~ needs an integer, found " + kir.show(t))) }
+                    return Ok(kir.K.KUnary("~", [a], t, l))
+                }
+                if t == "bool" { return Err(fail(l, "- needs a number, found bool")) }
+                return Ok(kir.K.KUnary("-", [a], t, l))
+            }
+            Binary(op, xs, l) => return self.binary(op, xs[0], xs[1], want, l)
+            Call(f, args, l) => return self.call(f, args, want, l)
+            Index(xs, l) => {
+                let at = self.array(xs[0])?
+                let i = self.index(xs[1])?
+                return Ok(load(at, i, l))
+            }
+            Method(_, name, _, l) => return Err(fail(l, "kernels have no methods yet (." + name + "())"))
+            Field(_, name, l) => return Err(fail(l, "kernels have no fields (." + name + ")"))
+            Lambda(_, l) => return Err(fail(l, "kernels cannot make closures"))
+            Invoke(_, _, l) => return Err(fail(l, "kernels cannot call function values"))
+            Try(_, l) => return Err(fail(l, "? is not used in kernels"))
+            ListLit(_, l) => return Err(fail(l, "kernels have no lists yet"))
+            MapLit(_, _, l) => return Err(fail(l, "kernels have no maps"))
+            StructLit(n, _, _, l) => return Err(fail(l, "kernels have no structs yet (" + n + ")"))
+        }
+    }
+
+    fn lit(self, v: ast.LitVal, want: str, l: int, neg: bool) -> Result<kir.K, source.Diag> {
+        match v {
+            LInt(text) => {
+                var digits = text
+                if neg {
+                    if text.starts_with("-") { digits = text.slice(1, text.len()) } else { digits = "-" + text }
+                }
+                if kir.is_float(want) {
+                    let f = float(digits)
+                    return Ok(kir.K.KLit(float_lit(f, want), want, l))
+                }
+                if want == "i32" {
+                    let n = int(digits)
+                    if n < -2147483648 || n > 2147483647 { return Err(fail(l, digits + " does not fit in an i32")) }
+                    return Ok(kir.K.KLit(digits, "i32", l))
+                }
+                return Ok(kir.K.KLit(digits, "i64", l))
+            }
+            LFloat(f0) => {
+                var f = f0
+                if neg { f = -f0 }
+                var t = "f64"
+                if want == "f32" { t = "f32" }
+                if t == "f32" && is_finite(f) && (bits.f32_bits(f) & 0x7f80_0000) == 0x7f80_0000 {
+                    return Err(fail(l, str(f) + " is too large for an f32"))
+                }
+                return Ok(kir.K.KLit(float_lit(f, t), t, l))
+            }
+            LBool(b) => {
+                if neg { return Err(fail(l, "- needs a number, found bool")) }
+                if b { return Ok(kir.K.KLit("1", "bool", l)) }
+                return Ok(kir.K.KLit("0", "bool", l))
+            }
+            LStr(_) => return Err(fail(l, "kernels work on numbers and bools, not strings"))
+            LBytes(_) => return Err(fail(l, "kernels work on numbers and bools, not bytes"))
+        }
+    }
+
+    # Two operands checked so that a literal on either side takes the other side's type.
+    fn pair(var self, a: ast.Expr, b: ast.Expr, want: str) -> Result<[kir.K], source.Diag> {
+        if is_lit(a) && !is_lit(b) {
+            let y = self.expr(b, want)?
+            let x = self.expr(a, kir.ty_of(y))?
+            return Ok([x, y])
+        }
+        let x = self.expr(a, want)?
+        let y = self.expr(b, kir.ty_of(x))?
+        return Ok([x, y])
+    }
+
+    # The two sides made one type: equal already, or an int side turned into a float for a float side.
+    fn unify(self, op: str, x: kir.K, y: kir.K, l: int) -> Result<[kir.K], source.Diag> {
+        let a = kir.ty_of(x)
+        let b = kir.ty_of(y)
+        if a == b { return Ok([x, y]) }
+        if a == "i64" && b == "f64" { return Ok([kir.K.KCast("f64", [x], l), y]) }
+        if a == "f64" && b == "i64" { return Ok([x, kir.K.KCast("f64", [y], l)]) }
+        return Err(fail(l, "cannot use " + op + " on " + kir.show(a) + " and " + kir.show(b) +
+                        "; convert one side with " + conv(a) + "(x) or " + conv(b) + "(x)"))
+    }
+
+    fn binary(var self, op: str, a: ast.Expr, b: ast.Expr, want: str, l: int) -> Result<kir.K, source.Diag> {
+        if op == "&&" || op == "||" {
+            let x = self.expr(a, "bool")?
+            let y = self.expr(b, "bool")?
+            if kir.ty_of(x) != "bool" || kir.ty_of(y) != "bool" {
+                return Err(fail(l, op + " needs bools, found " + kir.show(kir.ty_of(x)) + " and " + kir.show(kir.ty_of(y))))
+            }
+            return Ok(kir.K.KLogic(op, [x, y], l))
+        }
+        let cmp = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+        var hint_t = want
+        if cmp { hint_t = "" }
+        if op == "<<" || op == ">>" || op == ">>>" {
+            let x = self.expr(a, hint_t)?
+            let t = kir.ty_of(x)
+            if !kir.is_int(t) { return Err(fail(l, op + " needs an integer on the left, found " + kir.show(t))) }
+            var y = self.expr(b, t)?
+            let yt = kir.ty_of(y)
+            if !kir.is_int(yt) { return Err(fail(l, "a shift count must be an integer, found " + kir.show(yt))) }
+            var width = 64
+            if t == "i32" { width = 32 }
+            match y {
+                KLit(text, _, _) => {
+                    let n = int(text)
+                    if n < 0 || n >= width {
+                        return Err(fail(l, "shift count " + text + " is out of range (0 to " + str(width - 1) + ")"))
+                    }
+                }
+                _ => {}
+            }
+            if yt != t { y = kir.K.KCast(t, [y], l) }
+            return Ok(kir.K.KBinary(op, [x, y], t, l))
+        }
+        let both = self.pair(a, b, hint_t)?
+        let u = self.unify(op, both[0], both[1], l)?
+        let t = kir.ty_of(u[0])
+        if cmp {
+            if t == "bool" && op != "==" && op != "!=" { return Err(fail(l, op + " needs numbers, found bool")) }
+            return Ok(kir.K.KCmp(op, u, t, l))
+        }
+        if t == "bool" { return Err(fail(l, op + " needs numbers, found bool")) }
+        if op == "&" || op == "|" || op == "^" {
+            if !kir.is_int(t) { return Err(fail(l, op + " needs integers, found " + kir.show(t))) }
+            return Ok(kir.K.KBinary(op, u, t, l))
+        }
+        if op == "%" && kir.is_float(t) { return Err(fail(l, "% on floats is not in kernels yet")) }
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" { return Ok(kir.K.KBinary(op, u, t, l)) }
+        return Err(fail(l, "kernels do not have the operator " + op))
+    }
+
+    # What an indexed name stands for: [the name kir uses, the element type], for a tensor parameter or a shared
+    # array.
+    fn array(self, e: ast.Expr) -> Result<[str], source.Diag> {
+        match e {
+            Name(n, l) => {
+                let found = self.find(n)
+                if found.len() == 0 && self.tensors.has(n) { return Ok([n, kir.elem(self.tensors[n])]) }
+                if found.len() > 0 && kir.is_shared(found[0].ty) { return Ok([found[0].uniq, kir.elem(found[0].ty)]) }
+                if found.len() > 0 {
+                    return Err(fail(l, n + " is not a tensor; only tensor parameters and shared arrays can be indexed"))
+                }
+                return Err(fail(l, "unknown name " + repr(n)))
+            }
+            _ => return Err(fail(ast.expr_line(e), "only a tensor parameter or a shared array can be indexed in a kernel"))
+        }
+    }
+
+    # An index into a tensor, as an int.
+    fn index(var self, e: ast.Expr) -> Result<kir.K, source.Diag> {
+        let i = self.expr(e, "i64")?
+        let t = kir.ty_of(i)
+        if t == "i64" { return Ok(i) }
+        if t == "i32" { return Ok(kir.K.KCast("i64", [i], kir.line_of(i))) }
+        return Err(fail(kir.line_of(i), "an index must be an integer, found " + kir.show(t)))
+    }
+
+    fn call(var self, f: str, args: [ast.Expr], want: str, l: int) -> Result<kir.K, source.Diag> {
+        let n = args.len()
+        if has(frag_fns(), f) {
+            return Err(fail(l, f + "() makes a matrix fragment, which is kept in a local: " + frag_example(f)))
+        }
+        if f == "frag_store" { return Err(fail(l, "frag_store() is a statement of its own, not a value")) }
+        if has(specials(), f) {
+            if n != 1 { return Err(fail(l, f + "() takes the axis: 0, 1 or 2")) }
+            match args[0] {
+                Lit(v, _) => {
+                    match v {
+                        LInt(text) => {
+                            if text == "0" || text == "1" || text == "2" { return Ok(kir.K.KSpecial(f, int(text), l)) }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return Err(fail(l, "the axis of " + f + "() is written as 0, 1 or 2"))
+        }
+        if f == "len" {
+            if n != 1 { return Err(fail(l, "len() takes one tensor or shared array")) }
+            let at = self.array(args[0])?
+            return Ok(kir.K.KLen(at[0], l))
+        }
+        if f == "barrier" { return Err(fail(l, "barrier() is a statement of its own, not a value")) }
+        if f == "shared" { return Err(fail(l, "shared(n) makes a shared array: let tile: Shared<f32> = shared(256)")) }
+        if has(bitcasts(), f) {
+            if n != 1 { return Err(fail(l, f + "() takes one value")) }
+            var from = "f32"
+            var to = "i32"
+            if f == "f32_from_bits" { from = "i32"; to = "f32" }
+            if f == "f64_bits" { from = "f64"; to = "i64" }
+            if f == "f64_from_bits" { from = "i64"; to = "f64" }
+            let x = self.expr(args[0], from)?
+            if kir.ty_of(x) != from {
+                return Err(fail(l, f + "() needs " + kir.show(from) + ", found " + kir.show(kir.ty_of(x))))
+            }
+            return Ok(kir.K.KMath(f, [x], to, l))
+        }
+        if self.devs.has(f) { return self.dcall(self.devs[f], f, args, l) }
+        if has(casts(), f) {
+            if n != 1 { return Err(fail(l, f + "() takes one value")) }
+            let to = cast_to(f)
+            let x = self.expr(args[0], to)?
+            let t = kir.ty_of(x)
+            if t == "bool" { return Err(fail(l, f + "() needs a number, found bool")) }
+            if t == to { return Ok(x) }
+            return Ok(kir.K.KCast(to, [x], l))
+        }
+        if f == "fma" {
+            # fma(a, b, c) is a * b + c rounded once, as the GPU's fma.rn and C's fma do; written out, a * b + c is
+            # two roundings, because kernels never fuse on their own (decision 0016).
+            if n != 3 { return Err(fail(l, "fma() takes three values: fma(a, b, c) is a * b + c rounded once")) }
+            var hint_t = want
+            if !kir.is_float(want) { hint_t = "f64" }
+            let ab = self.pair(args[0], args[1], hint_t)?
+            let u = self.unify("fma()", ab[0], ab[1], l)?
+            let z = self.expr(args[2], kir.ty_of(u[0]))?
+            let v = self.unify("fma()", u[0], z, l)?
+            let t = kir.ty_of(v[0])
+            if !kir.is_float(t) {
+                return Err(fail(l, "fma() needs floats, found " + kir.show(t) + "; convert with f32(x) or float(x)"))
+            }
+            var y = u[1]
+            if kir.ty_of(y) != t { y = kir.K.KCast(t, [y], l) }
+            return Ok(kir.K.KMath(f, [v[0], y, v[1]], t, l))
+        }
+        if has(maths(), f) {
+            if f == "min" || f == "max" {
+                if n != 2 { return Err(fail(l, f + "() takes two values")) }
+                let both = self.pair(args[0], args[1], want)?
+                let u = self.unify(f + "()", both[0], both[1], l)?
+                let t = kir.ty_of(u[0])
+                if t == "bool" { return Err(fail(l, f + "() needs numbers, found bool")) }
+                return Ok(kir.K.KMath(f, u, t, l))
+            }
+            if f == "pow" {
+                # pow(x, y) as C's pow, with its special cases: std.gpu's pow_f32 or pow_f64 (decision 0021); integer
+                # arguments become f64, as for exp and log.
+                if n != 2 { return Err(fail(l, "pow() takes two values: pow(x, y) is x to the power y")) }
+                var hint_p = want
+                if !kir.is_float(want) { hint_p = "f64" }
+                let both = self.pair(args[0], args[1], hint_p)?
+                let u = self.unify("pow()", both[0], both[1], l)?
+                var t = kir.ty_of(u[0])
+                if t == "bool" { return Err(fail(l, "pow() needs numbers, found bool")) }
+                var xs = u
+                if t == "i32" { return Err(fail(l, "pow() needs floats, found i32; convert with f32(x) or float(x)")) }
+                if t == "i64" {
+                    xs = [kir.K.KCast("f64", [u[0]], l), kir.K.KCast("f64", [u[1]], l)]
+                    t = "f64"
+                }
+                return Ok(kir.K.KCall(kir.cname("nlsd_", maths_fn(f, t)), xs, t, l))
+            }
+            if n != 1 { return Err(fail(l, f + "() takes one value")) }
+            var hint_t = want
+            if f != "abs" && !kir.is_float(want) { hint_t = "f64" }
+            var x = self.expr(args[0], hint_t)?
+            var t = kir.ty_of(x)
+            if t == "bool" { return Err(fail(l, f + "() needs a number, found bool")) }
+            if f != "abs" && kir.is_int(t) {
+                if t == "i64" {
+                    x = kir.K.KCast("f64", [x], l)
+                    t = "f64"
+                } else {
+                    return Err(fail(l, f + "() needs a float, found i32; convert it with f32(x) or float(x)"))
+                }
+            }
+            if f == "exp" || f == "log" || f == "tanh" || f == "sin" || f == "cos" {
+                # std.gpu is added to every program with kernels (dumps.load_checked); until it is, the call is
+                # made by name and check.nls makes sure the function is there once it is loaded.
+                return Ok(kir.K.KCall(kir.cname("nlsd_", maths_fn(f, t)), [x], t, l))
+            }
+            return Ok(kir.K.KMath(f, [x], t, l))
+        }
+        return Err(fail(l, "a kernel cannot call " + f + "(): kernels call @device functions, " +
+                        strings.join(specials(), ", ") + ", len, barrier, the conversions, the bit casts, fma and " +
+                        strings.join(maths(), ", ")))
+    }
+
+    # A call of a @device function: the arguments checked against its parameters as a let would be.
+    fn dcall(var self, sig: kir.KSig, f: str, args: [ast.Expr], l: int) -> Result<kir.K, source.Diag> {
+        if args.len() != sig.ptypes.len() {
+            return Err(fail(l, sig.shown + "() takes " + str(sig.ptypes.len()) + " value" + plural(sig.ptypes.len()) +
+                            ", got " + str(args.len())))
+        }
+        var xs: [kir.K] = []
+        for i in 0..args.len() {
+            let want = sig.ptypes[i]
+            let x = self.expr(args[i], want)?
+            xs.push(self.coerce(x, want, "argument " + str(i + 1) + " of " + sig.shown + "()")?)
+        }
+        return Ok(kir.K.KCall(sig.name, xs, sig.ret, l))
+    }
+
+    fn block(var self, body: [ast.Stmt]) -> Result<[kir.KS], source.Diag> {
+        self.push()
+        var out: [kir.KS] = []
+        for s in body { out.push(self.stmt(s)?) }
+        self.pop()
+        return Ok(out)
+    }
+
+    fn stmt(var self, s: ast.Stmt) -> Result<kir.KS, source.Diag> {
+        match s {
+            Let(name, mutable, written, value, l) => {
+                if written.len() > 0 && is_shared_type(written[0]) { return self.shared(name, mutable, written[0], value, l) }
+                let fc = self.frag_call(value)?
+                if fc.len() > 0 {
+                    if written.len() > 0 { return Err(fail(l, "a fragment's type is not written: " + frag_example("frag_a"))) }
+                    if name == "_" { return Err(fail(l, "a kernel cannot drop a value with let _")) }
+                    let u = self.declare(name, fc[0].ty, mutable)
+                    return Ok(frag_stmt(fc[0], u, l))
+                }
+                var want = ""
+                if written.len() > 0 { want = self.ty(written[0], false)? }
+                var x = self.expr(value, want)?
+                if want != "" { x = self.coerce(x, want, "let " + name)? }
+                let t = kir.ty_of(x)
+                if name == "_" { return Err(fail(l, "a kernel cannot drop a value with let _")) }
+                let u = self.declare(name, t, mutable)
+                if varies(x, self.varying) { self.varying[u] = true }
+                return Ok(kir.KS.KLet(u, t, x, l))
+            }
+            Assign(target, op, value, l) => return self.assign(target, op, value, l)
+            If(c, a, b, l) => {
+                let cx = self.cond(c, "if")?
+                let split = varies(cx, self.varying)
+                if split { self.diverge.push("the if at line " + str(l) + ", whose condition" + differs()) }
+                let ta = self.block(a)?
+                let tb = self.block(b)?
+                if split { let _ = self.diverge.pop() }
+                return Ok(kir.KS.KIf(cx, ta, tb, l))
+            }
+            While(c, body, l) => {
+                # Checked again while that finds more locals that differ between threads, and with the loop itself
+                # counted as differing once a break or continue under such a condition can leave it early.
+                var early = false
+                var rounds = 0
+                let start = self.count
+                while true {
+                    let before = outer_varying(self.varying, start)
+                    let cx = self.cond(c, "while")?
+                    let split = varies(cx, self.varying) || early
+                    if split { self.diverge.push(loop_text("while", l, early)) }
+                    self.loop_base.push(self.diverge.len())
+                    self.loop_div.push(false)
+                    self.loops += 1
+                    let tb = self.block(body)?
+                    self.loops -= 1
+                    let _ = self.loop_base.pop()
+                    let left = self.loop_div.pop()
+                    if split { let _ = self.diverge.pop() }
+                    rounds += 1
+                    if (outer_varying(self.varying, start) == before && (early || !left)) || rounds > 8 {
+                        return Ok(kir.KS.KWhile(cx, tb, l))
+                    }
+                    if left { early = true }
+                }
+                return Err(fail(l, "unreachable"))
+            }
+            ForRange(name, lo, hi, body, l) => {
+                var early = false
+                var rounds = 0
+                let start = self.count
+                while true {
+                    let before = outer_varying(self.varying, start)
+                    let a = self.index(lo)?
+                    let b = self.index(hi)?
+                    let split = varies(a, self.varying) || varies(b, self.varying) || early
+                    if split { self.diverge.push(loop_text("for", l, early)) }
+                    self.push()
+                    let u = self.declare(name, "i64", false)
+                    if split { self.varying[u] = true }
+                    self.loop_base.push(self.diverge.len())
+                    self.loop_div.push(false)
+                    self.loops += 1
+                    let tb = self.block(body)?
+                    self.loops -= 1
+                    let _ = self.loop_base.pop()
+                    let left = self.loop_div.pop()
+                    self.pop()
+                    if split { let _ = self.diverge.pop() }
+                    rounds += 1
+                    if (outer_varying(self.varying, start) == before && (early || !left)) || rounds > 8 {
+                        return Ok(kir.KS.KFor(u, a, b, tb, l))
+                    }
+                    if left { early = true }
+                }
+                return Err(fail(l, "unreachable"))
+            }
+            ForEach(_, _, _, l) => return Err(fail(l, "kernels loop with for i in a..b"))
+            Return(v, l) => {
+                if self.diverge.len() > 0 && self.exited == "" {
+                    self.exited = "the return at line " + str(l) + " (under " + self.diverge[self.diverge.len() - 1] + ")"
+                }
+                if !self.device {
+                    if v.len() > 0 { return Err(fail(l, "a kernel returns nothing; it writes its results into tensors")) }
+                    return Ok(kir.KS.KReturn([], l))
+                }
+                if v.len() == 0 { return Err(fail(l, "this @device function returns " + kir.show(self.ret) + "; return a value")) }
+                let x = self.expr(v[0], self.ret)?
+                let y = self.coerce(x, self.ret, "the value returned")?
+                return Ok(kir.KS.KReturn([y], l))
+            }
+            Break(l) => {
+                if self.loops == 0 { return Err(fail(l, "break outside a loop")) }
+                self.left_loop()
+                return Ok(kir.KS.KBreak(l))
+            }
+            Continue(l) => {
+                if self.loops == 0 { return Err(fail(l, "continue outside a loop")) }
+                self.left_loop()
+                return Ok(kir.KS.KContinue(l))
+            }
+            ExprStmt(e, l) => {
+                match e {
+                    Call(f, args, _) => {
+                        if f == "frag_store" { return self.frag_store(args, l) }
+                        if f == "barrier" {
+                            if args.len() > 0 { return Err(fail(l, "barrier() takes nothing")) }
+                            if self.device { return Err(fail(l, "barrier() is used in kernels, not in @device functions")) }
+                            return Ok(kir.KS.KBarrier(l))
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = self.expr(e, "")?  # a call it cannot make says so first
+                return Err(fail(l, "this value is computed and thrown away"))
+            }
+            Match(_, _, l) => return Err(fail(l, "kernels have no match yet; use if"))
+        }
+    }
+
+    # let name: Shared<f32> = shared(count): one array per block, at the top of a kernel's body, with a count
+    # written as a number.
+    fn shared(var self, name: str, mutable: bool, t: ast.Type, value: ast.Expr, l: int) -> Result<kir.KS, source.Diag> {
+        if self.device { return Err(fail(l, "shared arrays are declared in kernels, not in @device functions")) }
+        if self.scopes.len() != 2 || self.loops > 0 {
+            return Err(fail(l, "a shared array is declared at the top of the kernel's body, not inside a block"))
+        }
+        if mutable { return Err(fail(l, "a shared array is declared with let: its elements change, the array does not")) }
+        var et = ""
+        match t {
+            TName(_, targs, _) => {
+                if targs.len() == 1 {
+                    match targs[0] {
+                        TName(d, a2, _) => {
+                            if a2.len() == 0 && kir.is_elem(d) { et = d }
+                            if a2.len() == 0 && d == "int" { et = "i64" }
+                            if a2.len() == 0 && d == "float" { et = "f64" }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if et == "" { return Err(fail(l, "a shared array holds " + elem_list() + ": Shared<f32>")) }
+        var count = -1
+        match value {
+            Call(f, args, _) => {
+                if f == "shared" && args.len() == 1 {
+                    match args[0] {
+                        Lit(v, _) => {
+                            match v {
+                                LInt(text) => count = int(text)
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if count < 0 { return Err(fail(l, "a shared array is made with shared(n), n a whole number written out: shared(256)")) }
+        if count == 0 { return Err(fail(l, "a shared array needs at least one element")) }
+        let size = kir.elem_bytes(et)
+        if count > max_shared_bytes() / size || self.shared_bytes + count * size > max_shared_bytes() {
+            return Err(fail(l, "shared arrays in one kernel hold at most " + str(max_shared_bytes()) + " bytes; " + name +
+                            " would bring it to " + str(self.shared_bytes + count * size)))
+        }
+        self.shared_bytes += count * size
+        if name == "_" { return Err(fail(l, "a shared array needs a name")) }
+        self.count += 1
+        let u = "$sh" + str(self.count) + "_" + name
+        let top = self.scopes.len() - 1
+        self.scopes[top][name] = Local { uniq: u, ty: "S:" + et, mutable: false }
+        return Ok(kir.KS.KShared(u, et, count, l))
+    }
+
+    # A break or continue: under a condition that differs between threads, the threads of a warp can leave the loop
+    # at different times.
+    fn left_loop(var self) {
+        let top = self.loop_base.len() - 1
+        if self.diverge.len() > self.loop_base[top] { self.loop_div[top] = true }
+    }
+
+    # A warp-wide operation is reached by the whole warp at once (decision 0030).
+    fn warp_ok(self, f: str, l: int) -> Result<int, source.Diag> {
+        if self.device { return Err(fail(l, f + "() is used in kernels, not in @device functions")) }
+        if self.diverge.len() > 0 {
+            return Err(fail(l, f + "() runs on a whole warp at once, so it cannot be inside " +
+                            self.diverge[self.diverge.len() - 1]))
+        }
+        if self.exited != "" {
+            return Err(fail(l, f + "() runs on a whole warp at once, but " + self.exited +
+                            " may have ended some of its threads"))
+        }
+        return Ok(0)
+    }
+
+    # A local holding a fragment of the kind given (FA:, FB: or FC), as [its unique name, its type].
+    fn frag_arg(self, e: ast.Expr, kind: str, what: str) -> Result<[str], source.Diag> {
+        match e {
+            Name(n, l) => {
+                let found = self.find(n)
+                if found.len() > 0 && found[0].ty.starts_with(kind) { return Ok([found[0].uniq, found[0].ty]) }
+                if found.len() > 0 {
+                    return Err(fail(l, what + " is " + frag_kind_text(kind) + ", found " + kir.show(found[0].ty)))
+                }
+                return Err(fail(l, "unknown name " + repr(n)))
+            }
+            _ => return Err(fail(ast.expr_line(e), what + " is " + frag_kind_text(kind) + ", held in a local"))
+        }
+    }
+
+    # The fragment a call of frag_a, frag_b, frag_bt, frag_zero or mma makes; [] when value is not such a call.
+    fn frag_call(var self, value: ast.Expr) -> Result<[FragCall], source.Diag> {
+        var none: [FragCall] = []
+        match value {
+            Call(f, args, l) => {
+                if !has(frag_fns(), f) { return Ok(none) }
+                let _ = self.warp_ok(f, l)?
+                var noargs: [kir.K] = []
+                if f == "frag_zero" {
+                    if args.len() != 0 { return Err(fail(l, "frag_zero() takes nothing")) }
+                    var nn: [str] = []
+                    return Ok([FragCall { op: "zero", ty: "FC", names: nn, args: noargs }])
+                }
+                if f == "mma" {
+                    if args.len() != 3 { return Err(fail(l, "mma() takes three fragments: mma(a, b, c) is a @ b + c")) }
+                    let a = self.frag_arg(args[0], "FA:", "the first argument of mma()")?
+                    let b = self.frag_arg(args[1], "FB:", "the second argument of mma()")?
+                    let c = self.frag_arg(args[2], "FC", "the third argument of mma()")?
+                    let ea = kir.elem(a[1])
+                    let eb = kir.elem(b[1])
+                    if kir.is_fp8(ea) != kir.is_fp8(eb) || (!kir.is_fp8(ea) && ea != eb) {
+                        return Err(fail(l, "mma() multiplies f16 by f16, bf16 by bf16, or FP8 by FP8 (f8e4m3 or " +
+                                        "f8e5m2, mixed or not), not " + ea + " by " + eb))
+                    }
+                    return Ok([FragCall { op: "mma", ty: "FC", names: [a[0], b[0], c[0]], args: noargs }])
+                }
+                if args.len() != 4 {
+                    return Err(fail(l, f + "() takes a shared array, a row, a column and the length of the array's " +
+                                    "rows: " + frag_example(f)))
+                }
+                let at = self.array(args[0])?
+                if !at[0].starts_with("$") {
+                    return Err(fail(l, f + "() loads from a shared array; copy the piece into one first"))
+                }
+                let e = at[1]
+                if !kir.is_narrow(e) { return Err(fail(l, f + "() loads f16, bf16, f8e4m3 or f8e5m2, not " + e)) }
+                if f == "frag_b" && kir.is_fp8(e) {
+                    return Err(fail(l, "frag_b() loads f16 or bf16; for FP8, keep b transposed (each column's values " +
+                                    "together) and load it with frag_bt()"))
+                }
+                var xs: [kir.K] = []
+                for i in 1..4 { xs.push(self.index(args[i])?) }
+                var op = "a"
+                var kind = "FA:"
+                if f == "frag_b" {
+                    op = "b"
+                    kind = "FB:"
+                }
+                if f == "frag_bt" {
+                    op = "bt"
+                    kind = "FB:"
+                }
+                return Ok([FragCall { op: op, ty: kind + e, names: [at[0]], args: xs }])
+            }
+            _ => return Ok(none)
+        }
+    }
+
+    # frag_store(c, acc, row, col, ld): the 16 x 8 accumulators into c, rounded to its element type.
+    fn frag_store(var self, args: [ast.Expr], l: int) -> Result<kir.KS, source.Diag> {
+        let _ = self.warp_ok("frag_store", l)?
+        if args.len() != 5 {
+            return Err(fail(l, "frag_store() takes an array, the accumulators, a row, a column and the length of the " +
+                            "array's rows: frag_store(c, acc, row, col, ld)"))
+        }
+        let at = self.array(args[0])?
+        if at[1] != "f32" && !kir.is_narrow(at[1]) {
+            return Err(fail(l, "frag_store() stores into f32, f16, bf16, f8e4m3 or f8e5m2, not " + at[1]))
+        }
+        let c = self.frag_arg(args[1], "FC", "the second argument of frag_store()")?
+        var xs: [kir.K] = []
+        for i in 2..5 { xs.push(self.index(args[i])?) }
+        return Ok(kir.KS.KFrag("store", ["", at[1], at[0], c[0]], xs, l))
+    }
+
+    fn cond(var self, c: ast.Expr, what: str) -> Result<kir.K, source.Diag> {
+        let x = self.expr(c, "bool")?
+        if kir.ty_of(x) != "bool" {
+            return Err(fail(kir.line_of(x), what + " needs a bool, found " + kir.show(kir.ty_of(x))))
+        }
+        return Ok(x)
+    }
+
+    fn assign(var self, target: ast.Expr, op: str, value: ast.Expr, l: int) -> Result<kir.KS, source.Diag> {
+        match target {
+            Name(n, nl) => {
+                let found = self.find(n)
+                if found.len() == 0 {
+                    if self.tensors.has(n) { return Err(fail(nl, "a tensor parameter cannot be assigned; write its elements: " + n + "[i] = v")) }
+                    return Err(fail(nl, "unknown name " + repr(n)))
+                }
+                let v = found[0]
+                if !v.mutable { return Err(fail(nl, "cannot assign to " + repr(n) + ": it is not a var")) }
+                let fc = self.frag_call(value)?
+                if fc.len() > 0 || kir.is_frag(v.ty) {
+                    if !kir.is_frag(v.ty) {
+                        return Err(fail(l, "cannot assign a matrix fragment to " + n + ", which holds " + kir.show(v.ty)))
+                    }
+                    if op != "=" { return Err(fail(l, "fragments have no " + op + "; add with mma(a, b, acc)")) }
+                    if fc.len() == 0 {
+                        return Err(fail(l, n + " is a matrix fragment: it is assigned from frag_a(), frag_b(), frag_bt(), " +
+                                        "frag_zero() or mma()"))
+                    }
+                    if fc[0].ty != v.ty {
+                        return Err(fail(l, "cannot assign " + kir.show(fc[0].ty) + " to " + n + ", which holds " +
+                                        kir.show(v.ty)))
+                    }
+                    return Ok(frag_stmt(fc[0], v.uniq, l))
+                }
+                let cur = kir.K.KVar(v.uniq, v.ty, nl)
+                let x = self.combined(cur, op, value, v.ty, "assigning " + n, l)?
+                if varies(x, self.varying) || self.diverge.len() > 0 || self.exited != "" { self.varying[v.uniq] = true }
+                return Ok(kir.KS.KSet(v.uniq, x, l))
+            }
+            Index(xs, il) => {
+                let at = self.array(xs[0])?
+                let i = self.index(xs[1])?
+                var et = at[1]
+                let cur = load(at, i, il)
+                if kir.is_narrow(et) { et = "f32" }
+                var shown = at[0]
+                match xs[0] {
+                    Name(n, _) => shown = n
+                    _ => {}
+                }
+                let x = self.combined(cur, op, value, et, "storing into " + shown, l)?
+                if kir.is_narrow(at[1]) {
+                    let code = kir.K.KCall(kir.cname("nlsd_", "std.gpu." + at[1] + "_enc"), [x], "i32", l)
+                    return Ok(kir.KS.KStore(at[0], i, code, l))
+                }
+                return Ok(kir.KS.KStore(at[0], i, x, l))
+            }
+            _ => return Err(fail(l, "a kernel assigns to a variable or a tensor element"))
+        }
+    }
+
+    # The value to store for target op= value: value itself for =, else cur op value.
+    fn combined(var self, cur: kir.K, op: str, value: ast.Expr, t: str, what: str, l: int) -> Result<kir.K, source.Diag> {
+        if op == "=" {
+            let x = self.expr(value, t)?
+            return self.coerce(x, t, what)
+        }
+        let bop = op.slice(0, op.len() - 1)
+        var y = self.expr(value, t)?
+        let yt = kir.ty_of(y)
+        if bop == "<<" || bop == ">>" || bop == ">>>" {
+            if !kir.is_int(t) || !kir.is_int(yt) { return Err(fail(l, op + " needs integers")) }
+            if yt != t { y = kir.K.KCast(t, [y], l) }
+            return Ok(kir.K.KBinary(bop, [cur, y], t, l))
+        }
+        y = self.coerce(y, t, what)?
+        if t == "bool" { return Err(fail(l, op + " needs numbers, found bool")) }
+        if (bop == "&" || bop == "|" || bop == "^") && !kir.is_int(t) { return Err(fail(l, op + " needs integers")) }
+        if bop == "%" && kir.is_float(t) { return Err(fail(l, "% on floats is not in kernels yet")) }
+        return Ok(kir.K.KBinary(bop, [cur, y], t, l))
+    }
+}
+
+fn frag_stmt(fc: FragCall, dest: str, l: int) -> kir.KS {
+    var ns = [dest, fc.ty]
+    for n in fc.names { ns.push(n) }
+    return kir.KS.KFrag(fc.op, ns, fc.args, l)
+}
+
+fn differs() -> str {
+    return (" can differ between the threads of a warp (it depends on thread_id, global_id, a tensor element or a " +
+            "value worked out from them)")
+}
+
+fn loop_text(what: str, l: int, early: bool) -> str {
+    if early {
+        return ("the " + what + " loop at line " + str(l) + ", which a break or continue lets threads leave at " +
+                "different times")
+    }
+    if what == "for" { return "the for loop at line " + str(l) + ", whose bounds" + differs() }
+    return "the while loop at line " + str(l) + ", whose condition" + differs()
+}
+
+fn plural(n: int) -> str {
+    if n == 1 { return "" }
+    return "s"
+}
+
+fn is_shared_type(t: ast.Type) -> bool {
+    match t {
+        TName(n, _, _) => return n == "Shared"
+        _ => return false
+    }
+}
+
+# Whether control cannot run past the end of these statements: they end in a return, or in an if whose two branches
+# both do.
+fn ends(ss: [kir.KS]) -> bool {
+    if ss.len() == 0 { return false }
+    match ss[ss.len() - 1] {
+        KReturn(_, _) => return true
+        KIf(_, a, b, _) => return ends(a) && ends(b)
+        _ => return false
+    }
+}
+
+fn conv(t: str) -> str {
+    if t == "i64" { return "int" }
+    if t == "f64" { return "float" }
+    return t
+}
+
+fn hint(from: str, to: str) -> str {
+    if from == "bool" || to == "bool" { return "" }
+    return "; convert it with " + conv(to) + "(x)"
+}
+
+# A @device function's signature: scalar parameters and a scalar result. cname is its name in PTX and C.
+pub fn signature(f: ast.Func, cname: str, shown: str) -> Result<kir.KSig, source.Diag> {
+    if f.tparams.len() > 0 { return Err(fail(f.line, "a @device function cannot be generic")) }
+    if shown == "main" { return Err(fail(f.line, "main cannot be a @device function")) }
+    if f.ret.len() == 0 { return Err(fail(f.line, "a @device function returns a value: fn " + shown + "(...) -> f32")) }
+    var devs: {str: kir.KSig} = {}
+    let k = new_kcheck(devs, "", true)
+    var ptypes: [str] = []
+    for p in f.params {
+        let t = k.ty(p.ty[0], false)?
+        ptypes.push(t)
+    }
+    let r = k.ty(f.ret[0], false)?
+    return Ok(kir.KSig { name: cname, shown: shown, ptypes: ptypes, ret: r, line: f.line })
+}
+
+# A @device function's body against its signature.
+pub fn check_device(f: ast.Func, sig: kir.KSig, devs: {str: kir.KSig}) -> Result<kir.KFunc, source.Diag> {
+    var k = new_kcheck(devs, sig.ret, true)
+    var params: [str] = []
+    var i = 0
+    for p in f.params {
+        if k.find(p.name).len() > 0 {
+            return Err(fail(f.line, "@device function " + sig.shown + " has two parameters named " + repr(p.name)))
+        }
+        params.push(k.declare(p.name, sig.ptypes[i], false))
+        i += 1
+    }
+    let body = k.block(f.body)?
+    if !ends(body) {
+        return Err(fail(f.line, "@device function " + sig.shown + " can reach its end without returning a value"))
+    }
+    return Ok(kir.KFunc { name: sig.name, shown: sig.shown, params: params, ptypes: sig.ptypes, body: body,
+                          line: f.line, ret: sig.ret, device: true, tensor_msgs: false })
+}
+
+# The kernel f as kir; cname is its name in PTX and C, and devs the program's @device functions by name.
+pub fn check(f: ast.Func, cname: str, shown: str, devs: {str: kir.KSig}) -> Result<kir.KFunc, source.Diag> {
+    if f.tparams.len() > 0 { return Err(fail(f.line, "a kernel cannot be generic")) }
+    if f.ret.len() > 0 { return Err(fail(f.line, "a kernel returns nothing; it writes its results into tensors")) }
+    if shown == "main" { return Err(fail(f.line, "main cannot be a kernel")) }
+    var k = new_kcheck(devs, "", false)
+    var params: [str] = []
+    var ptypes: [str] = []
+    for p in f.params {
+        let t = k.ty(p.ty[0], true)?
+        if k.tensors.has(p.name) || k.find(p.name).len() > 0 {
+            return Err(fail(f.line, "kernel " + shown + " has two parameters named " + repr(p.name)))
+        }
+        if kir.is_tensor(t) {
+            k.tensors[p.name] = t
+            params.push(p.name)
+        } else {
+            params.push(k.declare(p.name, t, false))
+        }
+        ptypes.push(t)
+    }
+    let body = k.block(f.body)?
+    return Ok(kir.KFunc { name: cname, shown: shown, params: params, ptypes: ptypes, body: body, line: f.line, ret: "",
+                          device: false, tensor_msgs: false })
+}

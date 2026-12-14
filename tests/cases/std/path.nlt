@@ -1,0 +1,35 @@
+# Moved from tests/std/test_path.py. Format: tests/runner/README.md.
+=== test_paths
+--- src
+import std.path
+fn main() {
+    print(path.join("a", "b"), path.join("a/", "/abs"), path.base("a/b/c.txt"), path.base("a/b/"), path.dir("a/b/c.txt"), path.dir("c.txt"), path.dir("/c"))
+    print(path.ext("x.tar.gz"), path.ext(".bashrc"), path.ext("README"), path.stem("dir/a.txt"), path.with_ext("a/b.txt", "md"), path.with_ext("a/b.txt", ""))
+    print(path.normalize("a/./b/../c//d/"), path.normalize("/../x/.."), path.normalize("../../a/.."), path.normalize(""), path.parts("/usr//lib/"))
+    print(path.relative("/a/b/c", "/a/d"), path.relative("a", "/b"), path.relative("x/y", "x/y"), path.join_all(["/", "usr", "bin"]))
+}
+--- out
+a/b /abs c.txt b a/b . /
+.gz   a a/b.md a/b
+a/c/d / ../.. . ["usr", "lib"]
+Some("../../d") None Some(".") /usr/bin
+=== test_path_edges
+--- src
+import std.path
+fn main() {
+    print(path.base("dír/fïle.tär"), path.ext("dír/fïle.tär"), path.stem("dír/fïle.tär"), path.dir("dír/fïle.tär"), path.with_ext("dír/fïle.tär", "gz"))
+    print(path.base(""), path.dir(""), path.base("/"), path.dir("a"), path.dir("a/"), path.dir("//a//b//"), path.base("//a//b//"))
+    print(path.join("a", ""), path.join("", "b"), path.join("", ""), path.join("/", "x"), path.join_all([]), path.join_all(["a", "/b", "c"]))
+    print(path.ext("a.b/c"), path.ext("a/b."), path.stem("a/b."), path.stem(".bashrc"), path.with_ext("a/.bashrc", "md"), path.with_ext("a/b/", ".txt"))
+    print(path.normalize("/"), path.normalize("//"), path.normalize("./"), path.normalize("a/../.."), path.normalize("/a/b/../../.."), path.normalize("a//b/./c/"))
+    print(path.relative("/a/b", "/a/b/c/d"), path.relative("a/b", "c"), path.relative("../x", "y"), path.relative("/", "/usr"), path.relative("/usr", "/"))
+    print(path.is_abs("/x"), path.is_abs("x"), path.is_abs(""), path.parts(""), path.parts("///"))
+}
+--- out
+fïle.tär .tär fïle dír dír/fïle.gz
+ . / . . //a b
+a b  /x  /b/c
+ . b .bashrc a/.bashrc.md a/b.txt
+/ / . .. / a/b/c
+Some("c/d") Some("../../c") None Some("usr") Some("..")
+true false false [] []

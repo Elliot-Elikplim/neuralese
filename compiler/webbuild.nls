@@ -1,0 +1,593 @@
+# The web build: a program with components -> a folder to serve (docs/decisions/0006-front-end-programs.md).
+# Ported from src/neuralese/compiler/web.py. The web generator (jsgen.nls) writes one JavaScript module that imports
+# React; this file bundles it with esbuild into one script, names the script by its hash, and writes an index.html
+# whose Content-Security-Policy allows only that script (decision 15): no inline script, no eval, nothing from another
+# origin.
+#
+# React, react-dom and esbuild come from npm. They are found in a node_modules folder next to the program or above
+# it, or in the folder NEURALESE_WEB_MODULES names. Nothing is downloaded by the compiler. The gzipped size it reports
+# comes from the gzip program at level 9, so it can differ by a few bytes from Python's zlib.
+
+import std.os
+import std.fs
+import std.json
+import std.strings
+import std.lists
+import std.crypto
+import std.base64
+import dumps
+import pkgsrc
+import pkgutil
+
+pub fn csp() -> str {
+    return ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; " +
+            "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'")
+}
+
+fn needed() -> [str] { return ["react", "react-dom", "esbuild"] }
+
+fn has_all(nm: str) -> bool {
+    for p in needed() {
+        if !fs.is_file(pkgutil.join(pkgutil.join(nm, p), "package.json")) { return false }
+    }
+    return true
+}
+
+# The node_modules folder that has React, react-dom and esbuild.
+pub fn find_modules(start: str) -> Result<str, str> {
+    match os.env("NEURALESE_WEB_MODULES") {
+        Some(e) => {
+            if e != "" {
+                if !has_all(e) { return Err("NEURALESE_WEB_MODULES (" + e + ") needs " + strings.join(needed(), ", ") + " in it") }
+                return Ok(e)
+            }
+        }
+        None => {}
+    }
+    var d = pkgutil.abspath(start)
+    while true {
+        let nm = pkgutil.join(d, "node_modules")
+        if has_all(nm) { return Ok(nm) }
+        let up = pkgutil.dirname(d)
+        if up == d { break }
+        d = up
+    }
+    return Err("the web build needs React and esbuild from npm: run `npm install react react-dom esbuild` in the " +
+               "program's folder, or set NEURALESE_WEB_MODULES to a node_modules folder that has them")
+}
+
+fn scratch() -> Result<str, str> {
+    let r = os.run("mktemp -d \"${TMPDIR:-/tmp}/nls-web-XXXXXXXX\" 2>&1")?
+    if r.code != 0 { return Err("could not make a temporary folder: " + pkgutil.strip(r.out)) }
+    return Ok(pkgutil.strip(r.out))
+}
+
+# One browser script from the module jsgen.nls wrote, with React inside it.
+pub fn bundle(js: str, modules: str, minify: bool) -> Result<str, str> { return bundle_in(js, modules, minify, "") }
+
+# The nearest tsconfig.json or jsconfig.json at or above dir, "" when there is none: its paths, such as shadcn/ui's
+# "@/*", tell esbuild where an extern component's module is.
+pub fn ts_config(dir: str) -> str {
+    var d = pkgutil.abspath(dir)
+    while true {
+        for n in ["tsconfig.json", "jsconfig.json"] {
+            let f = pkgutil.join(d, n)
+            if fs.is_file(f) { return f }
+        }
+        let up = pkgutil.dirname(d)
+        if up == d { break }
+        d = up
+    }
+    return ""
+}
+
+# bundle, with the program's folder as where the module's own imports (extern components, decision 0020) are found
+# from; "" keeps the folder that holds node_modules.
+pub fn bundle_in(js: str, modules: str, minify: bool, dir: str) -> Result<str, str> {
+    var exe = pkgutil.join(pkgutil.join(modules, ".bin"), "esbuild")
+    if !fs.exists(exe) {
+        let w = os.run("command -v esbuild")?
+        if w.code == 0 && pkgutil.strip(w.out) != "" { exe = pkgutil.strip(w.out) }
+    }
+    var mode = "\"development\""
+    if minify { mode = "\"production\"" }
+    var args: [str] = [
+        exe, "--bundle", "--format=iife", "--platform=browser", "--target=es2020",
+        "--external:fs",  # the runtime reads files only under Node.js
+        "--define:process.env.NODE_ENV=" + mode, "--sourcefile=app.js", "--log-level=error", "--charset=utf8"
+    ]
+    if minify { args.push("--minify") }
+    var cwd = pkgutil.dirname(modules)
+    if dir != "" {
+        cwd = dir
+        let tc = ts_config(dir)
+        if tc != "" { args.push("--tsconfig=" + tc) }
+        args.push("--jsx=automatic")
+    }
+    var quoted: [str] = []
+    for a in args { quoted.push(pkgsrc.quote(a)) }
+    let tmp = scratch()?
+    let input = pkgutil.join(tmp, "app.js")
+    let output = pkgutil.join(tmp, "out.js")
+    let errors = pkgutil.join(tmp, "err.txt")
+    let _ = fs.write(input, js)?
+    let r = os.run("cd " + pkgsrc.quote(cwd) + " && NODE_PATH=" + pkgsrc.quote(modules) + " " +
+                   strings.join(quoted, " ") + " < " + pkgsrc.quote(input) + " > " + pkgsrc.quote(output) + " 2> " +
+                   pkgsrc.quote(errors))?
+    var result: Result<str, str> = Err("")
+    if r.code != 0 {
+        var msg = ""
+        if fs.is_file(errors) { msg = fs.read(errors)? }
+        result = Err("esbuild failed:\n" + pkgutil.strip(msg))
+    } else {
+        result = fs.read(output)
+    }
+    let _ = os.run("rm -rf " + pkgsrc.quote(tmp))
+    return result
+}
+
+# Python's html.escape: & < > and both quotes.
+pub fn escape(s: str) -> str {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+pub fn page(title: str, script: str, integrity: str) -> str {
+    return ("<!doctype html>\n" +
+            "<html lang=\"en\">\n" +
+            "<head>\n" +
+            "<meta charset=\"utf-8\">\n" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"" + csp() + "\">\n" +
+            "<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">\n" +
+            "<title>" + escape(title) + "</title>\n" +
+            "<script defer src=\"" + script + "\" integrity=\"" + integrity + "\"></script>\n" +
+            "</head>\n" +
+            "<body>\n" +
+            "<div id=\"app\"></div>\n" +
+            "</body>\n" +
+            "</html>\n")
+}
+
+# The site's title and metadata, from the program's site block:
+#
+#   site {
+#       title = "Neuralese"
+#       description = "A compute stack for every GPU"
+#       url = "https://neuralese.dev"
+#       image = "/og.png"          # the picture for link previews, from public/
+#   }
+pub struct Meta { title: str, description: str, url: str, image: str, icon: str, lang: str, theme_color: str,
+                  connect: str, preload: str }
+
+fn page_keys() -> [str] {
+    return ["title", "description", "url", "image", "icon", "lang", "theme_color", "connect", "preload"]
+}
+
+# What a preloaded file is fetched as, from its extension; "" for a kind the page cannot preload.
+fn preload_kind(v: str) -> str {
+    if v.ends_with(".woff2") || v.ends_with(".woff") { return "font" }
+    for e in [".svg", ".png", ".jpg", ".jpeg", ".webp", ".avif"] {
+        if v.ends_with(e) { return "image" }
+    }
+    return ""
+}
+
+fn unquote(v: str, l: int) -> Result<str, str> {
+    if v.len() < 2 || !v.starts_with("\"") || !v.ends_with("\"") {
+        return Err("line " + str(l) + ": a site setting's value is a string in double quotes, like title = \"Home\"")
+    }
+    let inner = v.slice(1, v.len() - 1)
+    if inner.contains("\"") || inner.contains("\\") {
+        return Err("line " + str(l) + ": a site setting's value has no quotes or backslashes inside it")
+    }
+    return Ok(inner)
+}
+
+fn is_link(v: str) -> bool { return v.starts_with("/") || v.starts_with("https://") || v.starts_with("http://") }
+
+pub fn read_page(text: str, line: int) -> Result<Meta, str> {
+    var m = Meta { title: "", description: "", url: "", image: "", icon: "", lang: "en", theme_color: "", connect: "",
+                   preload: "" }
+    var seen: {str: bool} = {}
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = line + i
+        let t = pkgutil.strip(lines[i])
+        if t == "" || t.starts_with("#") { continue }
+        var eq = -1
+        match t.find("=") {
+            Some(k) => { eq = k }
+            None => {}
+        }
+        if eq < 0 { return Err("line " + str(l) + ": a site line is a setting, '=' and a string, like title = \"Home\"") }
+        let key = pkgutil.strip(t.slice(0, eq))
+        var raw = pkgutil.strip(t.slice(eq + 1, t.len()))
+        match raw.find("  #") {
+            Some(k) => { raw = pkgutil.strip(raw.slice(0, k)) }
+            None => {}
+        }
+        if !lists.contains(page_keys(), key) {
+            return Err("line " + str(l) + ": unknown site setting " + json.quote(key) + "; the settings are " +
+                       strings.join(page_keys(), ", "))
+        }
+        if seen.has(key) { return Err("line " + str(l) + ": " + key + " is set twice") }
+        seen[key] = true
+        let v = unquote(raw, l)?
+        if (key == "image" || key == "icon") && !is_link(v) {
+            return Err("line " + str(l) + ": " + key + " is a path from the site's root, like /og.png, or an https URL")
+        }
+        if key == "url" && !(v.starts_with("https://") || v.starts_with("http://")) {
+            return Err("line " + str(l) + ": url is the page's address, starting with https://")
+        }
+        if key == "connect" {
+            for o in v.split(" ") {
+                let w = pkgutil.strip(o)
+                if w == "" { continue }
+                let scheme = w.starts_with("https://") || w.starts_with("http://localhost") || w.starts_with("wss://")
+                if !scheme || w.contains(";") || w.contains("'") {
+                    return Err("line " + str(l) + ": connect lists origins the page may send requests to, like " +
+                               "https://api.example.com, separated by spaces")
+                }
+            }
+        }
+        if key == "preload" {
+            for o in v.split(" ") {
+                let w = pkgutil.strip(o)
+                if w == "" { continue }
+                if !w.starts_with("/") || w.starts_with("//") || preload_kind(w) == "" {
+                    return Err("line " + str(l) + ": preload lists the site's own fonts and images to fetch early, " +
+                               "like /fonts/serif.woff2, separated by spaces")
+                }
+            }
+        }
+        if key == "title" { m.title = v } else if key == "description" { m.description = v } else if key == "url" {
+            m.url = v
+        } else if key == "image" { m.image = v } else if key == "icon" { m.icon = v } else if key == "lang" {
+            m.lang = v
+        } else if key == "connect" {
+            m.connect = strings.join(pkgutil.strip(v).split(" "), " ")
+        } else if key == "preload" {
+            m.preload = v
+        } else {
+            m.theme_color = v
+        }
+    }
+    return Ok(m)
+}
+
+# An address for link previews, which need it whole: a path from the root joined to the page's url.
+fn absolute(m: Meta, v: str) -> str {
+    if v.starts_with("/") && m.url != "" {
+        var base = m.url
+        while base.ends_with("/") { base = base.slice(0, base.len() - 1) }
+        return base + v
+    }
+    return v
+}
+
+fn pick_type(v: str) -> str {
+    if v.ends_with(".woff2") { return "font/woff2" }
+    return "font/woff"
+}
+
+fn icon_type(v: str) -> str {
+    if v.ends_with(".svg") { return " type=\"image/svg+xml\"" }
+    if v.ends_with(".png") { return " type=\"image/png\"" }
+    return ""
+}
+
+# The <meta> and <link> lines the site block asks for, in the page's head before its title.
+pub fn head_meta(m: Meta, title: str) -> str {
+    var out: [str] = []
+    if m.description != "" { out.push("<meta name=\"description\" content=\"" + escape(m.description) + "\">") }
+    if m.theme_color != "" { out.push("<meta name=\"theme-color\" content=\"" + escape(m.theme_color) + "\">") }
+    if m.url != "" { out.push("<link rel=\"canonical\" href=\"" + escape(m.url) + "\">") }
+    if m.icon != "" { out.push("<link rel=\"icon\" href=\"" + escape(m.icon) + "\"" + icon_type(m.icon) + ">") }
+    for o in m.preload.split(" ") {
+        let w = pkgutil.strip(o)
+        if w == "" { continue }
+        if preload_kind(w) == "font" {
+            let t = pick_type(w)
+            out.push("<link rel=\"preload\" href=\"" + escape(w) + "\" as=\"font\" type=\"" + t + "\" crossorigin>")
+        } else {
+            out.push("<link rel=\"preload\" href=\"" + escape(w) + "\" as=\"image\">")
+        }
+    }
+    if m.description != "" || m.image != "" || m.url != "" {
+        out.push("<meta property=\"og:type\" content=\"website\">")
+        out.push("<meta property=\"og:title\" content=\"" + escape(title) + "\">")
+        if m.description != "" {
+            out.push("<meta property=\"og:description\" content=\"" + escape(m.description) + "\">")
+        }
+        if m.url != "" { out.push("<meta property=\"og:url\" content=\"" + escape(m.url) + "\">") }
+        if m.image != "" {
+            out.push("<meta property=\"og:image\" content=\"" + escape(absolute(m, m.image)) + "\">")
+            out.push("<meta name=\"twitter:card\" content=\"summary_large_image\">")
+        }
+    }
+    if out.len() == 0 { return "" }
+    return strings.join(out, "\n") + "\n"
+}
+
+# Copy public/ next to the program into the output folder as it is (images, fonts, favicon, robots.txt), as Vite and
+# Next.js do; a file that would replace the build's own is an error. Returns how many files it copied.
+fn copy_public(path: str, out_dir: str) -> Result<int, str> {
+    let pub_dir = pkgutil.join(pkgutil.dirname(pkgutil.abspath(path)), "public")
+    if !fs.is_dir(pub_dir) { return Ok(0) }
+    for name in fs.list(pub_dir)? {
+        if name == "index.html" || (name.starts_with("app.") && (name.ends_with(".js") || name.ends_with(".css"))) {
+            return Err("public/" + name + " would replace a file the web build writes; rename it")
+        }
+    }
+    let r = os.run("cp -R " + pkgsrc.quote(pub_dir) + "/. " + pkgsrc.quote(out_dir) + " 2>&1 && find " +
+                   pkgsrc.quote(pub_dir) + " -type f | wc -l")?
+    if r.code != 0 { return Err("cannot copy public/: " + pkgutil.strip(r.out)) }
+    var n = 0
+    for c in pkgutil.strip(r.out).chars() {
+        if ord(c) >= 48 && ord(c) <= 57 { n = n * 10 + ord(c) - 48 }
+    }
+    return Ok(n)
+}
+
+# sitemap.xml with every page (not the 404 page) and a robots.txt that points to it, when the site block gives the
+# site's url and public/ has no file of that name; the names of the files written.
+fn seo_files(meta: Meta, wp: dumps.WebPage, path: str, out_dir: str) -> Result<[str], str> {
+    var wrote: [str] = []
+    if meta.url == "" { return Ok(wrote) }
+    let pub_dir = pkgutil.join(pkgutil.dirname(pkgutil.abspath(path)), "public")
+    if !fs.is_file(pkgutil.join(pub_dir, "sitemap.xml")) {
+        var paths: [str] = []
+        if wp.routes.len() == 0 { paths.push("/") }
+        for r in wp.routes {
+            if r.path != "*" { paths.push(r.path) }
+        }
+        var lines: [str] = ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                            "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"]
+        for p in paths { lines.push("  <url><loc>" + escape(absolute(meta, p)) + "</loc></url>") }
+        lines.push("</urlset>")
+        let _ = fs.write(pkgutil.join(out_dir, "sitemap.xml"), strings.join(lines, "\n") + "\n")?
+        wrote.push("sitemap.xml")
+    }
+    if !fs.is_file(pkgutil.join(pub_dir, "robots.txt")) {
+        let _ = fs.write(pkgutil.join(out_dir, "robots.txt"), "User-agent: *\nAllow: /\n\nSitemap: " +
+                         absolute(meta, "/sitemap.xml") + "\n")?
+        wrote.push("robots.txt")
+    }
+    return Ok(wrote)
+}
+
+# The favicon in public/, when the site block names none.
+fn found_icon(path: str) -> str {
+    let pub_dir = pkgutil.join(pkgutil.dirname(pkgutil.abspath(path)), "public")
+    for n in ["favicon.svg", "favicon.ico", "favicon.png"] {
+        if fs.is_file(pkgutil.join(pub_dir, n)) { return "/" + n }
+    }
+    return ""
+}
+
+# The file name without its folder and last extension, as os.path.splitext(os.path.basename(path))[0].
+pub fn stem(path: str) -> str {
+    var cut = path.len()
+    while cut > 0 && path.slice(cut - 1, cut) != "/" { cut -= 1 }
+    let base = path.slice(cut, path.len())
+    var k = 0
+    while k < base.len() && base.slice(k, k + 1) == "." { k += 1 }
+    var i = base.len()
+    while i > k && base.slice(i - 1, i) != "." { i -= 1 }
+    if i > k { return base.slice(0, i - 1) }
+    return base
+}
+
+fn gzip_size(file: str) -> Result<int, str> {
+    let r = os.run("gzip -9 -n -c " + pkgsrc.quote(file) + " | wc -c")?
+    let n = pkgutil.strip(r.out)
+    if r.code != 0 || n == "" { return Err("could not run gzip to measure the script") }
+    var v = 0
+    for c in n.chars() { v = v * 10 + ord(c) - 48 }
+    return Ok(v)
+}
+
+# Compile, bundle and write out_dir/index.html and out_dir/app.<hash>.js. Prints what `nlsc web` prints when the
+# program does not compile, "error TAB build TAB message" when the build fails, and otherwise a JSON object with the
+# folder, the script's name and the file sizes.
+pub fn build(src: str, path: str, out_dir: str, title: str) -> str {
+    let wp = dumps.web_page(src, path)
+    let js = wp.js
+    if js.starts_with("error\t") || js.starts_with("unsupported\t") { return js }
+    match write_out(js, wp, path, out_dir, title) {
+        Ok(s) => return s
+        Err(e) => return "error\tbuild\t" + e
+    }
+}
+
+# The page's stylesheet: app.css for app.nls, next to the program, when there is one (decision 0020).
+pub fn entry_css(path: str) -> Option<str> {
+    let f = pkgutil.join(pkgutil.dirname(pkgutil.abspath(path)), stem(path) + ".css")
+    if fs.is_file(f) { return Some(f) }
+    return None
+}
+
+# Whether a stylesheet is a Tailwind entry: it imports tailwindcss.
+pub fn uses_tailwind(text: str) -> bool {
+    for q in ["\"", "'"] {
+        if text.contains("@import " + q + "tailwindcss" + q) || text.contains("@import " + q + "tailwindcss/") {
+            return true
+        }
+    }
+    return false
+}
+
+# Dark mode for Tailwind's dark: variant as the theme has it: the system setting unless the page root says
+# data-theme="light", or data-theme="dark" on the root or any element above.
+pub fn dark_variant() -> str {
+    return ("@custom-variant dark {\n" +
+            "  @media (prefers-color-scheme: dark) {\n" +
+            "    &:where(:root:not([data-theme=light]), :root:not([data-theme=light]) *) { @slot; }\n" +
+            "  }\n" +
+            "  &:where([data-theme=dark], [data-theme=dark] *) { @slot; }\n" +
+            "}\n")
+}
+
+# Run Tailwind on the entry stylesheet with the program's theme and dark mode added, scanning the generated module
+# for class names, so the sheet holds only the utilities the page uses.
+fn tailwind(entry: str, text: str, theme: str, js: str, modules: str) -> Result<str, str> {
+    var exe = pkgutil.join(pkgutil.join(modules, ".bin"), "tailwindcss")
+    if !fs.exists(exe) {
+        let w = os.run("command -v tailwindcss")?
+        if w.code != 0 || pkgutil.strip(w.out) == "" {
+            return Err(entry + " imports tailwindcss, and the web build needs Tailwind's command for it: run `npm " +
+                       "install tailwindcss @tailwindcss/cli` in the program's folder")
+        }
+        exe = pkgutil.strip(w.out)
+    }
+    let tmp = scratch()?
+    let module = pkgutil.join(tmp, "app.js")
+    let _ = fs.write(module, js)?
+    var add = "\n@source " + json.quote(module) + ";\n" + theme
+    if !text.contains("@custom-variant dark") { add = add + dark_variant() }
+    # The input sits next to the entry, so that its imports (tailwindcss among them) resolve from there.
+    let dir = pkgutil.dirname(entry)
+    let input = pkgutil.join(dir, "." + stem(entry) + "." + str(os.pid()) + ".nls-build.css")
+    let output = pkgutil.join(tmp, "out.css")
+    let errors = pkgutil.join(tmp, "err.txt")
+    let _ = fs.write(input, text + add)?
+    let r = os.run("cd " + pkgsrc.quote(dir) + " && NODE_PATH=" + pkgsrc.quote(modules) + " " + pkgsrc.quote(exe) + " -i " + pkgsrc.quote(input) + " -o " +
+                   pkgsrc.quote(output) + " --minify > " + pkgsrc.quote(errors) + " 2>&1")
+    let _ = fs.remove(input)
+    var result: Result<str, str> = Err("")
+    match r {
+        Err(e) => { result = Err(e) }
+        Ok(o) => {
+            if o.code != 0 || !fs.is_file(output) {
+                var msg = ""
+                if fs.is_file(errors) { msg = fs.read(errors)? }
+                result = Err("tailwindcss failed on " + entry + ":\n" + pkgutil.strip(msg))
+            } else {
+                result = fs.read(output)
+            }
+        }
+    }
+    let _ = os.run("rm -rf " + pkgsrc.quote(tmp))
+    return result
+}
+
+# The whole stylesheet: the entry (through Tailwind when it imports it), then the theme and the components' styles,
+# which come last so the theme's dark values hold over Tailwind's layers.
+fn page_css(path: str, wp: dumps.WebPage, modules: str) -> Result<str, str> {
+    match entry_css(path) {
+        None => return Ok(wp.css)
+        Some(entry) => {
+            let text = fs.read(entry)?
+            var base = text
+            if uses_tailwind(text) { base = tailwind(entry, text, wp.theme, wp.js, modules)? }
+            base = pkgutil.rstrip(base) + "\n"
+            return Ok(base + wp.css)
+        }
+    }
+}
+
+# index.html for a page: its title and metadata, the stylesheet link and the script.
+fn html_page(meta: Meta, title: str, script: str, integrity: str, css_link: str) -> str {
+    var doc = page(title, script, integrity).replace("<script defer src=", css_link + "<script defer src=")
+    doc = doc.replace("<title>", head_meta(meta, title) + "<title>")
+    if meta.lang != "en" { doc = doc.replace("<html lang=\"en\">", "<html lang=\"" + escape(meta.lang) + "\">") }
+    if meta.connect != "" { doc = doc.replace("connect-src 'self';", "connect-src 'self' " + escape(meta.connect) + ";") }
+    return doc
+}
+
+fn write_out(js: str, wp: dumps.WebPage, path: str, out_dir: str, title: str) -> Result<str, str> {
+    let modules = find_modules(pkgutil.dirname(pkgutil.abspath(path)))?
+    let sheet = page_css(path, wp, modules)?
+    let notes = wp.notes
+    # NEURALESE_WEB_DEV=1: React's development build, not minified, so its warnings show (the tests use it)
+    let dev = os.env("NEURALESE_WEB_DEV").unwrap_or("") == "1"
+    let code = bundle_in(js, modules, !dev, pkgutil.dirname(pkgutil.abspath(path)))?
+    let data = bytes(code)
+    let name = "app." + crypto.sha256(data).hex().slice(0, 12) + ".js"
+    let integrity = "sha384-" + base64.encode(crypto.sha384(data))
+    let mk = os.run("mkdir -p " + pkgsrc.quote(out_dir) + " 2>&1")?
+    if mk.code != 0 { return Err(pkgutil.strip(mk.out)) }
+    var css_name = ""
+    var css_link = ""
+    if sheet != "" {
+        let cd = bytes(sheet)
+        css_name = "app." + crypto.sha256(cd).hex().slice(0, 12) + ".css"
+        let sri = "sha384-" + base64.encode(crypto.sha384(cd))
+        css_link = "<link rel=\"stylesheet\" href=\"" + css_name + "\" integrity=\"" + sri + "\">\n"
+    }
+    for old in fs.list(out_dir)? {  # scripts and stylesheets from earlier builds
+        if old.starts_with("app.") && (old.ends_with(".js") || old.ends_with(".css")) && old != name && old != css_name {
+            let _ = fs.remove(pkgutil.join(out_dir, old))?
+        }
+    }
+    let script = pkgutil.join(out_dir, name)
+    let _ = fs.write(script, code)?
+    if css_name != "" { let _ = fs.write(pkgutil.join(out_dir, css_name), sheet)? }
+    var meta = Meta { title: "", description: "", url: "", image: "", icon: "", lang: "en", theme_color: "", connect: "",
+                      preload: "" }
+    if wp.page_line > 0 {
+        match read_page(wp.page, wp.page_line) {
+            Ok(m) => { meta = m }
+            Err(e) => return Err(stem(path) + ".nls " + e)
+        }
+    }
+    if meta.icon == "" { meta.icon = found_icon(path) }
+    let copied = copy_public(path, out_dir)?
+    var t = title
+    if t == "" { t = meta.title }
+    if t == "" { t = stem(path) }
+    var doc = ""
+    var pages: [json.Json] = []
+    if wp.routes.len() == 0 {
+        doc = html_page(meta, t, name, integrity, css_link)
+        let _ = fs.write(pkgutil.join(out_dir, "index.html"), doc)?
+    } else {
+        # One page for each path, each loading the one script, so that every address works when loaded on its own
+        # (as Vercel and any static host serve folders); the script then shows the page for the path.
+        let abs_link = css_link.replace("href=\"" + css_name, "href=\"/" + css_name)
+        for r in wp.routes {
+            var pt = r.title
+            if pt == "" { pt = t }
+            var m = meta
+            var file = pkgutil.join(out_dir, "404.html")
+            if r.path == "*" {
+                m.url = ""
+            } else {
+                if m.url != "" { m.url = absolute(m, r.path) }
+                var dir = out_dir
+                if r.path != "/" { dir = pkgutil.join(out_dir, r.path.slice(1, r.path.len())) }
+                let md = os.run("mkdir -p " + pkgsrc.quote(dir) + " 2>&1")?
+                if md.code != 0 { return Err(pkgutil.strip(md.out)) }
+                file = pkgutil.join(dir, "index.html")
+            }
+            # the site's own title, for the pages without one of their own when the script moves between pages
+            let app_name = "<meta name=\"application-name\" content=\"" + escape(t) + "\">\n"
+            let d = html_page(m, pt, "/" + name, integrity, abs_link).replace("<title>", app_name + "<title>")
+            if r.path == "/" { doc = d }
+            let _ = fs.write(file, d)?
+            pages.push(json.Json.Str(r.path))
+        }
+    }
+    let wrote = seo_files(meta, wp, path, out_dir)?
+    var o: {str: json.Json} = {}
+    o["dir"] = json.Json.Str(out_dir)
+    if wrote.len() > 0 {
+        var ws: [json.Json] = []
+        for w in wrote { ws.push(json.Json.Str(w)) }
+        o["seo"] = json.Json.Arr(ws)
+    }
+    o["script"] = json.Json.Str(name)
+    o["script_bytes"] = json.Json.Int(data.len())
+    o["script_gzip"] = json.Json.Int(gzip_size(script)?)
+    o["html_bytes"] = json.Json.Int(bytes(doc).len())
+    if copied > 0 { o["public_files"] = json.Json.Int(copied) }
+    if pages.len() > 0 { o["pages"] = json.Json.Arr(pages) }
+    if css_name != "" {
+        o["style"] = json.Json.Str(css_name)
+        o["style_bytes"] = json.Json.Int(bytes(sheet).len())
+        var ns: [json.Json] = []
+        for n in notes { ns.push(json.Json.Str(n)) }
+        o["notes"] = json.Json.Arr(ns)
+    }
+    return Ok(json.stringify(json.Json.Obj(o)))
+}

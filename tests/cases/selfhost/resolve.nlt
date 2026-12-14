@@ -1,0 +1,507 @@
+# Moved from tests/selfhost/test_resolve.py. Each expected output is the Python compiler's (tests/selfhost/dump.py).
+=== test_resolved_matches[files0]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+import geometry as g
+fn take(p: geometry.Point, ps: [geometry.Point], f: fn(geometry.Point) -> int, m: {str: geometry.Point}) -> Option<geometry.Point> {
+    return None
+}
+fn main() {
+    let p = geometry.Point { x: 1, y: 2 }
+    let f = geometry.area
+    let s = geometry.Shape.Circle(1.0)
+    let t = g.Shape.Rect(p, g.origin())
+    print(geometry.area(p), f(p), p.sum(), g.nls_os_pid())
+    let m = {"a": geometry.area(p), "b": g.area(p)}
+    match s {
+        Circle(r) => print(r)
+        Rect(a, b) => print(a.x)
+    }
+}
+--- out
+(Program 1 [(Struct 10000001 "geometry.Point" [<"x" (TName 10000001 "int" []) 10000001> <"y" (TName 10000001 "int" []) 10000001>] [] true {} [] {}) (Struct 10000002 "geometry.Hidden" [<"v" (TName 10000002 "int" []) 10000002>] [] false {} [] {})] [(Func 3 "take" [<"p" (TName 3 "geometry.Point" [])> <"ps" (TList 3 (TName 3 "geometry.Point" []))> <"f" (TFn 3 [(TName 3 "geometry.Point" [])] (TName 3 "int" []))> <"m" (TMap 3 (TName 3 "str" []) (TName 3 "geometry.Point" []))>] (TName 3 "Option" [(TName 3 "geometry.Point" [])]) [(Return 4 (Name 4 "None"))] nil nil [] [] false false {} {} nil "") (Func 6 "main" [] nil [(Let 7 "p" false nil (StructLit 7 "geometry.Point" [<"x" (Lit 7 1 "int")> <"y" (Lit 7 2 "int")>])) (Let 8 "f" false nil (Name 8 "geometry.area")) (Let 9 "s" false nil (Method 9 (Name 9 "geometry.Shape") "Circle" [(Lit 9 1.0 "float")])) (Let 10 "t" false nil (Method 10 (Name 10 "geometry.Shape") "Rect" [(Name 10 "p") (Call 10 "geometry.origin" [])])) (ExprStmt 11 (Call 11 "print" [(Call 11 "geometry.area" [(Name 11 "p")]) (Call 11 "f" [(Name 11 "p")]) (Method 11 (Name 11 "p") "sum" []) (Call 11 "nls_os_pid" [])])) (Let 12 "m" false nil (MapLit 12 [<(Lit 12 "a" "str") (Call 12 "geometry.area" [(Name 12 "p")])> <(Lit 12 "b" "str") (Call 12 "geometry.area" [(Name 12 "p")])>])) (Match 13 (Name 13 "s") [<(PVariant 14 "Circle" ["r"]) [(ExprStmt 14 (Call 14 "print" [(Name 14 "r")]))]> <(PVariant 15 "Rect" ["a" "b"]) [(ExprStmt 15 (Call 15 "print" [(Field 15 (Name 15 "a") "x")]))]>])] nil nil [] [] false false {} {} nil "") (Func 10000004 "geometry.area" [<"p" (TName 10000004 "geometry.Point" [])>] (TName 10000004 "int" []) [(Return 10000004 (Binary 10000004 "*" (Call 10000004 "geometry.helper" [(Name 10000004 "p")]) (Lit 10000004 2 "int")))] nil nil [] [] true false {} {} nil "geometry") (Func 10000005 "geometry.helper" [<"p" (TName 10000005 "geometry.Point" [])>] (TName 10000005 "int" []) [(Let 10000005 "q" false nil (StructLit 10000005 "geometry.Point" [<"x" (Field 10000005 (Name 10000005 "p") "x")> <"y" (Field 10000005 (Name 10000005 "p") "y")>])) (Return 10000005 (Binary 10000005 "*" (Field 10000005 (Name 10000005 "q") "x") (Field 10000005 (Name 10000005 "q") "y")))] nil nil [] [] false false {} {} nil "geometry") (Func 10000006 "geometry.origin" [] (TName 10000006 "geometry.Point" []) [(Return 10000006 (StructLit 10000006 "geometry.Point" [<"x" (Lit 10000006 0 "int")> <"y" (Lit 10000006 0 "int")>]))] nil nil [] [] true false {} {} nil "geometry") (Func 10000007 "nls_os_pid" [] (TName 10000007 "int" []) [] nil nil [] [] true true {} {} nil "geometry")] [(Enum 10000003 "geometry.Shape" [<"Circle" [(TName 10000003 "float" [])] 10000003> <"Rect" [(TName 10000003 "geometry.Point" []) (TName 10000003 "geometry.Point" [])] 10000003>] [] true {} [] {})] [(Func 10000008 "sum" [] (TName 10000008 "int" []) [(Return 10000008 (Binary 10000008 "+" (Field 10000008 (Name 10000008 "self") "x") (Field 10000008 (Name 10000008 "self") "y")))] "let" "geometry.Point" [] [] true false {} {} nil "geometry")] [] [] [] [])
+=== test_resolved_matches[files1]
+--- file util/text.nls
+import helper
+import common
+pub fn shout(s: str) -> str { return helper.up(s) + common.bang() }
+--- file util/helper.nls
+pub fn up(s: str) -> str { return s.upper() }
+--- file common.nls
+pub fn bang() -> str { return "!" }
+--- src nlsc=resolved at=$WORK/main.nls
+import util.text as t
+import common
+fn main() { print(t.shout("hi"), common.bang()) }
+--- out
+(Program 1 [] [(Func 3 "main" [] nil [(ExprStmt 3 (Call 3 "print" [(Call 3 "util.text.shout" [(Lit 3 "hi" "str")]) (Call 3 "common.bang" [])]))] nil nil [] [] false false {} {} nil "") (Func 10000003 "util.text.shout" [<"s" (TName 10000003 "str" [])>] (TName 10000003 "str" []) [(Return 10000003 (Binary 10000003 "+" (Call 10000003 "helper.up" [(Name 10000003 "s")]) (Call 10000003 "common.bang" [])))] nil nil [] [] true false {} {} nil "util.text") (Func 20000001 "common.bang" [] (TName 20000001 "str" []) [(Return 20000001 (Lit 20000001 "!" "str"))] nil nil [] [] true false {} {} nil "common") (Func 30000001 "helper.up" [<"s" (TName 30000001 "str" [])>] (TName 30000001 "str" []) [(Return 30000001 (Method 30000001 (Name 30000001 "s") "upper" []))] nil nil [] [] true false {} {} nil "helper")] [] [] [] [] [] [])
+=== test_resolved_matches[files2]
+--- file words.nls
+import std.strings
+pub fn both(a: str, b: str) -> str { return strings.join([a, b], " ") }
+--- src nlsc=resolved at=$WORK/main.nls
+import std.strings
+import words
+fn main() { print(strings.repeat(words.both("a", "b"), 2)) }
+--- out
+(Program 1 [] [(Func 3 "main" [] nil [(ExprStmt 3 (Call 3 "print" [(Call 3 "std.strings.repeat" [(Call 3 "words.both" [(Lit 3 "a" "str") (Lit 3 "b" "str")]) (Lit 3 2 "int")])]))] nil nil [] [] false false {} {} nil "") (Func 10000005 "nls_str_join" [<"parts" (TList 10000005 (TName 10000005 "str" []))> <"sep" (TName 10000005 "str" [])>] (TName 10000005 "str" []) [] nil nil [] [] false true {} {} nil "std.strings") (Func 10000008 "std.strings.join" [<"parts" (TList 10000008 (TName 10000008 "str" []))> <"sep" (TName 10000008 "str" [])>] (TName 10000008 "str" []) [(Return 10000008 (Call 10000008 "nls_str_join" [(Name 10000008 "parts") (Name 10000008 "sep")]))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000010 "std.strings.repeat" [<"s" (TName 10000010 "str" [])> <"n" (TName 10000010 "int" [])>] (TName 10000010 "str" []) [(Let 10000011 "parts" true (TList 10000011 (TName 10000011 "str" [])) (ListLit 10000011 [])) (ForRange 10000012 "i" (Lit 10000012 0 "int") (Name 10000012 "n") [(ExprStmt 10000012 (Method 10000012 (Name 10000012 "parts") "push" [(Name 10000012 "s")]))]) (Return 10000013 (Call 10000013 "nls_str_join" [(Name 10000013 "parts") (Lit 10000013 "" "str")]))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000016 "std.strings.pad_left" [<"s" (TName 10000016 "str" [])> <"width" (TName 10000016 "int" [])> <"fill" (TName 10000016 "str" [])>] (TName 10000016 "str" []) [(Let 10000017 "n" false nil (Method 10000017 (Method 10000017 (Name 10000017 "s") "chars" []) "len" [])) (If 10000018 (Binary 10000018 ">=" (Name 10000018 "n") (Name 10000018 "width")) [(Return 10000018 (Name 10000018 "s"))] []) (Return 10000019 (Binary 10000019 "+" (Call 10000019 "std.strings.repeat" [(Name 10000019 "fill") (Binary 10000019 "-" (Name 10000019 "width") (Name 10000019 "n"))]) (Name 10000019 "s")))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000022 "std.strings.pad_right" [<"s" (TName 10000022 "str" [])> <"width" (TName 10000022 "int" [])> <"fill" (TName 10000022 "str" [])>] (TName 10000022 "str" []) [(Let 10000023 "n" false nil (Method 10000023 (Method 10000023 (Name 10000023 "s") "chars" []) "len" [])) (If 10000024 (Binary 10000024 ">=" (Name 10000024 "n") (Name 10000024 "width")) [(Return 10000024 (Name 10000024 "s"))] []) (Return 10000025 (Binary 10000025 "+" (Name 10000025 "s") (Call 10000025 "std.strings.repeat" [(Name 10000025 "fill") (Binary 10000025 "-" (Name 10000025 "width") (Name 10000025 "n"))])))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000028 "std.strings.reverse" [<"s" (TName 10000028 "str" [])>] (TName 10000028 "str" []) [(Let 10000029 "cs" false nil (Method 10000029 (Name 10000029 "s") "chars" [])) (Let 10000030 "out" true (TList 10000030 (TName 10000030 "str" [])) (ListLit 10000030 [])) (Let 10000031 "i" true nil (Binary 10000031 "-" (Method 10000031 (Name 10000031 "cs") "len" []) (Lit 10000031 1 "int"))) (While 10000032 (Binary 10000032 ">=" (Name 10000032 "i") (Lit 10000032 0 "int")) [(ExprStmt 10000033 (Method 10000033 (Name 10000033 "out") "push" [(Index 10000033 (Name 10000033 "cs") (Name 10000033 "i"))])) (Assign 10000034 (Name 10000034 "i") "-=" (Lit 10000034 1 "int"))]) (Return 10000036 (Call 10000036 "nls_str_join" [(Name 10000036 "out") (Lit 10000036 "" "str")]))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000039 "std.strings.is_digit" [<"c" (TName 10000039 "str" [])>] (TName 10000039 "bool" []) [(Return 10000040 (Binary 10000040 "&&" (Binary 10000040 "&&" (Binary 10000040 "==" (Method 10000040 (Name 10000040 "c") "len" []) (Lit 10000040 1 "int")) (Binary 10000040 ">=" (Call 10000040 "ord" [(Name 10000040 "c")]) (Lit 10000040 48 "int"))) (Binary 10000040 "<=" (Call 10000040 "ord" [(Name 10000040 "c")]) (Lit 10000040 57 "int"))))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000044 "std.strings.parse_int" [<"s" (TName 10000044 "str" [])>] (TName 10000044 "Option" [(TName 10000044 "int" [])]) [(Let 10000045 "t" false nil (Method 10000045 (Name 10000045 "s") "trim" [])) (Let 10000046 "start" true nil (Lit 10000046 0 "int")) (If 10000047 (Binary 10000047 "||" (Method 10000047 (Name 10000047 "t") "starts_with" [(Lit 10000047 "-" "str")]) (Method 10000047 (Name 10000047 "t") "starts_with" [(Lit 10000047 "+" "str")])) [(Assign 10000047 (Name 10000047 "start") "=" (Lit 10000047 1 "int"))] []) (If 10000048 (Binary 10000048 "==" (Name 10000048 "start") (Method 10000048 (Name 10000048 "t") "len" [])) [(Return 10000048 (Name 10000048 "None"))] []) (Let 10000049 "cs" false nil (Method 10000049 (Name 10000049 "t") "chars" [])) (ForRange 10000050 "i" (Name 10000050 "start") (Method 10000050 (Name 10000050 "cs") "len" []) [(If 10000051 (Unary 10000051 "!" (Call 10000051 "std.strings.is_digit" [(Index 10000051 (Name 10000051 "cs") (Name 10000051 "i"))])) [(Return 10000051 (Name 10000051 "None"))] [])]) (Let 10000054 "digits" true nil (Method 10000054 (Name 10000054 "t") "slice" [(Name 10000054 "start") (Method 10000054 (Name 10000054 "t") "len" [])])) (While 10000055 (Binary 10000055 "&&" (Binary 10000055 ">" (Method 10000055 (Name 10000055 "digits") "len" []) (Lit 10000055 1 "int")) (Method 10000055 (Name 10000055 "digits") "starts_with" [(Lit 10000055 "0" "str")])) [(Assign 10000055 (Name 10000055 "digits") "=" (Method 10000055 (Name 10000055 "digits") "slice" [(Lit 10000055 1 "int") (Method 10000055 (Name 10000055 "digits") "len" [])]))]) (Let 10000056 "limit" true nil (Lit 10000056 "9223372036854775807" "str")) (If 10000057 (Method 10000057 (Name 10000057 "t") "starts_with" [(Lit 10000057 "-" "str")]) [(Assign 10000057 (Name 10000057 "limit") "=" (Lit 10000057 "9223372036854775808" "str"))] []) (If 10000058 (Binary 10000058 "||" (Binary 10000058 ">" (Method 10000058 (Name 10000058 "digits") "len" []) (Method 10000058 (Name 10000058 "limit") "len" [])) (Binary 10000058 "&&" (Binary 10000058 "==" (Method 10000058 (Name 10000058 "digits") "len" []) (Method 10000058 (Name 10000058 "limit") "len" [])) (Binary 10000058 ">" (Name 10000058 "digits") (Name 10000058 "limit")))) [(Return 10000058 (Name 10000058 "None"))] []) (If 10000059 (Binary 10000059 "&&" (Method 10000059 (Name 10000059 "t") "starts_with" [(Lit 10000059 "-" "str")]) (Binary 10000059 "==" (Name 10000059 "digits") (Name 10000059 "limit"))) [(Return 10000059 (Call 10000059 "Some" [(Binary 10000059 "-" (Lit 10000059 -9223372036854775807 "int") (Lit 10000059 1 "int"))]))] []) (Return 10000060 (Call 10000060 "Some" [(Call 10000060 "int" [(Name 10000060 "t")])]))] nil nil [] [] true false {} {} nil "std.strings") (Func 10000064 "std.strings.words" [<"s" (TName 10000064 "str" [])>] (TList 10000064 (TName 10000064 "str" [])) [(Let 10000065 "out" true (TList 10000065 (TName 10000065 "str" [])) (ListLit 10000065 [])) (Let 10000066 "cur" true nil (Lit 10000066 "" "str")) (ForEach 10000067 "c" (Method 10000067 (Name 10000067 "s") "chars" []) [(If 10000068 (Binary 10000068 "||" (Binary 10000068 "||" (Binary 10000068 "||" (Binary 10000068 "==" (Name 10000068 "c") (Lit 10000068 " " "str")) (Binary 10000068 "==" (Name 10000068 "c") (Lit 10000068 "\t" "str"))) (Binary 10000068 "==" (Name 10000068 "c") (Lit 10000068 "\n" "str"))) (Binary 10000068 "==" (Name 10000068 "c") (Lit 10000068 "\r" "str"))) [(If 10000069 (Binary 10000069 ">" (Method 10000069 (Name 10000069 "cur") "len" []) (Lit 10000069 0 "int")) [(ExprStmt 10000069 (Method 10000069 (Name 10000069 "out") "push" [(Name 10000069 "cur")]))] []) (Assign 10000070 (Name 10000070 "cur") "=" (Lit 10000070 "" "str"))] [(Assign 10000072 (Name 10000072 "cur") "+=" (Name 10000072 "c"))])]) (If 10000075 (Binary 10000075 ">" (Method 10000075 (Name 10000075 "cur") "len" []) (Lit 10000075 0 "int")) [(ExprStmt 10000075 (Method 10000075 (Name 10000075 "out") "push" [(Name 10000075 "cur")]))] []) (Return 10000076 (Name 10000076 "out"))] nil nil [] [] true false {} {} nil "std.strings") (Func 20000002 "words.both" [<"a" (TName 20000002 "str" [])> <"b" (TName 20000002 "str" [])>] (TName 20000002 "str" []) [(Return 20000002 (Call 20000002 "std.strings.join" [(ListLit 20000002 [(Name 20000002 "a") (Name 20000002 "b")]) (Lit 20000002 " " "str")]))] nil nil [] [] true false {} {} nil "words")] [] [] [] [] [] [])
+=== test_resolved_matches[files3]
+--- file shapes.nls
+pub trait Area { fn area(self) -> int }
+trait Secret { fn s(self) -> int }
+pub struct Sq { side: int }
+impl Area for Sq { fn area(self) -> int { return self.side * self.side } }
+pub trait Big: Area { fn big(self) -> bool { return self.area() > 100 } }
+--- src nlsc=resolved at=$WORK/main.nls
+import shapes
+struct Box { w: int }
+trait Show: shapes.Area { fn show(self) -> str }
+impl shapes.Area for Box { fn area(self) -> int { return self.w } }
+impl Show for int { fn show(self) -> str { return str(self) } }
+fn total<T: shapes.Area + Show, U: shapes.Big>(xs: [T]) -> int { return 0 }
+fn main() { print(shapes.Sq { side: 2 }.area()) }
+--- out
+(Program 1 [(Struct 2 "Box" [<"w" (TName 2 "int" []) 2>] [] false {} [] {}) (Struct 10000003 "shapes.Sq" [<"side" (TName 10000003 "int" []) 10000003>] [] true {} [] {})] [(Func 6 "total" [<"xs" (TList 6 (TName 6 "T" []))>] (TName 6 "int" []) [(Return 6 (Lit 6 0 "int"))] nil nil ["T" "U"] [] false false {"T" ["shapes.Area" "Show"] "U" ["shapes.Big"]} {} nil "") (Func 7 "main" [] nil [(ExprStmt 7 (Call 7 "print" [(Method 7 (StructLit 7 "shapes.Sq" [<"side" (Lit 7 2 "int")>]) "area" [])]))] nil nil [] [] false false {} {} nil "")] [] [] [] [(Trait 3 "Show" [(Func 3 "show" [] (TName 3 "str" []) nil "let" nil [] [] true false {} {} "Show" "")] false ["shapes.Area"]) (Trait 10000001 "shapes.Area" [(Func 10000001 "area" [] (TName 10000001 "int" []) nil "let" nil [] [] true false {} {} "shapes.Area" "shapes")] true []) (Trait 10000002 "shapes.Secret" [(Func 10000002 "s" [] (TName 10000002 "int" []) nil "let" nil [] [] true false {} {} "shapes.Secret" "shapes")] false []) (Trait 10000005 "shapes.Big" [(Func 10000005 "big" [] (TName 10000005 "bool" []) [(Return 10000005 (Binary 10000005 ">" (Method 10000005 (Name 10000005 "self") "area" []) (Lit 10000005 100 "int")))] "let" nil [] [] true false {} {} "shapes.Big" "shapes")] true ["shapes.Area"])] [(TraitImpl 4 "shapes.Area" "Box" [] {} [(Func 4 "area" [] (TName 4 "int" []) [(Return 4 (Field 4 (Name 4 "self") "w"))] "let" "Box" [] [] true false {} {} "shapes.Area" "")]) (TraitImpl 5 "Show" "int" [] {} [(Func 5 "show" [] (TName 5 "str" []) [(Return 5 (Call 5 "str" [(Name 5 "self")]))] "let" "int" [] [] true false {} {} "Show" "")]) (TraitImpl 10000004 "shapes.Area" "shapes.Sq" [] {} [(Func 10000004 "area" [] (TName 10000004 "int" []) [(Return 10000004 (Binary 10000004 "*" (Field 10000004 (Name 10000004 "self") "side") (Field 10000004 (Name 10000004 "self") "side")))] "let" "shapes.Sq" [] [] true false {} {} "shapes.Area" "shapes")])] [])
+=== test_resolved_matches[files4]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+struct T { v: int }
+fn area(x: int) -> int { return x }
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let f = fn(geometry) => geometry.x
+    let g = fn(x: int) -> int { let geometry = x; return geometry }
+    print(area(1), id(T { v: 1 }).v)
+}
+fn shadow() { let area = 3; print(area) }
+--- out
+(Program 1 [(Struct 2 "T" [<"v" (TName 2 "int" []) 2>] [] false {} [] {}) (Struct 10000001 "geometry.Point" [<"x" (TName 10000001 "int" []) 10000001> <"y" (TName 10000001 "int" []) 10000001>] [] true {} [] {}) (Struct 10000002 "geometry.Hidden" [<"v" (TName 10000002 "int" []) 10000002>] [] false {} [] {})] [(Func 3 "area" [<"x" (TName 3 "int" [])>] (TName 3 "int" []) [(Return 3 (Name 3 "x"))] nil nil [] [] false false {} {} nil "") (Func 4 "id" [<"x" (TName 4 "T" [])>] (TName 4 "T" []) [(Return 4 (Name 4 "x"))] nil nil ["T"] [] false false {} {} nil "") (Func 5 "main" [] nil [(Let 6 "f" false nil (Lambda 6 [<"geometry" nil>] nil [(ExprStmt 6 (Field 6 (Name 6 "geometry") "x"))] true)) (Let 7 "g" false nil (Lambda 7 [<"x" (TName 7 "int" [])>] (TName 7 "int" []) [(Let 7 "geometry" false nil (Name 7 "x")) (Return 7 (Name 7 "geometry"))] false)) (ExprStmt 8 (Call 8 "print" [(Call 8 "area" [(Lit 8 1 "int")]) (Field 8 (Call 8 "id" [(StructLit 8 "T" [<"v" (Lit 8 1 "int")>])]) "v")]))] nil nil [] [] false false {} {} nil "") (Func 10 "shadow" [] nil [(Let 10 "area" false nil (Lit 10 3 "int")) (ExprStmt 10 (Call 10 "print" [(Name 10 "area")]))] nil nil [] [] false false {} {} nil "") (Func 10000004 "geometry.area" [<"p" (TName 10000004 "geometry.Point" [])>] (TName 10000004 "int" []) [(Return 10000004 (Binary 10000004 "*" (Call 10000004 "geometry.helper" [(Name 10000004 "p")]) (Lit 10000004 2 "int")))] nil nil [] [] true false {} {} nil "geometry") (Func 10000005 "geometry.helper" [<"p" (TName 10000005 "geometry.Point" [])>] (TName 10000005 "int" []) [(Let 10000005 "q" false nil (StructLit 10000005 "geometry.Point" [<"x" (Field 10000005 (Name 10000005 "p") "x")> <"y" (Field 10000005 (Name 10000005 "p") "y")>])) (Return 10000005 (Binary 10000005 "*" (Field 10000005 (Name 10000005 "q") "x") (Field 10000005 (Name 10000005 "q") "y")))] nil nil [] [] false false {} {} nil "geometry") (Func 10000006 "geometry.origin" [] (TName 10000006 "geometry.Point" []) [(Return 10000006 (StructLit 10000006 "geometry.Point" [<"x" (Lit 10000006 0 "int")> <"y" (Lit 10000006 0 "int")>]))] nil nil [] [] true false {} {} nil "geometry") (Func 10000007 "nls_os_pid" [] (TName 10000007 "int" []) [] nil nil [] [] true true {} {} nil "geometry")] [(Enum 10000003 "geometry.Shape" [<"Circle" [(TName 10000003 "float" [])] 10000003> <"Rect" [(TName 10000003 "geometry.Point" []) (TName 10000003 "geometry.Point" [])] 10000003>] [] true {} [] {})] [(Func 10000008 "sum" [] (TName 10000008 "int" []) [(Return 10000008 (Binary 10000008 "+" (Field 10000008 (Name 10000008 "self") "x") (Field 10000008 (Name 10000008 "self") "y")))] "let" "geometry.Point" [] [] true false {} {} nil "geometry")] [] [] [] [])
+=== test_resolved_matches[files5]
+--- file lib/stack.nls
+pub struct Stack<T> { items: [T] }
+pub enum Res { Good(Stack<int>), Bad }
+pub trait Sized { fn size(self) -> int }
+impl Stack<T> { pub fn push(var self, x: T) { self.items.push(x) } }
+impl Sized for Stack<T> { fn size(self) -> int { return len(self.items) } }
+pub fn make() -> Stack<int> { let s = Stack { items: [] }; let r = Res.Bad; let f = make; return s }
+--- src nlsc=resolved at=$WORK/main.nls
+import lib.stack as st
+fn main() { var s = st.make(); s.push(1); print(s.size()) }
+--- out
+(Program 1 [(Struct 10000001 "lib.stack.Stack" [<"items" (TList 10000001 (TName 10000001 "T" [])) 10000001>] ["T"] true {} [] {})] [(Func 2 "main" [] nil [(Let 2 "s" true nil (Call 2 "lib.stack.make" [])) (ExprStmt 2 (Method 2 (Name 2 "s") "push" [(Lit 2 1 "int")])) (ExprStmt 2 (Call 2 "print" [(Method 2 (Name 2 "s") "size" [])]))] nil nil [] [] false false {} {} nil "") (Func 10000006 "lib.stack.make" [] (TName 10000006 "lib.stack.Stack" [(TName 10000006 "int" [])]) [(Let 10000006 "s" false nil (StructLit 10000006 "lib.stack.Stack" [<"items" (ListLit 10000006 [])>])) (Let 10000006 "r" false nil (Field 10000006 (Name 10000006 "lib.stack.Res") "Bad")) (Let 10000006 "f" false nil (Name 10000006 "lib.stack.make")) (Return 10000006 (Name 10000006 "s"))] nil nil [] [] true false {} {} nil "lib.stack")] [(Enum 10000002 "lib.stack.Res" [<"Good" [(TName 10000002 "lib.stack.Stack" [(TName 10000002 "int" [])])] 10000002> <"Bad" [] 10000002>] [] true {} [] {})] [(Func 10000004 "push" [<"x" (TName 10000004 "T" [])>] nil [(ExprStmt 10000004 (Method 10000004 (Field 10000004 (Name 10000004 "self") "items") "push" [(Name 10000004 "x")]))] "var" "lib.stack.Stack" [] ["T"] true false {} {} nil "lib.stack")] [] [(Trait 10000003 "lib.stack.Sized" [(Func 10000003 "size" [] (TName 10000003 "int" []) nil "let" nil [] [] true false {} {} "lib.stack.Sized" "lib.stack")] true [])] [(TraitImpl 10000005 "lib.stack.Sized" "lib.stack.Stack" ["T"] {} [(Func 10000005 "size" [] (TName 10000005 "int" []) [(Return 10000005 (Call 10000005 "len" [(Field 10000005 (Name 10000005 "self") "items")]))] "let" "lib.stack.Stack" [] ["T"] true false {} {} "lib.stack.Sized" "lib.stack")])] [])
+=== test_resolved_matches[files6]
+--- file a.nls
+import c
+pub fn fa() -> int { return c.fc() }
+pub extern fn nls_os_pid() -> int
+--- file b.nls
+import c
+pub fn fb() -> int { return c.fc() }
+pub extern fn nls_os_pid() -> int
+--- file c.nls
+pub fn fc() -> int { return 1 }
+--- src nlsc=resolved at=$WORK/main.nls
+import a
+import b
+fn main() { print(a.fa() + b.fb()) }
+--- out
+(Program 1 [] [(Func 3 "main" [] nil [(ExprStmt 3 (Call 3 "print" [(Binary 3 "+" (Call 3 "a.fa" []) (Call 3 "b.fb" []))]))] nil nil [] [] false false {} {} nil "") (Func 10000002 "a.fa" [] (TName 10000002 "int" []) [(Return 10000002 (Call 10000002 "c.fc" []))] nil nil [] [] true false {} {} nil "a") (Func 10000003 "nls_os_pid" [] (TName 10000003 "int" []) [] nil nil [] [] true true {} {} nil "a") (Func 20000002 "b.fb" [] (TName 20000002 "int" []) [(Return 20000002 (Call 20000002 "c.fc" []))] nil nil [] [] true false {} {} nil "b") (Func 30000001 "c.fc" [] (TName 30000001 "int" []) [(Return 30000001 (Lit 30000001 1 "int"))] nil nil [] [] true false {} {} nil "c")] [] [] [] [] [] [])
+=== test_resolved_matches[files7]
+--- src nlsc=resolved at=$WORK/main.nls
+import nothing.here
+fn main() {}
+--- out
+error	1	0	line 1: cannot find module nothing.here (looked for nothing/here.nls)
+=== test_resolved_matches[files8]
+--- file util/text.nls
+
+import missing
+--- src nlsc=resolved at=$WORK/main.nls
+import util.text
+fn main() {}
+--- out
+error	2	0	util/text.nls line 2: cannot find module missing (looked for missing.nls)
+=== test_resolved_matches[files9]
+--- file bad.nls
+pub fn f() {
+  let = 1
+}
+--- src nlsc=resolved at=$WORK/main.nls
+import bad
+fn main() {}
+--- out
+error	2	7	bad.nls line 2: expected a name, found '='
+=== test_resolved_matches[files10]
+--- file bad.nls
+pub fn f() { print("\q") }
+--- src nlsc=resolved at=$WORK/main.nls
+import bad
+fn main() {}
+--- out
+error	1	20	bad.nls line 1: unknown escape \q
+=== test_resolved_matches[files11]
+--- file a.nls
+--- file b.nls
+--- src nlsc=resolved at=$WORK/main.nls
+import a
+import b as a
+fn main() {}
+--- out
+error	2	0	line 2: two imports are named a; use import ... as another_name
+=== test_resolved_matches[files12]
+--- src nlsc=resolved at=$WORK/main.nls
+fn main() {
+  let x = 1 $ 2
+}
+--- out
+error	2	13	line 2: unexpected character '$'
+=== test_resolved_matches[files13]
+--- src nlsc=resolved at=$WORK/main.nls
+impl int { fn f(self) {} }
+fn main() {}
+--- out
+error	1	0	line 1: methods cannot be added to int directly; declare a trait and write impl Trait for int
+=== test_resolved_matches[files14]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+impl geometry.Point { fn f(self) {} }
+fn main() {}
+--- out
+error	2	0	line 2: impl for geometry.Point: methods can only be added in the module that declares the type
+=== test_resolved_matches[files15]
+--- file shapes.nls
+pub trait Area { fn area(self) -> int }
+trait Secret { fn s(self) -> int }
+pub struct Sq { side: int }
+impl Area for Sq { fn area(self) -> int { return self.side * self.side } }
+pub trait Big: Area { fn big(self) -> bool { return self.area() > 100 } }
+--- src nlsc=resolved at=$WORK/main.nls
+import shapes
+impl Eq for shapes.Sq { }
+fn main() {}
+--- out
+error	2	0	line 2: impl Eq for shapes.Sq: a trait can only be implemented in the module that declares the trait or the type
+=== test_resolved_matches[files16]
+--- file shapes.nls
+pub trait Area { fn area(self) -> int }
+trait Secret { fn s(self) -> int }
+pub struct Sq { side: int }
+impl Area for Sq { fn area(self) -> int { return self.side * self.side } }
+pub trait Big: Area { fn big(self) -> bool { return self.area() > 100 } }
+--- src nlsc=resolved at=$WORK/main.nls
+import shapes
+impl shapes.Area for int { }
+fn main() {}
+--- out
+error	2	0	line 2: impl shapes.Area for int: only traits declared in this module can be added to int
+=== test_resolved_matches[files17]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  let geometry = 1
+}
+--- out
+error	2	0	line 2: 'geometry' is the name of an imported module; give the variable another name
+=== test_resolved_matches[files18]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  for geometry in 0..3 { }
+}
+--- out
+error	2	0	line 2: 'geometry' is the name of an imported module; give the variable another name
+=== test_resolved_matches[files19]
+--- src nlsc=resolved at=$WORK/main.nls
+fn main() {
+  let x: nothere.T = 1
+}
+--- out
+error	2	0	line 2: unknown module 'nothere' (add import nothere)
+=== test_resolved_matches[files20]
+--- src nlsc=resolved at=$WORK/main.nls
+fn f<T: nothere.Show>(x: T) {}
+fn main() {}
+--- out
+error	1	0	line 1: unknown module 'nothere' (add import nothere)
+=== test_resolved_matches[files21]
+--- file shapes.nls
+pub trait Area { fn area(self) -> int }
+trait Secret { fn s(self) -> int }
+pub struct Sq { side: int }
+impl Area for Sq { fn area(self) -> int { return self.side * self.side } }
+pub trait Big: Area { fn big(self) -> bool { return self.area() > 100 } }
+--- src nlsc=resolved at=$WORK/main.nls
+import shapes
+fn f<T: shapes.Nope>(x: T) {}
+fn main() {}
+--- out
+error	2	0	line 2: module shapes has no trait 'Nope'
+=== test_resolved_matches[files22]
+--- file shapes.nls
+pub trait Area { fn area(self) -> int }
+trait Secret { fn s(self) -> int }
+pub struct Sq { side: int }
+impl Area for Sq { fn area(self) -> int { return self.side * self.side } }
+pub trait Big: Area { fn big(self) -> bool { return self.area() > 100 } }
+--- src nlsc=resolved at=$WORK/main.nls
+import shapes
+trait T: shapes.Secret { }
+fn main() {}
+--- out
+error	2	0	line 2: shapes.Secret is private to shapes; mark it pub to use it here
+=== test_resolved_matches[files23]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  print(geometry.Point(1))
+}
+--- out
+error	3	0	line 3: module geometry has no function 'Point' (Point is a type)
+=== test_resolved_matches[files24]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  print(geometry.nope(1))
+}
+--- out
+error	3	0	line 3: module geometry has no function 'nope'
+=== test_resolved_matches[files25]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  let p: geometry.area = 1
+}
+--- out
+error	3	0	line 3: module geometry has no type 'area' (area is a function)
+=== test_resolved_matches[files26]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  let v = geometry.nothing
+}
+--- out
+error	3	0	line 3: module geometry has no type 'nothing'
+=== test_resolved_matches[files27]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  print(geometry.helper(1))
+}
+--- out
+error	3	0	line 3: geometry.helper is private to geometry; mark it pub to use it here
+=== test_resolved_matches[files28]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn f(h: geometry.Hidden) {}
+fn main() {}
+--- out
+error	2	0	line 2: geometry.Hidden is private to geometry; mark it pub to use it here
+=== test_resolved_matches[files29]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- src nlsc=resolved at=$WORK/main.nls
+import geometry
+fn main() {
+  let m = {geometry.helper(1): geometry.nope(2)}
+}
+--- out
+error	3	0	line 3: geometry.helper is private to geometry; mark it pub to use it here
+=== test_resolved_matches[files30]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- file mid.nls
+import geometry
+pub fn f() {
+  geometry.helper(1)
+}
+--- src nlsc=resolved at=$WORK/main.nls
+import mid
+fn main() {}
+--- out
+error	3	0	mid.nls line 3: geometry.helper is private to geometry; mark it pub to use it here
+=== test_resolved_matches[files31]
+--- file geometry.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+--- file ui.nls
+pub struct Point { x: int, y: int }
+struct Hidden { v: int }
+pub enum Shape { Circle(float), Rect(Point, Point) }
+pub fn area(p: Point) -> int { return helper(p) * 2 }
+fn helper(p: Point) -> int { let q = Point { x: p.x, y: p.y }; return q.x * q.y }
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+pub extern fn nls_os_pid() -> int
+impl Point { pub fn sum(self) -> int { return self.x + self.y } }
+pub component Card(title: str, p: Point = origin()) { view { <b>{title} {area(p)}</b> } }
+component Secret() { view { } }
+--- src nlsc=resolved at=$WORK/main.nls
+import ui
+import geometry as g
+component Local(n: int) { view { <i>{n}</i> } }
+pub component App(start: g.Point = g.origin(), k: int = 2) {
+    state p: g.Point = start
+    state n = g.area(start)
+    let big = n > g.area(p)
+    fn bump(d: int) { let q = g.Point { x: d, y: d }; n = n + g.area(q) }
+    on mount { let z = g.origin(); p = z }
+    on change(n) { print(n) }
+    view {
+        <ui.Card title="x" p={p} />
+        <Local n={n} />
+        <Other />
+        if big { <p>{g.area(p)}</p> } else { <p>small</p> }
+        for i in 0..n { <span>{i + k}</span> }
+        for pt in [p] { <span>{pt.x}</span> }
+    }
+}
+fn main() {}
+--- out
+(Program 1 [(Struct 10000001 "ui.Point" [<"x" (TName 10000001 "int" []) 10000001> <"y" (TName 10000001 "int" []) 10000001>] [] true {} [] {}) (Struct 10000002 "ui.Hidden" [<"v" (TName 10000002 "int" []) 10000002>] [] false {} [] {}) (Struct 20000001 "geometry.Point" [<"x" (TName 20000001 "int" []) 20000001> <"y" (TName 20000001 "int" []) 20000001>] [] true {} [] {}) (Struct 20000002 "geometry.Hidden" [<"v" (TName 20000002 "int" []) 20000002>] [] false {} [] {})] [(Func 20 "main" [] nil [] nil nil [] [] false false {} {} nil "") (Func 10000004 "ui.area" [<"p" (TName 10000004 "ui.Point" [])>] (TName 10000004 "int" []) [(Return 10000004 (Binary 10000004 "*" (Call 10000004 "ui.helper" [(Name 10000004 "p")]) (Lit 10000004 2 "int")))] nil nil [] [] true false {} {} nil "ui") (Func 10000005 "ui.helper" [<"p" (TName 10000005 "ui.Point" [])>] (TName 10000005 "int" []) [(Let 10000005 "q" false nil (StructLit 10000005 "ui.Point" [<"x" (Field 10000005 (Name 10000005 "p") "x")> <"y" (Field 10000005 (Name 10000005 "p") "y")>])) (Return 10000005 (Binary 10000005 "*" (Field 10000005 (Name 10000005 "q") "x") (Field 10000005 (Name 10000005 "q") "y")))] nil nil [] [] false false {} {} nil "ui") (Func 10000006 "ui.origin" [] (TName 10000006 "ui.Point" []) [(Return 10000006 (StructLit 10000006 "ui.Point" [<"x" (Lit 10000006 0 "int")> <"y" (Lit 10000006 0 "int")>]))] nil nil [] [] true false {} {} nil "ui") (Func 10000007 "nls_os_pid" [] (TName 10000007 "int" []) [] nil nil [] [] true true {} {} nil "ui") (Func 20000004 "geometry.area" [<"p" (TName 20000004 "geometry.Point" [])>] (TName 20000004 "int" []) [(Return 20000004 (Binary 20000004 "*" (Call 20000004 "geometry.helper" [(Name 20000004 "p")]) (Lit 20000004 2 "int")))] nil nil [] [] true false {} {} nil "geometry") (Func 20000005 "geometry.helper" [<"p" (TName 20000005 "geometry.Point" [])>] (TName 20000005 "int" []) [(Let 20000005 "q" false nil (StructLit 20000005 "geometry.Point" [<"x" (Field 20000005 (Name 20000005 "p") "x")> <"y" (Field 20000005 (Name 20000005 "p") "y")>])) (Return 20000005 (Binary 20000005 "*" (Field 20000005 (Name 20000005 "q") "x") (Field 20000005 (Name 20000005 "q") "y")))] nil nil [] [] false false {} {} nil "geometry") (Func 20000006 "geometry.origin" [] (TName 20000006 "geometry.Point" []) [(Return 20000006 (StructLit 20000006 "geometry.Point" [<"x" (Lit 20000006 0 "int")> <"y" (Lit 20000006 0 "int")>]))] nil nil [] [] true false {} {} nil "geometry")] [(Enum 10000003 "ui.Shape" [<"Circle" [(TName 10000003 "float" [])] 10000003> <"Rect" [(TName 10000003 "ui.Point" []) (TName 10000003 "ui.Point" [])] 10000003>] [] true {} [] {}) (Enum 20000003 "geometry.Shape" [<"Circle" [(TName 20000003 "float" [])] 20000003> <"Rect" [(TName 20000003 "geometry.Point" []) (TName 20000003 "geometry.Point" [])] 20000003>] [] true {} [] {})] [(Func 10000008 "sum" [] (TName 10000008 "int" []) [(Return 10000008 (Binary 10000008 "+" (Field 10000008 (Name 10000008 "self") "x") (Field 10000008 (Name 10000008 "self") "y")))] "let" "ui.Point" [] [] true false {} {} nil "ui") (Func 20000008 "sum" [] (TName 20000008 "int" []) [(Return 20000008 (Binary 20000008 "+" (Field 20000008 (Name 20000008 "self") "x") (Field 20000008 (Name 20000008 "self") "y")))] "let" "geometry.Point" [] [] true false {} {} nil "geometry")] [] [] [] [(Component 3 "Local" [<"n" (TName 3 "int" []) nil 3>] [] [] [] [] [(Element 3 "i" [] [(Embed 3 (Name 3 "n"))])] false "") (Component 4 "App" [<"start" (TName 4 "geometry.Point" []) (Call 4 "geometry.origin" []) 4> <"k" (TName 4 "int" []) (Lit 4 2 "int") 4>] [(State 5 "p" (TName 5 "geometry.Point" []) (Name 5 "start")) (State 6 "n" nil (Call 6 "geometry.area" [(Name 6 "start")]))] [(Let 7 "big" false nil (Binary 7 ">" (Name 7 "n") (Call 7 "geometry.area" [(Name 7 "p")])))] [(Func 8 "bump" [<"d" (TName 8 "int" [])>] nil [(Let 8 "q" false nil (StructLit 8 "geometry.Point" [<"x" (Name 8 "d")> <"y" (Name 8 "d")>])) (Assign 8 (Name 8 "n") "=" (Binary 8 "+" (Name 8 "n") (Call 8 "geometry.area" [(Name 8 "q")])))] nil nil [] [] false false {} {} nil "")] [(Handler 9 "mount" nil [(Let 9 "z" false nil (Call 9 "geometry.origin" [])) (Assign 9 (Name 9 "p") "=" (Name 9 "z"))]) (Handler 10 "change" "n" [(ExprStmt 10 (Call 10 "print" [(Name 10 "n")]))])] [(Element 12 "ui.Card" [<"title" (Lit 12 "x" "str") 12> <"p" (Name 12 "p") 12>] []) (Element 13 "Local" [<"n" (Name 13 "n") 13>] []) (Element 14 "Other" [] []) (MIf 15 (Name 15 "big") [(Element 15 "p" [] [(Embed 15 (Call 15 "geometry.area" [(Name 15 "p")]))])] [(Element 15 "p" [] [(Text 15 "small")])]) (MFor 16 "i" (Lit 16 0 "int") (Name 16 "n") [(Element 16 "span" [] [(Embed 16 (Binary 16 "+" (Name 16 "i") (Name 16 "k")))])]) (MFor 17 "pt" (ListLit 17 [(Name 17 "p")]) nil [(Element 17 "span" [] [(Embed 17 (Field 17 (Name 17 "pt") "x"))])])] true "") (Component 10000009 "ui.Card" [<"title" (TName 10000009 "str" []) nil 10000009> <"p" (TName 10000009 "ui.Point" []) (Call 10000009 "ui.origin" []) 10000009>] [] [] [] [] [(Element 10000009 "b" [] [(Embed 10000009 (Name 10000009 "title")) (Text 10000009 " ") (Embed 10000009 (Call 10000009 "ui.area" [(Name 10000009 "p")]))])] true "ui") (Component 10000010 "ui.Secret" [] [] [] [] [] [] false "ui")])
+=== test_resolved_matches[files32]
+--- file ui.nls
+component Secret() { view { } }
+--- src nlsc=resolved at=$WORK/main.nls
+import ui
+component A() { view { <ui.Secret /> } }
+--- out
+error	2	0	line 2: ui.Secret is private to ui; mark it pub to use it here
+=== test_resolved_matches[files33]
+--- file ui.nls
+pub fn f() {}
+--- src nlsc=resolved at=$WORK/main.nls
+import ui
+component A() { view { <ui.Card /> } }
+--- out
+error	2	0	line 2: module ui has no component 'Card'
+=== test_resolved_matches[files34]
+--- src nlsc=resolved at=$WORK/main.nls
+component A() { view { <ui.Card /> } }
+--- out
+error	1	0	line 1: unknown module 'ui' in <ui.Card> (add import ui)
+=== test_resolved_matches[files35]
+--- file ui.nls
+pub fn f() {}
+--- src nlsc=resolved at=$WORK/main.nls
+import ui
+component A(ui: int) { view { } }
+--- out
+error	2	0	line 2: 'ui' is the name of an imported module; give it another name

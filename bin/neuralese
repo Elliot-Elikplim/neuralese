@@ -1,0 +1,59 @@
+#!/bin/sh
+# The neuralese command without Python (decision 0038): runs `nlsc neuralese ARGS...`, the command written in
+# Neuralese (compiler/cli.nls), with the standard library and runtime it belongs with.
+#
+# It works from two places:
+#   - an installation made by `make install` (bootstrap/install.sh): PREFIX/bin/neuralese next to
+#     PREFIX/lib/neuralese, which holds nlsc, std, runtime and version;
+#   - a checkout of the repository: bin/neuralese, which builds build/nlsc from the C seed (bootstrap/build.sh) the
+#     first time and again whenever compiler/*.nls, lib/std, the runtime or the seed are newer than it.
+#
+# NEURALESE_NLSC names a compiler to use instead; NEURALESE_STD and NEURALESE_RUNTIME, when set, win as well.
+set -e
+
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname "$self")/$link ;;
+    esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd)
+
+if [ -x "$root/lib/neuralese/nlsc" ]; then
+    home=$root/lib/neuralese
+    std=$home/std
+    runtime=$home/runtime
+    nlsc=$home/nlsc
+    version=$(cat "$home/version" 2>/dev/null || echo unknown)
+elif [ -f "$root/compiler/main.nls" ] && [ -f "$root/bootstrap/build.sh" ]; then
+    std=$root/lib/std
+    runtime=$root/src/neuralese/runtime
+    nlsc=$root/build/nlsc
+    version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$root/src/neuralese/__init__.py" 2>/dev/null)
+    if [ -z "${NEURALESE_NLSC:-}" ]; then
+        stale=
+        if [ ! -x "$nlsc" ]; then
+            stale=yes
+        elif [ -n "$(find "$root/compiler" "$root/lib/std" "$runtime" "$root/bootstrap" -type f -newer "$nlsc" \
+                    2>/dev/null | head -n 1)" ]; then
+            stale=yes
+        fi
+        if [ -n "$stale" ]; then
+            echo "building the Neuralese compiler from compiler/*.nls (once per version)" >&2
+            mkdir -p "$root/build"
+            NEURALESE_STD=$std NEURALESE_RUNTIME=$runtime BOOTSTRAP_KEEP=$root/build/nlsc.c \
+                sh "$root/bootstrap/build.sh" "$nlsc"
+        fi
+    fi
+else
+    echo "neuralese: cannot find the compiler next to $self (expected ../lib/neuralese or a checkout)" >&2
+    exit 2
+fi
+
+NEURALESE_STD=${NEURALESE_STD:-$std}
+NEURALESE_RUNTIME=${NEURALESE_RUNTIME:-$runtime}
+NEURALESE_VERSION=${version:-unknown}
+export NEURALESE_STD NEURALESE_RUNTIME NEURALESE_VERSION
+exec "${NEURALESE_NLSC:-$nlsc}" neuralese "$@"

@@ -1,0 +1,267 @@
+# A kernel after checking (docs/decisions/0012-gpu.md, 0014-kernel-features.md): kcheck.nls builds it from the syntax
+# tree; ptx.nls writes PTX from it and kcpu.nls writes C that runs it on the CPU. Every expression carries its type,
+# one of
+#   "bool" "i32" "i64" "f32" "f64"      scalars (i64 is the language's int, f64 its float)
+#   "T:f32" "T:f64" "T:i32" "T:i64"     a tensor parameter, seen as its elements in order
+#   "S:f32" "S:f64" "S:i32" "S:i64"     a shared array: one per block, seen by every thread of the block
+# Tensors and shared arrays may also hold f16, bf16, f8e4m3 or f8e5m2 (T:bf16, S:f16; decision 0035). There is no
+# arithmetic in those types: KIndex reads an element's code (its bits, zero-extended into an i32) and KStore writes
+# one, and kcheck turns codes into f32 values and back with std.gpu's dec and enc functions.
+# KIndex, KStore and KLen name either a tensor parameter (its name as written) or a shared array (its unique name,
+# which starts with $ so that it never meets a parameter's). As in ast.nls, a node holds others of its kind through
+# lists.
+
+pub enum K {
+    KLit(str, str, int)                 # the value as PTX writes it (decimal for integers, 0f/0d hex for floats), type
+    KVar(str, str, int)                 # a local or a parameter, by its unique name; type
+    KUnary(str, [K], str, int)          # op (- ! ~), [operand], type
+    KBinary(str, [K], str, int)         # op, [left, right], type of the result
+    KCmp(str, [K], str, int)            # op (== != < > <= >=), [left, right], type of the operands; the result is bool
+    KLogic(str, [K], int)               # && or ||, [left, right]
+    KCast(str, [K], int)                # to type, [value]
+    KIndex(str, [K], str, int)          # tensor parameter, [index (i64)], element type
+    KLen(str, int)                      # the element count of a tensor parameter
+    KSpecial(str, int, int)             # thread_id block_id block_dim grid_dim global_id, axis
+    KMath(str, [K], str, int)           # sqrt abs min max floor ceil fma, or a bit cast (f32_bits f32_from_bits f64_bits
+                                        # f64_from_bits), args, type of the result
+    KCall(str, [K], str, int)           # a @device function by its C-safe name, args, type of the result
+}
+
+pub enum KS {
+    KLet(str, str, K, int)              # unique name, type, value
+    KSet(str, K, int)                   # name = value (compound assignments are already spelled out)
+    KStore(str, K, K, int)              # tensor[index] = value
+    KIf(K, [KS], [KS], int)
+    KWhile(K, [KS], int)
+    KFor(str, K, K, [KS], int)          # unique name of the i64 counter, from, to (not included), body
+    KReturn([K], int)                   # [] in a kernel, [value] in a @device function
+    KShared(str, str, int, int)         # a shared array: unique name, element type, element count
+    KBarrier(int)                       # every thread of the block waits here until all have arrived
+    KBreak(int)
+    KContinue(int)
+    KFail(str, [K], int)                # stop the program: the message (a printf format taking up to two numbers),
+                                        # [the numbers, i32 or i64], line. Only compiler-built kernels (fuse.nls) use it.
+    KLoad4(str, K, [str], str, int)     # four elements of a tensor from index base (a multiple of 4), into four new
+                                        # locals: tensor, [base], their unique names, element type. One vector load.
+    KStore4(str, K, [K], int)           # tensor[base .. base + 3] = the four values, in one vector store
+    KFrag(str, [str], [K], int)         # a warp-wide operation on matrix fragments (decision 0030), op, names, args:
+                                        #   "a" "b" "bt": [dest, its type, shared array], [row, col, ld] loads a fragment
+                                        #   "zero": [dest, "FC"], [] sets 16 x 8 accumulators to 0
+                                        #   "mma": [dest, "FC", a, b, c], [] dest = a @ b + c
+                                        #   "store": ["", the array's element type, array, c], [row, col, ld] stores the accumulators
+                                        # dest is declared where it is first named (a let); its later uses are a var's.
+}
+
+# A checked kernel or @device function. name is the C-safe name used in PTX and C (module prefix included); shown is
+# the name as written, for messages. params and ptypes are in order; a tensor parameter is two PTX parameters
+# (address, count). ret is the type a @device function returns and "" for a kernel. tensor_msgs: the kernel is one of
+# fuse.nls's, and its integer checks fail with the messages of the CPU's tensor operations (integer overflow in tensor
+# +, division by zero in a tensor) rather than a kernel's.
+pub struct KFunc { name: str, shown: str, params: [str], ptypes: [str], body: [KS], line: int, ret: str, device: bool,
+                   tensor_msgs: bool }
+
+# A @device function's signature, known before any body is checked so that kernels can call it.
+pub struct KSig { name: str, shown: str, ptypes: [str], ret: str, line: int }
+
+# The C-safe name of a kernel (prefix nlsk_) or a @device function (nlsd_): letters, digits and _ only.
+pub fn cname(prefix: str, name: str) -> str {
+    var out = prefix
+    for c in name.chars() {
+        if (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") { out = out + c }
+        else if c == "_" { out = out + "__" }
+        else { out = out + "_D" }
+    }
+    return out
+}
+
+pub fn is_shared(t: str) -> bool { return t.starts_with("S:") }
+
+# An array's name as the program wrote it: x for a tensor parameter x, tile for the shared array $sh2_tile.
+pub fn shown_array(tn: str) -> str {
+    if !tn.starts_with("$") { return tn }
+    var i = 0
+    for c in tn.chars() {
+        if c == "_" { return tn.slice(i + 1, tn.len()) }
+        i += 1
+    }
+    return tn
+}
+
+pub fn is_tensor(t: str) -> bool { return t.starts_with("T:") }
+
+# Matrix fragment types (decision 0030): FA:bf16 is a 16 x 16 piece of a (16 x 32 for FP8) held across a warp, FB:bf16
+# a 16 x 8 piece of b (32 x 8), and FC the 16 x 8 f32 accumulators.
+pub fn is_frag(t: str) -> bool { return t.starts_with("FA:") || t.starts_with("FB:") || t == "FC" }
+pub fn is_fp8(e: str) -> bool { return e == "f8e4m3" || e == "f8e5m2" }
+
+# The element type of a tensor parameter, shared array or fragment type: f32 for T:f32 and S:f32, bf16 for FA:bf16.
+pub fn elem(t: str) -> str {
+    if t.starts_with("FA:") || t.starts_with("FB:") { return t.slice(3, t.len()) }
+    return t.slice(2, t.len())
+}
+
+pub fn is_narrow(e: str) -> bool { return e == "f16" || e == "bf16" || e == "f8e4m3" || e == "f8e5m2" }
+pub fn is_elem(e: str) -> bool { return e == "f32" || e == "f64" || e == "i32" || e == "i64" || is_narrow(e) }
+
+# The bytes an element of type e takes in memory.
+pub fn elem_bytes(e: str) -> int {
+    if e == "i64" || e == "f64" { return 8 }
+    if e == "f16" || e == "bf16" { return 2 }
+    if e == "f8e4m3" || e == "f8e5m2" { return 1 }
+    return 4
+}
+
+pub fn is_float(t: str) -> bool { return t == "f32" || t == "f64" }
+pub fn is_int(t: str) -> bool { return t == "i32" || t == "i64" }
+
+# The type as a program writes it: int and float for i64 and f64, Tensor<f32> for T:f32.
+pub fn show(t: str) -> str {
+    if t == "i64" { return "int" }
+    if t == "f64" { return "float" }
+    if is_tensor(t) { return "Tensor<" + elem(t) + ">" }
+    if is_shared(t) { return "Shared<" + elem(t) + ">" }
+    if t.starts_with("FA:") { return "a fragment of " + elem(t) }
+    if t.starts_with("FB:") { return "b fragment of " + elem(t) }
+    if t == "FC" { return "an accumulator fragment" }
+    return t
+}
+
+pub fn ty_of(e: K) -> str {
+    match e {
+        KLit(_, t, _) => return t
+        KVar(_, t, _) => return t
+        KUnary(_, _, t, _) => return t
+        KBinary(_, _, t, _) => return t
+        KCmp(_, _, _, _) => return "bool"
+        KLogic(_, _, _) => return "bool"
+        KCast(t, _, _) => return t
+        KIndex(_, _, t, _) => return t
+        KLen(_, _) => return "i64"
+        KSpecial(_, _, _) => return "i64"
+        KMath(_, _, t, _) => return t
+        KCall(_, _, t, _) => return t
+    }
+}
+
+pub fn line_of(e: K) -> int {
+    match e {
+        KLit(_, _, l) => return l
+        KVar(_, _, l) => return l
+        KUnary(_, _, _, l) => return l
+        KBinary(_, _, _, l) => return l
+        KCmp(_, _, _, l) => return l
+        KLogic(_, _, l) => return l
+        KCast(_, _, l) => return l
+        KIndex(_, _, _, l) => return l
+        KLen(_, l) => return l
+        KSpecial(_, _, l) => return l
+        KMath(_, _, _, l) => return l
+        KCall(_, _, _, l) => return l
+    }
+}
+
+# Whether the statements wait at a barrier anywhere, loops and branches included.
+pub fn has_barrier(ss: [KS]) -> bool {
+    for s in ss {
+        match s {
+            KBarrier(_) => return true
+            KIf(_, a, b, _) => { if has_barrier(a) || has_barrier(b) { return true } }
+            KWhile(_, b, _) => { if has_barrier(b) { return true } }
+            KFor(_, _, _, b, _) => { if has_barrier(b) { return true } }
+            _ => {}
+        }
+    }
+    return false
+}
+
+# The shared arrays a kernel declares, in order, wherever they are in its body.
+pub fn shared_arrays(ss: [KS]) -> [KS] {
+    var out: [KS] = []
+    for s in ss {
+        match s {
+            KShared(_, _, _, _) => out.push(s)
+            KIf(_, a, b, _) => {
+                for x in shared_arrays(a) { out.push(x) }
+                for x in shared_arrays(b) { out.push(x) }
+            }
+            KWhile(_, b, _) => { for x in shared_arrays(b) { out.push(x) } }
+            KFor(_, _, _, b, _) => { for x in shared_arrays(b) { out.push(x) } }
+            _ => {}
+        }
+    }
+    return out
+}
+
+# The @device functions an expression calls, by C-safe name, in the order the calls are written.
+pub fn calls_in(e: K) -> [str] {
+    var out: [str] = []
+    match e {
+        KUnary(_, xs, _, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KBinary(_, xs, _, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KCmp(_, xs, _, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KLogic(_, xs, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KCast(_, xs, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KIndex(_, xs, _, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KMath(_, xs, _, _) => { for x in xs { for c in calls_in(x) { out.push(c) } } }
+        KCall(n, xs, _, _) => {
+            for x in xs { for c in calls_in(x) { out.push(c) } }
+            out.push(n)
+        }
+        _ => {}
+    }
+    return out
+}
+
+# The @device functions the statements call, by C-safe name.
+pub fn calls(ss: [KS]) -> [str] {
+    var out: [str] = []
+    for s in ss {
+        var es: [K] = []
+        var subs: [[KS]] = []
+        match s {
+            KLet(_, _, x, _) => es.push(x)
+            KSet(_, x, _) => es.push(x)
+            KStore(_, i, x, _) => { es.push(i); es.push(x) }
+            KIf(c, a, b, _) => { es.push(c); subs.push(a); subs.push(b) }
+            KWhile(c, b, _) => { es.push(c); subs.push(b) }
+            KFor(_, a, b, body, _) => { es.push(a); es.push(b); subs.push(body) }
+            KReturn(xs, _) => { for x in xs { es.push(x) } }
+            KFail(_, xs, _) => { for x in xs { es.push(x) } }
+            KLoad4(_, b, _, _, _) => es.push(b)
+            KStore4(_, b, xs, _) => {
+                es.push(b)
+                for x in xs { es.push(x) }
+            }
+            KFrag(_, _, xs, _) => { for x in xs { es.push(x) } }
+            _ => {}
+        }
+        for x in es { for c in calls_in(x) { out.push(c) } }
+        for b in subs { for c in calls(b) { out.push(c) } }
+    }
+    return out
+}
+
+# Whether the statements use tensor-core fragments anywhere: such a kernel runs whole warps per block. 0 for none, 80
+# for f16 and bf16 (compute capability 8.0 and later) and 89 for FP8 (8.9).
+pub fn warp_level(ss: [KS]) -> int {
+    var need = 0
+    for s in ss {
+        var sub = 0
+        match s {
+            KFrag(op, ns, _, _) => {
+                sub = 80
+                if (op == "a" || op == "b" || op == "bt") && is_fp8(elem(ns[1])) { sub = 89 }
+            }
+            KIf(_, a, b, _) => {
+                sub = warp_level(a)
+                let other = warp_level(b)
+                if other > sub { sub = other }
+            }
+            KWhile(_, b, _) => sub = warp_level(b)
+            KFor(_, _, _, b, _) => sub = warp_level(b)
+            _ => {}
+        }
+        if sub > need { need = sub }
+    }
+    return need
+}

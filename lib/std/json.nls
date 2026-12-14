@@ -1,0 +1,1143 @@
+# std.json: reading and writing JSON (RFC 8259).
+#
+#   import std.json
+#
+#   let v = json.parse("{\"name\": \"Ama\", \"langs\": [\"en\", \"tw\"]}").unwrap()
+#   print(v.get("name").unwrap().as_str())         # Some("Ama")
+#   print(json.stringify(v))                        # {"name":"Ama","langs":["en","tw"]}
+#
+# Objects keep their keys in the order they were read or added. Whole numbers that fit in an int are read as Int,
+# other numbers as Float. Strings are UTF-8; \u escapes, surrogate pairs included, are decoded.
+
+extern fn nls_byte_at(s: str, i: int) -> int
+extern fn nls_str_join(parts: [str], sep: str) -> str
+extern fn nls_json_quote(s: str) -> str
+extern fn nls_json_scan(s: str, i: int) -> int
+extern fn nls_json_ws(s: str, i: int) -> int
+extern fn nls_json_int(s: str, a: int, b: int) -> int
+extern fn nls_json_float(s: str, a: int, b: int) -> float
+extern fn nls_json_key(cache: [str], s: str, a: int, b: int) -> str
+extern fn nls_json_put_str(b: bytes, s: str)
+extern fn nls_json_put_int(b: bytes, n: int)
+extern fn nls_json_put_float(b: bytes, f: float)
+extern fn nls_json_put_raw(b: bytes, s: str)
+extern fn nls_json_text(b: bytes) -> str
+
+# 1 for true, 2 for false, 3 for null starting at i, else 0.
+fn json_lit(s: str, i: int) -> int {
+    let n = s.len() - i
+    if n < 4 { return 0 }
+    let c = nls_byte_at(s, i)
+    if c == 116 {
+        if nls_byte_at(s, i + 1) == 114 && nls_byte_at(s, i + 2) == 117 && nls_byte_at(s, i + 3) == 101 { return 1 }
+        return 0
+    }
+    if c == 110 {
+        if nls_byte_at(s, i + 1) == 117 && nls_byte_at(s, i + 2) == 108 && nls_byte_at(s, i + 3) == 108 { return 3 }
+        return 0
+    }
+    if c == 102 && n >= 5 && nls_byte_at(s, i + 1) == 97 && nls_byte_at(s, i + 2) == 108 && nls_byte_at(s, i + 3) == 115 {
+        if nls_byte_at(s, i + 4) == 101 { return 2 }
+    }
+    return 0
+}
+
+fn digit_at(s: str, p: int, n: int) -> bool {
+    if p >= n { return false }
+    let c = nls_byte_at(s, p)
+    return c >= 48 && c <= 57
+}
+
+fn digits_from(s: str, p: int, n: int) -> int {
+    var q = p
+    while q < n {
+        let c = nls_byte_at(s, q)
+        if c < 48 || c > 57 { return q }
+        q += 1
+    }
+    return q
+}
+
+# A JSON number starting at i: 2 * end for an int that fits in 64 bits, 2 * end + 1 for any other number, or -1 when
+# the text there is not a JSON number (the caller then finds the exact error).
+fn json_num(s: str, i: int) -> int {
+    let n = s.len()
+    var p = i
+    if p < n && nls_byte_at(s, p) == 45 { p += 1 }
+    let start = p
+    if !digit_at(s, p, n) { return -1 }
+    if nls_byte_at(s, p) == 48 {
+        p += 1
+        if digit_at(s, p, n) { return -1 }
+    } else {
+        p = digits_from(s, p, n)
+    }
+    let nd = p - start
+    var whole = true
+    if p < n && nls_byte_at(s, p) == 46 {
+        whole = false
+        p += 1
+        if !digit_at(s, p, n) { return -1 }
+        p = digits_from(s, p, n)
+    }
+    if p < n && (nls_byte_at(s, p) == 101 || nls_byte_at(s, p) == 69) {
+        whole = false
+        p += 1
+        if p < n && (nls_byte_at(s, p) == 43 || nls_byte_at(s, p) == 45) { p += 1 }
+        if !digit_at(s, p, n) { return -1 }
+        p = digits_from(s, p, n)
+    }
+    if whole && nd >= 19 {
+        # compare with the int range as text, so nothing overflows
+        var lim = "9223372036854775807"
+        if nls_byte_at(s, i) == 45 { lim = "9223372036854775808" }
+        if nd > 19 || s.slice(start, p) > lim { whole = false }
+    }
+    if whole { return 2 * p }
+    return 2 * p + 1
+}
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Int(int)
+    Float(float)
+    Str(str)
+    Arr([Json])
+    Obj({str: Json})
+}
+
+# Nesting deeper than this is refused, so a hostile document cannot exhaust the stack.
+pub fn max_depth() -> int { return 512 }
+
+impl Json {
+    # The value under key, when this is an object that has it.
+    pub fn get(self, key: str) -> Option<Json> {
+        match self {
+            Obj(m) => {
+                if m.has(key) { return Some(m[key]) }
+                return None
+            }
+            _ => return None
+        }
+    }
+
+    # The element at index i, when this is an array that long.
+    pub fn at(self, i: int) -> Option<Json> {
+        match self {
+            Arr(xs) => {
+                if i >= 0 && i < xs.len() { return Some(xs[i]) }
+                return None
+            }
+            _ => return None
+        }
+    }
+
+    pub fn is_null(self) -> bool {
+        match self {
+            Null => return true
+            _ => return false
+        }
+    }
+
+    pub fn as_bool(self) -> Option<bool> {
+        match self {
+            Bool(b) => return Some(b)
+            _ => return None
+        }
+    }
+
+    # An Int, or a Float with no fractional part that fits in an int.
+    pub fn as_int(self) -> Option<int> {
+        match self {
+            Int(n) => return Some(n)
+            Float(f) => {
+                if f == floor(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 { return Some(int(f)) }
+                return None
+            }
+            _ => return None
+        }
+    }
+
+    # A Float, or an Int as a float.
+    pub fn as_float(self) -> Option<float> {
+        match self {
+            Float(f) => return Some(f)
+            Int(n) => return Some(float(n))
+            _ => return None
+        }
+    }
+
+    pub fn as_str(self) -> Option<str> {
+        match self {
+            Str(s) => return Some(s)
+            _ => return None
+        }
+    }
+
+    pub fn as_list(self) -> Option<[Json]> {
+        match self {
+            Arr(xs) => return Some(xs)
+            _ => return None
+        }
+    }
+
+    pub fn as_map(self) -> Option<{str: Json}> {
+        match self {
+            Obj(m) => return Some(m)
+            _ => return None
+        }
+    }
+
+    # The number of elements of an array or keys of an object; 0 for anything else.
+    pub fn len(self) -> int {
+        match self {
+            Arr(xs) => return xs.len()
+            Obj(m) => return m.len()
+            _ => return 0
+        }
+    }
+
+    # The value at a path of keys and indexes written as one string: "users.0.name".
+    pub fn find(self, path: str) -> Option<Json> {
+        var cur = self
+        if path.len() == 0 { return Some(cur) }
+        for part in path.split(".") {
+            var next: Option<Json> = cur.get(part)
+            if next.is_none() {
+                match index_of_text(part) {
+                    Some(i) => next = cur.at(i)
+                    None => { }
+                }
+            }
+            if next.is_none() { return None }
+            cur = next.unwrap()
+        }
+        return Some(cur)
+    }
+}
+
+# Two values are equal when they have the same kind and the same contents; Int(1) equals Float(1.0), and the order of
+# an object's keys does not matter.
+impl Eq for Json {
+    fn eq(self, other: Json) -> bool {
+        match self {
+            Null => return other.is_null()
+            Bool(a) => {
+                match other.as_bool() {
+                    Some(b) => return a == b
+                    None => return false
+                }
+            }
+            Int(a) => {
+                match other {
+                    Int(b) => return a == b
+                    Float(b) => return float(a) == b
+                    _ => return false
+                }
+            }
+            Float(a) => {
+                match other.as_float() {
+                    Some(b) => return a == b
+                    None => return false
+                }
+            }
+            Str(a) => {
+                match other.as_str() {
+                    Some(b) => return a == b
+                    None => return false
+                }
+            }
+            Arr(xs) => {
+                match other.as_list() {
+                    Some(ys) => {
+                        if xs.len() != ys.len() { return false }
+                        for i in 0..xs.len() { if xs[i] != ys[i] { return false } }
+                        return true
+                    }
+                    None => return false
+                }
+            }
+            Obj(m) => {
+                match other.as_map() {
+                    Some(o) => {
+                        if m.len() != o.len() { return false }
+                        for k in m {
+                            if !o.has(k) { return false }
+                            if m[k] != o[k] { return false }
+                        }
+                        return true
+                    }
+                    None => return false
+                }
+            }
+        }
+    }
+}
+
+fn index_of_text(s: str) -> Option<int> {
+    if s.len() == 0 || s.len() > 18 { return None }
+    for i in 0..s.len() {
+        let b = nls_byte_at(s, i)
+        if b < 48 || b > 57 { return None }
+    }
+    return Some(int(s))
+}
+
+# -- writing ---------------------------------------------------------------------------------------------------------
+
+# Compact JSON text, with no spaces.
+pub fn stringify(v: Json) -> str {
+    var w = Writer { out: bytes.with_capacity(256), unit: "", nl: "", colon: ":", keys: {} }
+    w.compact(v)
+    return nls_json_text(w.out)
+}
+
+# JSON text over several lines, each level indented by `indent` spaces.
+pub fn pretty(v: Json, indent: int) -> str {
+    var unit = ""
+    for i in 0..indent { unit += " " }
+    var w = Writer { out: bytes.with_capacity(256), unit: unit, nl: "\n", colon: ": ", keys: {} }
+    w.write(v, "")
+    return nls_json_text(w.out)
+}
+
+# A str as a JSON string literal, quotes included.
+pub fn quote(s: str) -> str { return nls_json_quote(s) }
+
+# Writes the text into one growing byte buffer, so no string is made for each value and writing is linear in the
+# size of the output. keys remembers each object key already written, quoted and followed by the colon, because the
+# same keys come back in every record of a typical document.
+struct Writer { out: bytes, unit: str, nl: str, colon: str, keys: {str: str} }
+
+impl Writer {
+    # The quoted key followed by the colon, made once per distinct key and reused.
+    fn key(var self, k: str) {
+        let q = self.keys.get(k, "")
+        if q != "" {
+            nls_json_put_raw(self.out, q)
+            return
+        }
+        let made = nls_json_quote(k) + self.colon
+        self.keys[k] = made
+        nls_json_put_raw(self.out, made)
+    }
+
+    fn scalar(var self, v: Json) -> bool {
+        match v {
+            Null => nls_json_put_raw(self.out, "null")
+            Bool(b) => {
+                if b { nls_json_put_raw(self.out, "true") } else { nls_json_put_raw(self.out, "false") }
+            }
+            Int(n) => nls_json_put_int(self.out, n)
+            Float(f) => nls_json_put_float(self.out, f)
+            Str(s) => nls_json_put_str(self.out, s)
+            _ => return false
+        }
+        return true
+    }
+
+    # Compact output: no padding at all.
+    fn compact(var self, v: Json) {
+        match v {
+            Arr(xs) => {
+                self.out.push(91)
+                for i in 0..xs.len() {
+                    if i > 0 { self.out.push(44) }
+                    self.compact(xs[i])
+                }
+                self.out.push(93)
+            }
+            Obj(m) => {
+                self.out.push(123)
+                var first = true
+                for k in m {
+                    if !first { self.out.push(44) }
+                    first = false
+                    self.key(k)
+                    self.compact(m[k])
+                }
+                self.out.push(125)
+            }
+            _ => {
+                let _ = self.scalar(v)
+            }
+        }
+    }
+
+    fn write(var self, v: Json, pad: str) {
+        if self.scalar(v) { return }
+        match v {
+            Arr(xs) => {
+                if xs.len() == 0 {
+                    nls_json_put_raw(self.out, "[]")
+                    return
+                }
+                let inner = pad + self.unit
+                self.out.push(91)
+                for i in 0..xs.len() {
+                    if i > 0 { self.out.push(44) }
+                    nls_json_put_raw(self.out, self.nl)
+                    nls_json_put_raw(self.out, inner)
+                    self.write(xs[i], inner)
+                }
+                nls_json_put_raw(self.out, self.nl)
+                nls_json_put_raw(self.out, pad)
+                self.out.push(93)
+            }
+            Obj(m) => {
+                if m.len() == 0 {
+                    nls_json_put_raw(self.out, "{}")
+                    return
+                }
+                let inner = pad + self.unit
+                self.out.push(123)
+                var first = true
+                for k in m {
+                    if !first { self.out.push(44) }
+                    first = false
+                    nls_json_put_raw(self.out, self.nl)
+                    nls_json_put_raw(self.out, inner)
+                    self.key(k)
+                    self.write(m[k], inner)
+                }
+                nls_json_put_raw(self.out, self.nl)
+                nls_json_put_raw(self.out, pad)
+                self.out.push(125)
+            }
+            _ => return
+        }
+    }
+}
+
+# -- reading ---------------------------------------------------------------------------------------------------------
+
+# keys: recent object keys, so a key that repeats from record to record is one shared str (filled on first use).
+struct Reader { src: str, pos: int, depth: int, keys: [str] }
+
+# The JSON value in s, or an error naming the line and column where the text stops being JSON.
+pub fn parse(s: str) -> Result<Json, str> {
+    var r = Reader { src: s, pos: 0, depth: 0, keys: [] }
+    r.space()
+    let v = r.value()?
+    r.space()
+    if r.pos < s.len() { return Err(r.fail("unexpected text after the value")) }
+    return Ok(v)
+}
+
+impl Reader {
+    fn peek(self) -> int { return nls_byte_at(self.src, self.pos) }
+
+    fn fail(self, msg: str) -> str {
+        var line = 1
+        var col = 1
+        var i = 0
+        while i < self.pos && i < self.src.len() {
+            if nls_byte_at(self.src, i) == 10 {
+                line += 1
+                col = 1
+            } else if nls_byte_at(self.src, i) < 128 || nls_byte_at(self.src, i) >= 192 {
+                col += 1
+            }
+            i += 1
+        }
+        return "line " + str(line) + ", column " + str(col) + ": " + msg
+    }
+
+    fn space(var self) { self.pos = nls_json_ws(self.src, self.pos) }
+
+    fn value(var self) -> Result<Json, str> {
+        let b = self.peek()
+        if b == 123 { return self.object() }
+        if b == 91 { return self.array() }
+        if b == 34 { return Ok(Json.Str(self.string()?)) }
+        if b == 45 || (b >= 48 && b <= 57) { return self.number() }
+        let w = json_lit(self.src, self.pos)
+        if w == 1 {
+            self.pos += 4
+            return Ok(Json.Bool(true))
+        }
+        if w == 2 {
+            self.pos += 5
+            return Ok(Json.Bool(false))
+        }
+        if w == 3 {
+            self.pos += 4
+            return Ok(Json.Null)
+        }
+        if b < 0 { return Err(self.fail("the text ends where a value should be")) }
+        return Err(self.fail("expected a value"))
+    }
+
+    fn enter(var self) -> Result<int, str> {
+        self.depth += 1
+        if self.depth > max_depth() { return Err(self.fail("nested deeper than " + str(max_depth()) + " levels")) }
+        self.pos += 1
+        self.space()
+        return Ok(self.depth)
+    }
+
+    fn array(var self) -> Result<Json, str> {
+        let _ = self.enter()?
+        var xs: [Json] = []
+        if self.peek() == 93 {
+            self.pos += 1
+            self.depth -= 1
+            return Ok(Json.Arr(xs))
+        }
+        while true {
+            xs.push(self.value()?)
+            self.space()
+            let b = self.peek()
+            if b == 44 {
+                self.pos += 1
+                self.space()
+            } else if b == 93 {
+                self.pos += 1
+                self.depth -= 1
+                return Ok(Json.Arr(xs))
+            } else {
+                return Err(self.fail("expected , or ] in an array"))
+            }
+        }
+        return Err(self.fail("unreachable"))
+    }
+
+    fn object(var self) -> Result<Json, str> {
+        let _ = self.enter()?
+        var m: {str: Json} = {}
+        if self.peek() == 125 {
+            self.pos += 1
+            self.depth -= 1
+            return Ok(Json.Obj(m))
+        }
+        while true {
+            if self.peek() != 34 { return Err(self.fail("expected a key in double quotes")) }
+            let k = self.key()?
+            self.space()
+            if self.peek() != 58 { return Err(self.fail("expected : after a key")) }
+            self.pos += 1
+            self.space()
+            m[k] = self.value()?
+            self.space()
+            let b = self.peek()
+            if b == 44 {
+                self.pos += 1
+                self.space()
+            } else if b == 125 {
+                self.pos += 1
+                self.depth -= 1
+                return Ok(Json.Obj(m))
+            } else {
+                return Err(self.fail("expected , or } in an object"))
+            }
+        }
+        return Err(self.fail("unreachable"))
+    }
+
+    # A key with no escapes comes from the key cache; one with escapes is read like any string.
+    fn key(var self) -> Result<str, str> {
+        let end = nls_json_scan(self.src, self.pos + 1)
+        if nls_byte_at(self.src, end) != 34 { return self.string() }
+        if self.keys.len() == 0 {
+            for _ in 0..256 { self.keys.push("") }
+        }
+        let k = nls_json_key(self.keys, self.src, self.pos + 1, end)
+        self.pos = end + 1
+        return Ok(k)
+    }
+
+    # A string with no escapes is one slice of the source; escapes switch to collecting the pieces.
+    fn string(var self) -> Result<str, str> {
+        self.pos += 1
+        let start = self.pos
+        self.pos = nls_json_scan(self.src, self.pos)
+        if self.peek() == 34 {
+            self.pos += 1
+            return Ok(self.src.slice(start, self.pos - 1))
+        }
+        var parts: [str] = [self.src.slice(start, self.pos)]
+        while true {
+            let b = self.peek()
+            if b < 0 { return Err(self.fail("a string is not closed")) }
+            if b < 32 { return Err(self.fail("a control character must be escaped inside a string")) }
+            if b == 34 {
+                self.pos += 1
+                return Ok(nls_str_join(parts, ""))
+            }
+            self.pos += 1
+            parts.push(self.escape()?)
+            let from = self.pos
+            self.pos = nls_json_scan(self.src, self.pos)
+            parts.push(self.src.slice(from, self.pos))
+        }
+        return Err(self.fail("unreachable"))
+    }
+
+    fn escape(var self) -> Result<str, str> {
+        let b = self.peek()
+        self.pos += 1
+        if b == 34 { return Ok("\"") }
+        if b == 92 { return Ok("\\") }
+        if b == 47 { return Ok("/") }
+        if b == 98 { return Ok(chr(8)) }
+        if b == 102 { return Ok(chr(12)) }
+        if b == 110 { return Ok("\n") }
+        if b == 114 { return Ok("\r") }
+        if b == 116 { return Ok("\t") }
+        if b != 117 {
+            self.pos -= 1
+            return Err(self.fail("unknown escape in a string"))
+        }
+        var cp = self.hex4()?
+        if cp >= 55296 && cp <= 56319 {  # a high surrogate: a low one must follow
+            if nls_byte_at(self.src, self.pos) != 92 || nls_byte_at(self.src, self.pos + 1) != 117 {
+                return Err(self.fail("a \\u surrogate pair is not complete"))
+            }
+            self.pos += 2
+            let lo = self.hex4()?
+            if lo < 56320 || lo > 57343 { return Err(self.fail("a \\u surrogate pair is not complete")) }
+            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+        } else if cp >= 56320 && cp <= 57343 {
+            return Err(self.fail("a \\u low surrogate has no high surrogate before it"))
+        }
+        return Ok(chr(cp))
+    }
+
+    fn hex4(var self) -> Result<int, str> {
+        var n = 0
+        for i in 0..4 {
+            let b = self.peek()
+            var d = -1
+            if b >= 48 && b <= 57 { d = b - 48 }
+            if b >= 97 && b <= 102 { d = b - 87 }
+            if b >= 65 && b <= 70 { d = b - 55 }
+            if d < 0 { return Err(self.fail("expected four hex digits after \\u")) }
+            n = n * 16 + d
+            self.pos += 1
+        }
+        return Ok(n)
+    }
+
+    fn digits(var self) -> int {
+        let from = self.pos
+        while self.peek() >= 48 && self.peek() <= 57 { self.pos += 1 }
+        return self.pos - from
+    }
+
+    fn number(var self) -> Result<Json, str> {
+        let start = self.pos
+        let r = json_num(self.src, start)
+        if r >= 0 {  # the usual case; otherwise the steps below find where the number goes wrong
+            self.pos = r / 2
+            if r % 2 == 0 { return Ok(Json.Int(nls_json_int(self.src, start, self.pos))) }
+            return Ok(Json.Float(nls_json_float(self.src, start, self.pos)))
+        }
+        if self.peek() == 45 { self.pos += 1 }
+        let first = self.peek()
+        let n = self.digits()
+        if n == 0 { return Err(self.fail("expected a digit")) }
+        if first == 48 && n > 1 {
+            self.pos = start
+            return Err(self.fail("a number cannot start with 0"))
+        }
+        if self.peek() == 46 {
+            self.pos += 1
+            if self.digits() == 0 { return Err(self.fail("expected a digit after the decimal point")) }
+        }
+        if self.peek() == 101 || self.peek() == 69 {
+            self.pos += 1
+            if self.peek() == 43 || self.peek() == 45 { self.pos += 1 }
+            if self.digits() == 0 { return Err(self.fail("expected a digit in the exponent")) }
+        }
+        return Err(self.fail("expected a number"))
+    }
+}
+
+
+# -- typed reading and writing ---------------------------------------------------------------------------------------
+#
+# A type that implements Encode and Decode goes straight between JSON text and its own fields, with no Json tree in
+# between. @derive writes both impls from the declaration (see docs/reference/stdlib.md for the attributes):
+#
+#     @derive(json.Encode, json.Decode)
+#     struct Point { x: int, y: int }
+#
+#     let text = json.encode(Point { x: 1, y: 2 })          # {"x":1,"y":2}
+#     let p: Result<Point, str> = json.decode(text)
+#
+# A Decoder stops at the first thing that does not fit (a string where an int should be, a missing comma) and every
+# call after that returns an empty value; json.decode then gives the error, with its line and column.
+
+pub trait Encode { fn encode(self, e: Encoder) }
+pub trait Decode { fn decode(d: Decoder) -> Self }
+
+# Writes JSON text into one buffer. Calls follow the shape of the document: begin_object, then key and a value for
+# each member, then end_object; begin_array, the values, end_array.
+#
+# It writes a comma after every value and after every closing bracket, and a closing bracket replaces the comma
+# before it, so it keeps no state besides the text.
+pub struct Encoder { out: bytes }
+
+impl Encoder {
+    pub fn new() -> Encoder { return Encoder { out: bytes.with_capacity(256) } }
+    pub fn begin_object(self) { self.out.push(123) }
+    pub fn end_object(self) { self.close(125) }
+    pub fn begin_array(self) { self.out.push(91) }
+    pub fn end_array(self) { self.close(93) }
+    pub fn key(self, k: str) {
+        nls_json_put_str(self.out, k)
+        self.out.push(58)
+    }
+    pub fn int(self, n: int) {
+        nls_json_put_int(self.out, n)
+        self.out.push(44)
+    }
+    pub fn float(self, f: float) {
+        nls_json_put_float(self.out, f)
+        self.out.push(44)
+    }
+    pub fn str(self, s: str) {
+        nls_json_put_str(self.out, s)
+        self.out.push(44)
+    }
+    pub fn bool(self, b: bool) {
+        if b { self.out.extend_str("true,") } else { self.out.extend_str("false,") }
+    }
+    pub fn null(self) { self.out.extend_str("null,") }
+    # The text written so far.
+    pub fn text(self) -> str {
+        let n = self.out.len()
+        if n == 0 || self.out[n - 1] != 44 { return nls_json_text(self.out) }
+        let _ = self.out.pop()  # the comma after the last value
+        let t = nls_json_text(self.out)
+        self.out.push(44)
+        return t
+    }
+
+    fn close(self, c: int) {
+        let n = self.out.len()
+        if n > 0 && self.out[n - 1] == 44 { self.out[n - 1] = c } else { self.out.push(c) }
+        self.out.push(44)
+    }
+}
+
+# Reads JSON text one value at a time, in the order the calls ask for them.
+#
+# Its state is a list, so that every copy of the Decoder shares it: the position, whether a bracket was just
+# opened, the first error's code and position, and the depth. After an error every call returns an empty value.
+pub struct Decoder { src: str, st: [int], keys: [str], why: [str] }
+
+impl Decoder {
+    pub fn new(src: str) -> Decoder {
+        var keys: [str] = []
+        for _ in 0..256 { keys.push("") }
+        return Decoder { src: src, st: [0, 0, 0, 0, 0], keys: keys, why: [] }
+    }
+    pub fn begin_object(self) { let _ = self.open(123) }
+    # Whether another member follows; false at the closing brace, which it reads. Call key next when it is true.
+    pub fn more_in_object(self) -> bool { return self.more(125) }
+    # The next key and the : after it ("" after an error). A key with no escapes comes from the key cache.
+    pub fn key(self) -> str {
+        if self.st[2] != 0 { return "" }
+        let a = self.st[0] + 1
+        let e = nls_json_scan(self.src, a)
+        var k = ""
+        if nls_byte_at(self.src, e) == 34 {
+            k = nls_json_key(self.keys, self.src, a, e)
+            self.st[0] = e + 1
+        } else {
+            k = self.string()
+            if self.st[2] != 0 { return "" }
+        }
+        let p = nls_json_ws(self.src, self.st[0])
+        if nls_byte_at(self.src, p) != 58 {
+            self.st[0] = p
+            let _ = self.stop(10, p)
+            return k
+        }
+        self.st[0] = p + 1
+        return k
+    }
+    pub fn begin_array(self) { let _ = self.open(91) }
+    # Whether another element follows; false at the closing bracket, which it reads.
+    pub fn more_in_array(self) -> bool { return self.more(93) }
+    pub fn int(self) -> int {
+        if self.st[2] != 0 { return 0 }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[1] = 0
+        let r = json_num(self.src, p)
+        if r < 0 || (r & 1) == 1 {
+            self.st[0] = p
+            let _ = self.stop(1, p)
+            return 0
+        }
+        self.st[0] = r >> 1
+        return nls_json_int(self.src, p, r >> 1)
+    }
+    # Any number, as a float.
+    pub fn float(self) -> float {
+        if self.st[2] != 0 { return 0.0 }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[1] = 0
+        let r = json_num(self.src, p)
+        if r < 0 {
+            self.st[0] = p
+            let _ = self.stop(2, p)
+            return 0.0
+        }
+        self.st[0] = r >> 1
+        return nls_json_float(self.src, p, r >> 1)
+    }
+    pub fn str(self) -> str {
+        if self.st[2] != 0 { return "" }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[0] = p
+        self.st[1] = 0
+        if nls_byte_at(self.src, p) != 34 { return self.stop_str(4, p) }
+        let e = nls_json_scan(self.src, p + 1)
+        if nls_byte_at(self.src, e) == 34 {  # no escapes, the usual case
+            self.st[0] = e + 1
+            return self.src.slice(p + 1, e)
+        }
+        return self.string()
+    }
+    pub fn bool(self) -> bool {
+        if self.st[2] != 0 { return false }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[1] = 0
+        let w = json_lit(self.src, p)
+        if w == 1 {
+            self.st[0] = p + 4
+            return true
+        }
+        self.st[0] = p
+        if w == 2 {
+            self.st[0] = p + 5
+            return false
+        }
+        return self.stop(3, p)
+    }
+    # Reads a null when one is next and says so; otherwise reads nothing.
+    pub fn null(self) -> bool {
+        if self.st[2] != 0 { return false }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[1] = 0
+        if json_lit(self.src, p) != 3 {
+            self.st[0] = p
+            return false
+        }
+        self.st[0] = p + 4
+        return true
+    }
+    # Reads past one value of any kind, such as a member the type does not have.
+    pub fn skip(self) { let _ = self.skip_value() }
+    pub fn failed(self) -> bool { return self.st[2] != 0 }
+    # Stops with this error at the current position, unless there is an error already, as for a value that reads
+    # well but does not fit the type.
+    pub fn fail(self, message: str) {
+        if self.failed() { return }
+        self.why.push(message)
+        let _ = self.stop(21, self.st[0])
+    }
+    # Stops with the error that a member the type needs is not in the object (call it after the closing brace).
+    pub fn missing(self, field: str) { self.fail("missing field " + quote(field)) }
+    # The next character, without reading it (-1 at the end or after an error): 34 for a string, 123 for an
+    # object, 91 for an array.
+    pub fn peek(self) -> int {
+        if self.st[2] != 0 { return -1 }
+        return nls_byte_at(self.src, self.space())
+    }
+
+    # The first error, as json.parse words it, or None.
+    pub fn error(self) -> Option<str> {
+        let code = self.st[2]
+        if code == 0 { return None }
+        let r = Reader { src: self.src, pos: self.st[3], depth: 0, keys: [] }
+        if code == 21 { return Some(r.fail(self.why[0])) }
+        return Some(r.fail(decode_message(code)))
+    }
+
+    # Records the first error: its code and where it is. False, for the callers to return.
+    fn stop(self, code: int, at: int) -> bool {
+        if self.st[2] == 0 {
+            self.st[2] = code
+            self.st[3] = at
+        }
+        return false
+    }
+
+    # Moves past JSON space and returns the position.
+    fn space(self) -> int {
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[0] = p
+        return p
+    }
+
+    # Starts a value: false after an earlier error. A bracket is no longer just opened.
+    fn start(self) -> bool {
+        if self.st[2] != 0 { return false }
+        self.st[1] = 0
+        let _ = self.space()
+        return true
+    }
+
+    # { or [
+    fn open(self, c: int) -> bool {
+        if self.st[2] != 0 { return false }
+        let p = nls_json_ws(self.src, self.st[0])
+        self.st[0] = p
+        self.st[1] = 0
+        if nls_byte_at(self.src, p) != c {
+            if c == 123 { return self.stop(5, p) }
+            return self.stop(6, p)
+        }
+        self.st[4] += 1
+        if self.st[4] > max_depth() { return self.stop(17, p) }
+        self.st[0] = p + 1
+        self.st[1] = 1
+        return true
+    }
+
+    # Whether another member or element follows; false at the closing bracket, which it reads. In an object it
+    # stops at the key's opening quote.
+    fn more(self, close: int) -> bool {
+        if self.st[2] != 0 { return false }
+        var p = nls_json_ws(self.src, self.st[0])
+        self.st[0] = p
+        var c = nls_byte_at(self.src, p)
+        if c == close {
+            self.st[1] = 0
+            self.st[0] = p + 1
+            self.st[4] -= 1
+            return false
+        }
+        if self.st[1] != 0 {
+            self.st[1] = 0
+        } else {
+            if c != 44 {
+                if close == 125 { return self.stop(7, p) }
+                return self.stop(8, p)
+            }
+            p = nls_json_ws(self.src, p + 1)
+            self.st[0] = p
+            c = nls_byte_at(self.src, p)
+        }
+        if close == 125 && c != 34 { return self.stop(9, p) }
+        if close == 93 && c < 0 { return self.stop(16, p) }
+        return true
+    }
+
+    # The string whose opening quote is at the position, escapes decoded; "" after an error. The end is found
+    # first, so a string that is not closed, or a control character in it, is the error before any bad escape.
+    fn string(self) -> str {
+        let s = self.src
+        let a = self.st[0] + 1
+        var p = nls_json_scan(s, a)
+        if nls_byte_at(s, p) == 34 {
+            self.st[0] = p + 1
+            return s.slice(a, p)
+        }
+        var q = p
+        while true {
+            let c = nls_byte_at(s, q)
+            if c < 0 { return self.stop_str(13, q) }
+            if c == 34 { break }
+            if c < 32 { return self.stop_str(14, q) }
+            if c == 92 { q += 2 } else { q += 1 }
+        }
+        var parts: [str] = [s.slice(a, p)]
+        while p < q {
+            if nls_byte_at(s, p) != 92 {
+                let from = p
+                p = nls_json_scan(s, p)
+                parts.push(s.slice(from, p))
+                continue
+            }
+            let e = nls_byte_at(s, p + 1)
+            p += 2
+            if e == 34 {
+                parts.push("\"")
+            } else if e == 92 {
+                parts.push("\\")
+            } else if e == 47 {
+                parts.push("/")
+            } else if e == 98 {
+                parts.push(chr(8))
+            } else if e == 102 {
+                parts.push(chr(12))
+            } else if e == 110 {
+                parts.push("\n")
+            } else if e == 114 {
+                parts.push("\r")
+            } else if e == 116 {
+                parts.push("\t")
+            } else if e == 117 {
+                var cp = hex4(s, p)
+                if cp < 0 { return self.stop_str(15, p) }
+                p += 4
+                if cp >= 55296 && cp <= 56319 {  # a high surrogate: a low one must follow
+                    var lo = -1
+                    if nls_byte_at(s, p) == 92 && nls_byte_at(s, p + 1) == 117 { lo = hex4(s, p + 2) }
+                    if lo < 56320 || lo > 57343 { return self.stop_str(19, p) }
+                    p += 6
+                    cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                } else if cp >= 56320 && cp <= 57343 {
+                    return self.stop_str(20, p)
+                }
+                parts.push(chr(cp))
+            } else {
+                return self.stop_str(12, p - 1)
+            }
+        }
+        self.st[0] = q + 1
+        return nls_str_join(parts, "")
+    }
+
+    fn stop_str(self, code: int, at: int) -> str {
+        let _ = self.stop(code, at)
+        return ""
+    }
+
+    fn skip_value(self) -> bool {
+        if !self.start() { return false }
+        let p = self.st[0]
+        let c = nls_byte_at(self.src, p)
+        if c == 123 || c == 91 {
+            var close = 93
+            if c == 123 { close = 125 }
+            if !self.open(c) { return false }
+            while self.more(close) {
+                if close == 125 { let _ = self.key() }
+                if !self.skip_value() { return false }
+            }
+            return self.st[2] == 0
+        }
+        if c == 34 {
+            let _ = self.string()
+            return self.st[2] == 0
+        }
+        let r = json_num(self.src, p)
+        if r >= 0 {
+            self.st[0] = r / 2
+            return true
+        }
+        let w = json_lit(self.src, p)
+        if w == 2 {
+            self.st[0] = p + 5
+            return true
+        }
+        if w != 0 {
+            self.st[0] = p + 4
+            return true
+        }
+        return self.stop(16, p)
+    }
+
+    # Only space may follow the value.
+    fn finish(self) {
+        if self.st[2] != 0 { return }
+        let p = self.space()
+        if p < self.src.len() { let _ = self.stop(18, p) }
+    }
+}
+
+# The four hex digits at p as a number, or -1.
+fn hex4(s: str, p: int) -> int {
+    var n = 0
+    for i in 0..4 {
+        let b = nls_byte_at(s, p + i)
+        var d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        if b >= 97 && b <= 102 { d = b - 87 }
+        if b >= 65 && b <= 70 { d = b - 55 }
+        if d < 0 { return -1 }
+        n = n * 16 + d
+    }
+    return n
+}
+
+fn decode_message(code: int) -> str {
+    if code == 1 { return "expected an int" }
+    if code == 2 { return "expected a number" }
+    if code == 3 { return "expected true or false" }
+    if code == 4 { return "expected a string" }
+    if code == 5 { return "expected an object" }
+    if code == 6 { return "expected an array" }
+    if code == 7 { return "expected , or } in an object" }
+    if code == 8 { return "expected , or ] in an array" }
+    if code == 9 { return "expected a key in double quotes" }
+    if code == 10 { return "expected : after a key" }
+    if code == 12 { return "unknown escape in a string" }
+    if code == 13 { return "a string is not closed" }
+    if code == 14 { return "a control character must be escaped inside a string" }
+    if code == 15 { return "expected four hex digits after \\u" }
+    if code == 16 { return "expected a value" }
+    if code == 17 { return "nested deeper than " + str(max_depth()) + " levels" }
+    if code == 18 { return "unexpected text after the value" }
+    if code == 19 { return "a \\u surrogate pair is not complete" }
+    return "a \\u low surrogate has no high surrogate before it"
+}
+
+impl Encode for int { fn encode(self, e: Encoder) { e.int(self) } }
+impl Encode for float { fn encode(self, e: Encoder) { e.float(self) } }
+impl Encode for bool { fn encode(self, e: Encoder) { e.bool(self) } }
+impl Encode for str { fn encode(self, e: Encoder) { e.str(self) } }
+impl Decode for int { fn decode(d: Decoder) -> int { return d.int() } }
+impl Decode for float { fn decode(d: Decoder) -> float { return d.float() } }
+impl Decode for bool { fn decode(d: Decoder) -> bool { return d.bool() } }
+impl Decode for str { fn decode(d: Decoder) -> str { return d.str() } }
+
+# v as compact JSON text.
+pub fn encode<T: Encode>(v: T) -> str {
+    let e = Encoder.new()
+    v.encode(e)
+    return e.text()
+}
+
+# xs as a JSON array.
+pub fn encode_list<T: Encode>(xs: [T]) -> str {
+    let e = Encoder.new()
+    write_list(e, xs)
+    return e.text()
+}
+
+# The value of type T in the text, or the first error with its line and column.
+pub fn decode<T: Decode>(s: str) -> Result<T, str> {
+    let d = Decoder.new(s)
+    let v = T.decode(d)
+    d.finish()
+    match d.error() {
+        Some(e) => return Err(e)
+        None => return Ok(v)
+    }
+}
+
+# A JSON array of T values.
+pub fn decode_list<T: Decode>(s: str) -> Result<[T], str> {
+    let d = Decoder.new(s)
+    let xs: [T] = read_list(d)
+    d.finish()
+    match d.error() {
+        Some(e) => return Err(e)
+        None => return Ok(xs)
+    }
+}
+
+# Writes xs as an array, inside an encode.
+pub fn write_list<T: Encode>(e: Encoder, xs: [T]) {
+    e.begin_array()
+    for x in xs { x.encode(e) }
+    e.end_array()
+}
+
+# Reads one value of type T, inside a decode: the same as T.decode(d), for a T the call cannot name.
+pub fn read<T: Decode>(d: Decoder) -> T { return T.decode(d) }
+
+# Reads an array of T values, inside a decode.
+pub fn read_list<T: Decode>(d: Decoder) -> [T] {
+    var xs: [T] = []
+    d.begin_array()
+    while d.more_in_array() { xs.push(T.decode(d)) }
+    return xs
+}

@@ -1,0 +1,1462 @@
+# Moved from tests/selfhost/test_check.py. Each expected output is the Python compiler's (tests/selfhost/dump.py).
+=== test_checked_matches[fn main() { print(abs("a")) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(abs("a")) }
+--- out
+error	1	0	line 1: abs needs a number, not str
+=== test_checked_matches[fn f() -> int { return 1 }\nfn main() { f() = 2 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() -> int { return 1 }
+fn main() { f() = 2 }
+--- out
+error	2	13	line 2: only a name, a field or a list element can be assigned to
+=== test_checked_matches[fn main() { var x = 1\n x += 1.5 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { var x = 1
+ x += 1.5 }
+--- out
+error	2	0	line 2: += would change an int into a float
+=== test_checked_matches[struct P { x: int }\nfn mk() -> P { return P { x: 1 } }\nfn main() { mk().x = 2 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn mk() -> P { return P { x: 1 } }
+fn main() { mk().x = 2 }
+--- out
+error	3	0	line 3: cannot assign to a field of a temporary value
+=== test_checked_matches[fn main() { var x = 1\n (x) = 2 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { var x = 1
+ (x) = 2 }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "x" true int (Lit 1 int 1)) (Assign 2 "=" (Name 2 int "x") (Lit 2 int 2))])
+=== test_checked_matches[fn main() { let a: Atomic<int> = atomic(1) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let a: Atomic<int> = atomic(1) }
+--- out
+error	1	0	line 1: Atomic takes no type arguments: it holds one int
+=== test_checked_matches[fn main() { let a = atomic() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let a = atomic() }
+--- out
+error	1	0	line 1: atomic takes 1 argument (its starting int), got 0
+=== test_checked_matches[fn main() { let a: Atomic = atomic(1)\n a.set(2)\n let b = a.add(3)\n let c = a.swap(4)\n let d = a.compare_and_set(4, 5)\n print(a.get(), b, c, d) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let a: Atomic = atomic(1)
+ a.set(2)
+ let b = a.add(3)
+ let c = a.swap(4)
+ let d = a.compare_and_set(4, 5)
+ print(a.get(), b, c, d) }
+--- out
+threads true
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "a" false Atomic (Call 1 Atomic "atomic" false false [(Lit 1 int 1)])) (Expr 2 (Method 2 void "set" false (Name 2 Atomic "a") [(Lit 2 int 2)] nil nil false nil)) (Let 3 "b" false int (Method 3 int "add" false (Name 3 Atomic "a") [(Lit 3 int 3)] nil nil false nil)) (Let 4 "c" false int (Method 4 int "swap" false (Name 4 Atomic "a") [(Lit 4 int 4)] nil nil false nil)) (Let 5 "d" false bool (Method 5 bool "compare_and_set" false (Name 5 Atomic "a") [(Lit 5 int 4) (Lit 5 int 5)] nil nil false nil)) (Expr 6 (Call 6 void "print" false false [(Method 6 int "get" false (Name 6 Atomic "a") [] nil nil false nil) (Name 6 int "b") (Name 6 int "c") (Name 6 bool "d")]))])
+=== test_checked_matches[fn main() { print(len()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(len()) }
+--- out
+error	1	0	line 1: len takes 1 argument, got 0
+=== test_checked_matches[fn print(x: int) {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn print(x: int) {}
+fn main() {}
+--- out
+error	1	0	line 1: 'print' is a built-in function
+=== test_checked_matches[fn main() { let b = bytes.zeros(4)\n let c = bytes.from_hex("00")\n print(b.len(), c) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let b = bytes.zeros(4)
+ let c = bytes.from_hex("00")
+ print(b.len(), c) }
+--- out
+enum "Option<bytes>" [<"Some" [bytes]> <"None" []>]
+inst "Option<bytes>" "Option" [bytes]
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "b" false bytes (Method 1 bytes "zeros" true "bytes" [(Lit 1 int 4)] nil nil true nil)) (Let 2 "c" false #Option<bytes> (Method 2 #Option<bytes> "from_hex" true "bytes" [(Lit 2 str "00")] nil nil true nil)) (Expr 3 (Call 3 void "print" false false [(Method 3 int "len" false (Name 3 bytes "b") [] nil nil false nil) (Name 3 #Option<bytes> "c")]))])
+=== test_checked_matches[fn f(a: int) {}\nfn main() { f(1, 2) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f(a: int) {}
+fn main() { f(1, 2) }
+--- out
+error	2	0	line 2: f takes 1 arguments, got 2
+=== test_checked_matches[fn main() { let c: Channel<int> = channel(1, 2) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let c: Channel<int> = channel(1, 2) }
+--- out
+error	1	0	line 1: channel takes 0 or 1 arguments (a capacity), got 2
+=== test_checked_matches[fn main() { let c: Channel<int> = channel(4)\n c.send(1)\n let a = c.recv()\n let b = c.try_recv()\n c.close()\n print(c.len(), c.is_closed())\n for v in c { print(v) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let c: Channel<int> = channel(4)
+ c.send(1)
+ let a = c.recv()
+ let b = c.try_recv()
+ c.close()
+ print(c.len(), c.is_closed())
+ for v in c { print(v) } }
+--- out
+enum "Option<int>" [<"Some" [int]> <"None" []>]
+inst "Option<int>" "Option" [int]
+threads true
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "c" false Channel<int> (Call 1 Channel<int> "channel" false false [(Lit 1 int 4)])) (Expr 2 (Method 2 void "send" false (Name 2 Channel<int> "c") [(Lit 2 int 1)] nil nil false nil)) (Let 3 "a" false #Option<int> (Method 3 #Option<int> "recv" false (Name 3 Channel<int> "c") [] nil nil false nil)) (Let 4 "b" false #Option<int> (Method 4 #Option<int> "try_recv" false (Name 4 Channel<int> "c") [] nil nil false nil)) (Expr 5 (Method 5 void "close" false (Name 5 Channel<int> "c") [] nil nil false nil)) (Expr 6 (Call 6 void "print" false false [(Method 6 int "len" false (Name 6 Channel<int> "c") [] nil nil false nil) (Method 6 bool "is_closed" false (Name 6 Channel<int> "c") [] nil nil false nil)])) (ForEach 7 "v" (Name 7 Channel<int> "c") [(Expr 7 (Call 7 void "print" false false [(Name 7 int "v")]))])])
+=== test_checked_matches[fn main() { let c = channel() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let c = channel() }
+--- out
+error	1	0	line 1: channel() needs to know what it carries: let c: Channel<int> = channel()
+=== test_checked_matches[fn ap(f: fn() -> int) -> int { return f() }\nfn main() { print(ap(fn() { print(1) })) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn ap(f: fn() -> int) -> int { return f() }
+fn main() { print(ap(fn() { print(1) })) }
+--- out
+error	2	0	line 2: this closure can reach its end without returning an int
+=== test_checked_matches[fn main() { let f = fn() => print(1)\n let g: fn() -> int = fn() => print(1) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let f = fn() => print(1)
+ let g: fn() -> int = fn() => print(1) }
+--- out
+error	2	0	line 2: expected an int, found a void
+=== test_checked_matches[struct S { a: int, a: int }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct S { a: int, a: int }
+fn main() {}
+--- out
+error	1	0	line 1: struct S has two fields named 'a'
+=== test_checked_matches[fn f() {}\nfn f() {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() {}
+fn f() {}
+fn main() {}
+--- out
+error	2	0	line 2: function 'f' is defined twice
+=== test_checked_matches[enum E { A, A }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A, A }
+fn main() {}
+--- out
+error	1	0	line 1: enum E has two variants named 'A'
+=== test_checked_matches[enum E { A(int), B }\nfn main() { let e = E.A(1, 2) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A(int), B }
+fn main() { let e = E.A(1, 2) }
+--- out
+error	2	0	line 2: E.A holds 1 values, 2 given
+=== test_checked_matches[enum E { A, B }\nfn main() { let e = E.C }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A, B }
+fn main() { let e = E.C }
+--- out
+error	2	0	line 2: E has no variant 'C'
+=== test_checked_matches[extern fn f(m: {str: int})\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+extern fn f(m: {str: int})
+fn main() {}
+--- out
+error	1	0	line 1: extern functions take and return int, float, bool, str and lists of those, not {str: int}
+=== test_checked_matches[extern fn nls_map_scap(m: {str: int}) -> int\nfn main() { let m: {str: int} = {}\n print(nls_map_scap(m)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+extern fn nls_map_scap(m: {str: int}) -> int
+fn main() { let m: {str: int} = {}
+ print(nls_map_scap(m)) }
+--- out
+map {str:int}
+threads false
+tasks false
+tensors false
+extern (Func 1 "nls_map_scap" "" "" nil [<"m" {str:int}>] int "")
+func (Func 2 "main" "" "" nil [] void "" [(Let 2 "m" false {str:int} (Map 2 {str:int} [])) (Expr 3 (Call 3 void "print" false false [(Call 3 int "nls_map_scap" true true [(Name 3 {str:int} "m")])]))])
+=== test_checked_matches[extern fn nls_os_pid() -> int\nfn main() { let f = nls_os_pid }\n]
+--- src nlsc=checked at=$WORK/main.nls
+extern fn nls_os_pid() -> int
+fn main() { let f = nls_os_pid }
+--- out
+error	2	0	line 2: nls_os_pid is an extern (C) function; wrap it to pass it: fn(x) => nls_os_pid(x)
+=== test_checked_matches[struct H { f: fn(int) -> int }\nfn main() { let h = H { f: fn(x) => x + 1 }\n print(h.f(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct H { f: fn(int) -> int }
+fn main() { let h = H { f: fn(x) => x + 1 }
+ print(h.f(1)) }
+--- out
+struct "H" [<"f" fn(int)->int>]
+threads false
+tasks false
+tensors false
+func (Func 2 "main" "" "" nil [] void "" [(Let 2 "h" false %H (StructLit 2 %H "H" [<"f" (Lambda 2 fn(int)->int ["x"] [] [(Return 2 (Binary 2 int "+" (Name 2 int "x") (Lit 2 int 1)))])>])) (Expr 3 (Call 3 void "print" false false [(Invoke 3 int (Field 3 fn(int)->int (Name 3 %H "h") "f") [(Lit 3 int 1)])]))])
+=== test_checked_matches[fn main() { print(float(true)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(float(true)) }
+--- out
+error	1	0	line 1: cannot convert bool to float
+=== test_checked_matches[fn main() { let xs = [1, 2, 3.5]\n print(xs) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let xs = [1, 2, 3.5]
+ print(xs) }
+--- out
+list [float]
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "xs" false [float] (List 1 [float] [(Call 1 float "float" false false [(Lit 1 int 1)]) (Call 1 float "float" false false [(Lit 1 int 2)]) (Lit 1 float 3.5)])) (Expr 2 (Call 2 void "print" false false [(Name 2 [float] "xs")]))])
+=== test_checked_matches[fn main() { for x in 5 { print(x) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { for x in 5 { print(x) } }
+--- out
+error	1	0	line 1: for ... in needs a list, a map, bytes, a Channel or a range a..b, not an int
+=== test_checked_matches[enum E<T> { A(T), B }\nfn main() { let e = E.A(1, 2) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E<T> { A(T), B }
+fn main() { let e = E.A(1, 2) }
+--- out
+error	2	0	line 2: E.A holds 1 values, 2 given
+=== test_checked_matches[enum E<T> { A(T), B }\nfn main() { let e = E.C(1) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E<T> { A(T), B }
+fn main() { let e = E.C(1) }
+--- out
+error	2	0	line 2: E has no variant or method 'C'
+=== test_checked_matches[fn id<T>(x: T) -> T { return x }\nfn main() { print(id(1, 2)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn id<T>(x: T) -> T { return x }
+fn main() { print(id(1, 2)) }
+--- out
+error	2	0	line 2: id takes 1 arguments, got 2
+=== test_checked_matches[struct B<T> { v: T }\nimpl B<T> { fn get(self) -> T { return self.v } }\nimpl B<T> { fn get(self) -> T { return self.v } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+impl B<T> { fn get(self) -> T { return self.v } }
+impl B<T> { fn get(self) -> T { return self.v } }
+fn main() {}
+--- out
+error	3	0	line 3: B has two methods named 'get'
+=== test_checked_matches[struct B<T> { v: T }\nimpl B<T> { fn v(self) -> T { return self.v } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+impl B<T> { fn v(self) -> T { return self.v } }
+fn main() {}
+--- out
+error	2	0	line 2: B has a field and a method named 'v'
+=== test_checked_matches[struct B<T> { v: T }\nimpl B { fn get(self) -> int { return 1 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+impl B { fn get(self) -> int { return 1 } }
+fn main() {}
+--- out
+error	2	0	line 2: write impl B<T>: B takes 1 type argument
+=== test_checked_matches[impl Q<T> { fn f(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+impl Q<T> { fn f(self) {} }
+fn main() {}
+--- out
+error	1	0	line 1: impl for Q: methods can only be added in the module that declares the type
+=== test_checked_matches[fn s<T: Ord>(x: T) -> T { return x }\nstruct P { x: int }\nfn main() { let f: fn(P) -> P = s }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn s<T: Ord>(x: T) -> T { return x }
+struct P { x: int }
+fn main() { let f: fn(P) -> P = s }
+--- out
+error	3	0	line 3: P does not implement Ord, which s needs for T; add impl Ord for P { fn cmp(self, other: P) -> int }
+=== test_checked_matches[fn id<T>(x: T) -> T { return x }\nfn ap<T>(x: T) -> T { let f: fn(T) -> T = id\n return f(x) }\nfn main() { print(ap(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn id<T>(x: T) -> T { return x }
+fn ap<T>(x: T) -> T { let f: fn(T) -> T = id
+ return f(x) }
+fn main() { print(ap(1)) }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 4 "main" "" "" nil [] void "" [(Expr 4 (Call 4 void "print" false false [(Call 4 int "ap<int>" true false [(Lit 4 int 1)])]))])
+func (Func 2 "ap<int>" "" "" nil [<"x" int>] int "" [(Let 2 "f" false fn(int)->int (FuncRef 2 fn(int)->int "id<int>")) (Return 3 (Invoke 3 int (Name 3 fn(int)->int "f") [(Name 3 int "x")]))])
+func (Func 1 "id<int>" "" "" nil [<"x" int>] int "" [(Return 1 (Name 1 int "x"))])
+=== test_checked_matches[fn k<T, U>(x: T) -> T { return x }\nfn main() { let f: fn(int) -> int = k }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn k<T, U>(x: T) -> T { return x }
+fn main() { let f: fn(int) -> int = k }
+--- out
+error	2	0	line 2: cannot tell what U is for k here
+=== test_checked_matches[fn id<T>(x: T) -> T { return x }\nfn main() { let f: fn(int) -> int = id\n let g: fn(int) -> int = id\n print(f(1), g(2)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn id<T>(x: T) -> T { return x }
+fn main() { let f: fn(int) -> int = id
+ let g: fn(int) -> int = id
+ print(f(1), g(2)) }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 2 "main" "" "" nil [] void "" [(Let 2 "f" false fn(int)->int (FuncRef 2 fn(int)->int "id<int>")) (Let 3 "g" false fn(int)->int (FuncRef 3 fn(int)->int "id<int>")) (Expr 4 (Call 4 void "print" false false [(Invoke 4 int (Name 4 fn(int)->int "f") [(Lit 4 int 1)]) (Invoke 4 int (Name 4 fn(int)->int "g") [(Lit 4 int 2)])]))])
+func (Func 1 "id<int>" "" "" nil [<"x" int>] int "" [(Return 1 (Name 1 int "x"))])
+=== test_checked_matches[fn id<T>(x: T) -> T { return x }\nfn main() { let f = id }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn id<T>(x: T) -> T { return x }
+fn main() { let f = id }
+--- out
+error	2	0	line 2: id is generic: use it where its type is known, e.g. let f: fn(int) -> int = id
+=== test_checked_matches[enum L<T> { Nil, Cons(T, [L<[T]>]) }\nfn main() { let l: L<int> = L.Nil }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum L<T> { Nil, Cons(T, [L<[T]>]) }
+fn main() { let l: L<int> = L.Nil }
+--- out
+error	1	0	line 1: the type L keeps growing as it is expanded (L<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[...)
+=== test_checked_matches[struct S<T> { v: [T] }\nimpl S<T> { fn new() -> S<T> { return S { v: [] } } }\nfn main() { let s: S<int> = S.new(1) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct S<T> { v: [T] }
+impl S<T> { fn new() -> S<T> { return S { v: [] } } }
+fn main() { let s: S<int> = S.new(1) }
+--- out
+error	3	0	line 3: S.new takes 0 arguments, got 1
+=== test_checked_matches[struct S<T> { v: [T] }\nfn main() { let s = S.nope() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct S<T> { v: [T] }
+fn main() { let s = S.nope() }
+--- out
+error	2	0	line 2: S has no variant or method 'nope'
+=== test_checked_matches[struct S<T> { v: [T] }\nimpl S<T> { fn get(self) -> int { return 1 } }\nfn main() { let s = S.get() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct S<T> { v: [T] }
+impl S<T> { fn get(self) -> int { return 1 } }
+fn main() { let s = S.get() }
+--- out
+error	3	0	line 3: S.get needs a value: call it as value.get(...)
+=== test_checked_matches[fn main() { let c: Channel<int, str> = channel() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let c: Channel<int, str> = channel() }
+--- out
+error	1	0	line 1: Channel takes one type argument: Channel<T>
+=== test_checked_matches[fn ap<T>(f: fn(T) -> T, x: T) -> T { let g: fn(T) -> T = f\n let c: Channel<T> = channel()\n return g(x) }\nfn main() { print(ap(fn(x) => x + 1, 1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn ap<T>(f: fn(T) -> T, x: T) -> T { let g: fn(T) -> T = f
+ let c: Channel<T> = channel()
+ return g(x) }
+fn main() { print(ap(fn(x) => x + 1, 1)) }
+--- out
+threads true
+tasks false
+tensors false
+func (Func 4 "main" "" "" nil [] void "" [(Expr 4 (Call 4 void "print" false false [(Call 4 int "ap<int>" true false [(Lambda 4 fn(int)->int ["x"] [] [(Return 4 (Binary 4 int "+" (Name 4 int "x") (Lit 4 int 1)))]) (Lit 4 int 1)])]))])
+func (Func 1 "ap<int>" "" "" nil [<"f" fn(int)->int> <"x" int>] int "" [(Let 1 "g" false fn(int)->int (Name 1 fn(int)->int "f")) (Let 2 "c" false Channel<int> (Call 2 Channel<int> "channel" false false [])) (Return 3 (Invoke 3 int (Name 3 fn(int)->int "g") [(Name 3 int "x")]))])
+=== test_checked_matches[struct P { x: int }\nfn f<P>(x: P) {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn f<P>(x: P) {}
+fn main() {}
+--- out
+struct "P" [<"x" int>]
+threads false
+tasks false
+tensors false
+func (Func 3 "main" "" "" nil [] void "" [])
+=== test_checked_matches[trait T { fn a(self) }\nstruct B<T> { v: T }\nimpl T for B { fn a(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+struct B<T> { v: T }
+impl T for B { fn a(self) {} }
+fn main() {}
+--- out
+error	3	0	line 3: write impl T for B<T>: B takes 1 type argument
+=== test_checked_matches[impl Eq for int { fn eq(self, o: int) -> bool { return true } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+impl Eq for int { fn eq(self, o: int) -> bool { return true } }
+fn main() {}
+--- out
+error	1	0	line 1: impl Eq for int: only traits declared in this module can be added to int
+=== test_checked_matches[struct P { x: int }\nimpl Eq for P { fn eq(self, o: P) -> bool { return true }\n fn ne<U>(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl Eq for P { fn eq(self, o: P) -> bool { return true }
+ fn ne<U>(self) {} }
+fn main() {}
+--- out
+error	3	20	line 3: method ne cannot have type parameters of its own yet; put them on the impl
+=== test_checked_matches[struct P { x: int }\nimpl P<T> { fn get(self) -> int { return 1 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P<T> { fn get(self) -> int { return 1 } }
+fn main() {}
+--- out
+error	2	0	line 2: P has no type parameters
+=== test_checked_matches[trait T { fn a(self) }\nstruct P { x: int }\nimpl T for P<U> { fn a(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+struct P { x: int }
+impl T for P<U> { fn a(self) {} }
+fn main() {}
+--- out
+error	3	0	line 3: P has no type parameters
+=== test_checked_matches[trait T { fn a(self) }\nstruct P { x: int }\nimpl T for P { fn a<U>(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+struct P { x: int }
+impl T for P { fn a<U>(self) {} }
+fn main() {}
+--- out
+error	3	33	line 3: method a cannot have type parameters of its own yet; put them on the impl
+=== test_checked_matches[trait T { fn a(self) }\nstruct P { x: int }\nimpl T for P { fn a(self) {} }\nimpl T for P { fn a(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+struct P { x: int }
+impl T for P { fn a(self) {} }
+impl T for P { fn a(self) {} }
+fn main() {}
+--- out
+error	4	0	line 4: P implements T twice
+=== test_checked_matches[trait T { fn a(self) }\nstruct P { x: int }\nimpl T for P { fn a(self) {}\n fn a(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+struct P { x: int }
+impl T for P { fn a(self) {}
+ fn a(self) {} }
+fn main() {}
+--- out
+error	4	0	line 4: P has two methods named 'a'
+=== test_checked_matches[impl Nope { fn f(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+impl Nope { fn f(self) {} }
+fn main() {}
+--- out
+error	1	0	line 1: impl for Nope: methods can only be added in the module that declares the type
+=== test_checked_matches[trait T { fn a(self) }\nimpl T for Nope { fn a(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+impl T for Nope { fn a(self) {} }
+fn main() {}
+--- out
+error	2	0	line 2: impl for unknown type 'Nope'
+=== test_checked_matches[fn main() { var s = "ab"\n s[0] = "c" }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { var s = "ab"
+ s[0] = "c" }
+--- out
+error	2	0	line 2: only list, map and bytes elements can be assigned by index, not str
+=== test_checked_matches[fn main() { let x = 1\n print(x[0]) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x = 1
+ print(x[0]) }
+--- out
+error	2	0	line 2: cannot index an int
+=== test_checked_matches[struct B<T> { v: T }\nfn mk<T>() -> B<T> { return B { v: [] } }\nfn main() { let b = mk() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+fn mk<T>() -> B<T> { return B { v: [] } }
+fn main() { let b = mk() }
+--- out
+error	2	0	line 2: an empty list needs a type: let xs: [int] = []
+=== test_checked_matches[fn first<T>(xs: [T], f: fn(T) -> {str: T}, m: Option<T>) -> T { return xs[0] }\nfn main() { print(first([], fn(x) => {}, None)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn first<T>(xs: [T], f: fn(T) -> {str: T}, m: Option<T>) -> T { return xs[0] }
+fn main() { print(first([], fn(x) => {}, None)) }
+--- out
+error	2	0	line 2: cannot tell what T is in this call to first; write the type where the value goes, e.g. let x: int = ...
+=== test_checked_matches[struct P { x: int }\nfn pick<T>(a: [T], b: P) -> T { return a[0] }\nfn main() { print(pick([], P { x: 1 })) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn pick<T>(a: [T], b: P) -> T { return a[0] }
+fn main() { print(pick([], P { x: 1 })) }
+--- out
+error	3	0	line 3: cannot tell what T is in this call to pick; write the type where the value goes, e.g. let x: int = ...
+=== test_checked_matches[fn main() { print(int([1])) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(int([1])) }
+--- out
+error	1	0	line 1: cannot convert [int] to int
+=== test_checked_matches[fn main() { let s = input()\n if s == "x" { panic("no") }\n exit(0) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let s = input()
+ if s == "x" { panic("no") }
+ exit(0) }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "s" false str (Call 1 str "input" false false [])) (If 2 (Binary 2 bool "==" (Name 2 str "s") (Lit 2 str "x")) [(Expr 2 (Call 2 void "panic" false false [(Lit 2 str "no")]))] []) (Expr 3 (Call 3 void "exit" false false [(Lit 3 int 0)]))])
+=== test_checked_matches[fn main() { print(len(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(len(1)) }
+--- out
+error	1	0	line 1: len needs a str, bytes, a list, a map or a tensor, not int
+=== test_checked_matches[fn main() { let xs = [[], []] }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let xs = [[], []] }
+--- out
+error	1	0	line 1: a list of empty lists needs a type: let xs: [[int]] = [[]]
+=== test_checked_matches[fn main() { let xs = [1, 2.5]\n let ys = [2.5, 1]\n print(xs, ys) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let xs = [1, 2.5]
+ let ys = [2.5, 1]
+ print(xs, ys) }
+--- out
+list [float]
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "xs" false [float] (List 1 [float] [(Call 1 float "float" false false [(Lit 1 int 1)]) (Lit 1 float 2.5)])) (Let 2 "ys" false [float] (List 2 [float] [(Lit 2 float 2.5) (Call 2 float "float" false false [(Lit 2 int 1)])])) (Expr 3 (Call 3 void "print" false false [(Name 3 [float] "xs") (Name 3 [float] "ys")]))])
+=== test_checked_matches[fn main() { let xs = [1]\n xs.nope() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let xs = [1]
+ xs.nope() }
+--- out
+error	2	0	line 2: lists have no method 'nope' (push, pop, len, clear)
+=== test_checked_matches[fn main<T>() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main<T>() {}
+--- out
+error	1	0	line 1: main cannot be generic
+=== test_checked_matches[fn main(x: int) {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main(x: int) {}
+--- out
+error	1	0	line 1: main takes no parameters and returns nothing or an int (the exit code)
+=== test_checked_matches[fn main() { let m: {float: int} = {} }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let m: {float: int} = {} }
+--- out
+error	1	0	line 1: map keys must be int, str or bool, not float
+=== test_checked_matches[fn main() { let m = {1.5: 2} }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let m = {1.5: 2} }
+--- out
+error	1	0	line 1: map keys must be int, str or bool, not float
+=== test_checked_matches[fn f<T>(m: {T: int}) {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f<T>(m: {T: int}) {}
+fn main() {}
+--- out
+error	1	0	line 1: map keys must be int, str or bool, not T; add the bound T: Hash
+=== test_checked_matches[fn main() { match 1.5 { _ => print(1) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { match 1.5 { _ => print(1) } }
+--- out
+error	1	0	line 1: cannot match on a float (enums, int, str and bool can be matched)
+=== test_checked_matches[enum E { A, B }\nfn main() { match E.A { 1 => print(1)\n _ => print(2) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A, B }
+fn main() { match E.A { 1 => print(1)
+ _ => print(2) } }
+--- out
+error	2	0	line 2: E values are matched by variant, not by literal
+=== test_checked_matches[fn main() { match 1 { 1 => print(1)\n 1 => print(2)\n _ => print(3) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { match 1 { 1 => print(1)
+ 1 => print(2)
+ _ => print(3) } }
+--- out
+error	2	0	line 2: 1 is matched twice
+=== test_checked_matches[enum E { A, B }\nfn main() { match E.A { A => print(1)\n A => print(2)\n B => print(3) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A, B }
+fn main() { match E.A { A => print(1)
+ A => print(2)
+ B => print(3) } }
+--- out
+error	3	0	line 3: A is matched twice
+=== test_checked_matches[fn main() { match 1 { Foo => print(1)\n _ => print(2) } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { match 1 { Foo => print(1)
+ _ => print(2) } }
+--- out
+error	1	0	line 1: Foo is not a value of int; use a literal or _
+=== test_checked_matches[fn main() { print(sqrt(2), pow(2, 3), abs(-1), abs(-1.5), min(1, 2), max(1, 2.5), ord("a"), chr(65)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(sqrt(2), pow(2, 3), abs(-1), abs(-1.5), min(1, 2), max(1, 2.5), ord("a"), chr(65)) }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Expr 1 (Call 1 void "print" false false [(Call 1 float "sqrt" false false [(Call 1 float "float" false false [(Lit 1 int 2)])]) (Call 1 float "pow" false false [(Call 1 float "float" false false [(Lit 1 int 2)]) (Call 1 float "float" false false [(Lit 1 int 3)])]) (Call 1 int "abs" false false [(Lit 1 int -1)]) (Call 1 float "abs" false false [(Lit 1 float -1.5)]) (Call 1 int "min" false false [(Lit 1 int 1) (Lit 1 int 2)]) (Call 1 float "max" false false [(Call 1 float "float" false false [(Lit 1 int 1)]) (Lit 1 float 2.5)]) (Call 1 int "ord" false false [(Lit 1 str "a")]) (Call 1 str "chr" false false [(Lit 1 int 65)])]))])
+=== test_checked_matches[fn main() { let xs = [1]\n xs.push(1, 2) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let xs = [1]
+ xs.push(1, 2) }
+--- out
+error	2	0	line 2: .push() takes 1 argument, got 2
+=== test_checked_matches[struct P { x: int }\nimpl P { fn f(self) {} }\nimpl P { fn f(self) {} }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn f(self) {} }
+impl P { fn f(self) {} }
+fn main() {}
+--- out
+error	3	0	line 3: P has two methods named 'f'
+=== test_checked_matches[struct P { x: int }\nimpl P { fn x(self) -> int { return 1 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn x(self) -> int { return 1 } }
+fn main() {}
+--- out
+error	2	0	line 2: P has a field and a method named 'x'
+=== test_checked_matches[fn main() { print(min(1, "a")) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(min(1, "a")) }
+--- out
+error	1	0	line 1: min needs two numbers
+=== test_checked_matches[fn main() { let x = 1 + 2.5\n let y = 2.5 * 2\n print(x, y, 1 < 2.5) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x = 1 + 2.5
+ let y = 2.5 * 2
+ print(x, y, 1 < 2.5) }
+--- out
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "x" false float (Binary 1 float "+" (Call 1 float "float" false false [(Lit 1 int 1)]) (Lit 1 float 2.5))) (Let 2 "y" false float (Binary 2 float "*" (Lit 2 float 2.5) (Call 2 float "float" false false [(Lit 2 int 2)]))) (Expr 3 (Call 3 void "print" false false [(Name 3 float "x") (Name 3 float "y") (Binary 3 bool "<" (Call 3 float "float" false false [(Lit 3 int 1)]) (Lit 3 float 2.5))]))])
+=== test_checked_matches[fn main() { print(1.5 % "a") }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(1.5 % "a") }
+--- out
+error	1	0	line 1: cannot apply % to float and str
+=== test_checked_matches[fn main() { let m = mutex() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let m = mutex() }
+--- out
+error	1	0	line 1: mutex takes 1 argument (the value it guards), got 0
+=== test_checked_matches[fn main() { let m = mutex(1)\n m.update(fn(v: str) => v) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let m = mutex(1)
+ m.update(fn(v: str) => v) }
+--- out
+error	2	0	line 2: expected an int, found a str
+=== test_checked_matches[fn main() { let m = mutex(1)\n let f = fn(v: int) => v\n m.update(f) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let m = mutex(1)
+ let f = fn(v: int) => v
+ m.update(f) }
+--- out
+error	3	0	line 3: .update() needs the function written here, like m.update(fn(v) => ...), or a named function
+=== test_checked_matches[enum E { A(int), B([int]) }\nstruct Q { e: E, q: [Q] }\nfn main() { let m = mutex(1)\n let e = E.A(1)\n let q = Q { e: e, q: [] }\n let r = m.with(fn(v: int) -> int {\n let z = q\n return v\n }) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A(int), B([int]) }
+struct Q { e: E, q: [Q] }
+fn main() { let m = mutex(1)
+ let e = E.A(1)
+ let q = Q { e: e, q: [] }
+ let r = m.with(fn(v: int) -> int {
+ let z = q
+ return v
+ }) }
+--- out
+error	6	0	line 6: the function given to .with() cannot use q (a Q) from outside: it could keep a part of the guarded value after the lock is released
+=== test_checked_matches[enum E { A(int), B(str) }\nstruct Q { e: E, n: int }\nfn main() { let m = mutex(1)\n let q = Q { e: E.A(1), n: 2 }\n let r = m.with(fn(v: int) -> int {\n let z = q\n return v\n }) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+enum E { A(int), B(str) }
+struct Q { e: E, n: int }
+fn main() { let m = mutex(1)
+ let q = Q { e: E.A(1), n: 2 }
+ let r = m.with(fn(v: int) -> int {
+ let z = q
+ return v
+ }) }
+--- out
+struct "Q" [<"e" #E> <"n" int>]
+enum "E" [<"A" [int]> <"B" [str]>]
+threads true
+tasks false
+tensors false
+func (Func 3 "main" "" "" nil [] void "" [(Let 3 "m" false Mutex<int> (Call 3 Mutex<int> "mutex" false false [(Lit 3 int 1)])) (Let 4 "q" false %Q (StructLit 4 %Q "Q" [<"e" (EnumLit 4 #E "E" "A" [(Lit 4 int 1)])> <"n" (Lit 4 int 2)>])) (Let 5 "r" false int (Method 5 int "with" false (Name 5 Mutex<int> "m") [(Lambda 5 fn(int)->int ["v"] [<"q" %Q>] [(Let 6 "z" false %Q (Name 6 %Q "q")) (Return 7 (Name 7 int "v"))])] nil nil false nil))])
+=== test_checked_matches[struct P { x: int }\nfn bump(v: int) -> int { return v + 1 }\nfn main() { let m = mutex(1)\n m.update(bump)\n m.update(fn(v) => v + 1)\n let r = m.with(fn(v) => v * 2)\n m.set(3)\n print(m.get(), r)\n let n = mutex(P { x: 1 })\n let s = n.with(fn(p) => p.x) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn bump(v: int) -> int { return v + 1 }
+fn main() { let m = mutex(1)
+ m.update(bump)
+ m.update(fn(v) => v + 1)
+ let r = m.with(fn(v) => v * 2)
+ m.set(3)
+ print(m.get(), r)
+ let n = mutex(P { x: 1 })
+ let s = n.with(fn(p) => p.x) }
+--- out
+struct "P" [<"x" int>]
+threads true
+tasks false
+tensors false
+func (Func 2 "bump" "" "" nil [<"v" int>] int "" [(Return 2 (Binary 2 int "+" (Name 2 int "v") (Lit 2 int 1)))])
+func (Func 3 "main" "" "" nil [] void "" [(Let 3 "m" false Mutex<int> (Call 3 Mutex<int> "mutex" false false [(Lit 3 int 1)])) (Expr 4 (Method 4 void "update" false (Name 4 Mutex<int> "m") [(FuncRef 4 fn(int)->int "bump")] nil nil false nil)) (Expr 5 (Method 5 void "update" false (Name 5 Mutex<int> "m") [(Lambda 5 fn(int)->int ["v"] [] [(Return 5 (Binary 5 int "+" (Name 5 int "v") (Lit 5 int 1)))])] nil nil false nil)) (Let 6 "r" false int (Method 6 int "with" false (Name 6 Mutex<int> "m") [(Lambda 6 fn(int)->int ["v"] [] [(Return 6 (Binary 6 int "*" (Name 6 int "v") (Lit 6 int 2)))])] nil nil false nil)) (Expr 7 (Method 7 void "set" false (Name 7 Mutex<int> "m") [(Lit 7 int 3)] nil nil false nil)) (Expr 8 (Call 8 void "print" false false [(Method 8 int "get" false (Name 8 Mutex<int> "m") [] nil nil false nil) (Name 8 int "r")])) (Let 9 "n" false Mutex<%P> (Call 9 Mutex<%P> "mutex" false false [(StructLit 9 %P "P" [<"x" (Lit 9 int 1)>])])) (Let 10 "s" false int (Method 10 int "with" false (Name 10 Mutex<%P> "n") [(Lambda 10 fn(%P)->int ["p"] [] [(Return 10 (Field 10 int (Name 10 %P "p") "x"))])] nil nil false nil))])
+=== test_checked_matches[fn f() {}\nfn main() { let m = mutex(f()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() {}
+fn main() { let m = mutex(f()) }
+--- out
+error	2	0	line 2: a Mutex needs a value to guard
+=== test_checked_matches[struct B<T> { v: T }\nfn main() { let b: B = B { v: 1 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+fn main() { let b: B = B { v: 1 } }
+--- out
+error	2	0	line 2: B needs type arguments: B<T>
+=== test_checked_matches[fn main() { print(-"a") }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(-"a") }
+--- out
+error	1	0	line 1: cannot negate a str
+=== test_checked_matches[struct P { x: int }\nfn main() { let p = P { x: 1 }\n print(p.y) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn main() { let p = P { x: 1 }
+ print(p.y) }
+--- out
+error	3	0	line 3: P has no field 'y'
+=== test_checked_matches[fn main() { let x = 1\n print(x.y) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x = 1
+ print(x.y) }
+--- out
+error	2	0	line 2: int has no fields
+=== test_checked_matches[struct P { x: int }\nfn main() { let p: P<int> = P { x: 1 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn main() { let p: P<int> = P { x: 1 } }
+--- out
+error	2	0	line 2: P takes no type arguments
+=== test_checked_matches[fn f() {}\nfn main() { let x = f() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() {}
+fn main() { let x = f() }
+--- out
+error	2	0	line 2: this expression has no value
+=== test_checked_matches[fn main() { print(1.5.nope()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(1.5.nope()) }
+--- out
+error	1	0	line 1: float has no method 'nope'
+=== test_checked_matches[fn main() { let o = Some(1)\n print(o.unwrap(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let o = Some(1)
+ print(o.unwrap(1)) }
+--- out
+error	2	0	line 2: .unwrap() takes 0 arguments, got 1
+=== test_checked_matches[fn main() { let o = Some(1)\n print(o.nope()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let o = Some(1)
+ print(o.nope()) }
+--- out
+error	2	0	line 2: Option<int> has no method 'nope' (expect, is_none, is_some, unwrap, unwrap_or)
+=== test_checked_matches[trait Z { fn zero() -> Self }\nfn f<T: Z>(x: T) -> T { return x.nope() }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait Z { fn zero() -> Self }
+fn f<T: Z>(x: T) -> T { return x.nope() }
+fn main() {}
+--- out
+error	2	0	line 2: T has no method 'nope' (its bounds: Z)
+=== test_checked_matches[fn f<T>(a: T, b: T) -> bool { return a < b }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f<T>(a: T, b: T) -> bool { return a < b }
+fn main() {}
+--- out
+error	1	0	line 1: T is not known to implement Ord, which < needs; add the bound T: Ord
+=== test_checked_matches[trait Z { fn zero() -> Self }\nfn f<T: Z>() -> T { return T.nope() }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait Z { fn zero() -> Self }
+fn f<T: Z>() -> T { return T.nope() }
+fn main() {}
+--- out
+error	2	0	line 2: T has no method 'nope' (its bounds: Z)
+=== test_checked_matches[fn f(a: int, a: int) {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f(a: int, a: int) {}
+fn main() {}
+--- out
+error	1	0	line 1: parameter 'a' appears twice
+=== test_checked_matches[struct B<T> { v: T }\nimpl B<T> { fn bad(self) -> int { return self.v + 1 } }\nfn main() { let b = B { v: "s" }\n print(b.bad()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+impl B<T> { fn bad(self) -> int { return self.v + 1 } }
+fn main() { let b = B { v: "s" }
+ print(b.bad()) }
+--- out
+error	2	0	line 2: cannot apply + to T and int
+=== test_checked_matches[struct B<T: Ord> { v: T }\nfn mk<T>(x: T) -> int { return 1 }\nfn use_b<T: Ord>(x: T) -> int { let b = B { v: x }\n return 1 }\nfn main() { print(use_b(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T: Ord> { v: T }
+fn mk<T>(x: T) -> int { return 1 }
+fn use_b<T: Ord>(x: T) -> int { let b = B { v: x }
+ return 1 }
+fn main() { print(use_b(1)) }
+--- out
+struct "B<int>" [<"v" int>]
+inst "B<int>" "B" [int]
+threads false
+tasks false
+tensors false
+func (Func 5 "main" "" "" nil [] void "" [(Expr 5 (Call 5 void "print" false false [(Call 5 int "use_b<int>" true false [(Lit 5 int 1)])]))])
+func (Func 3 "use_b<int>" "" "" nil [<"x" int>] int "" [(Let 3 "b" false %B<int> (StructLit 3 %B<int> "B<int>" [<"v" (Name 3 int "x")>])) (Return 4 (Lit 4 int 1))])
+=== test_checked_matches[impl int { fn twice(self) -> int { return self * 2 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+impl int { fn twice(self) -> int { return self * 2 } }
+fn main() {}
+--- out
+error	1	0	line 1: methods cannot be added to int directly; declare a trait and write impl Trait for int
+=== test_checked_matches[trait T { fn eq(self, o: int) -> bool }\nimpl T for int { fn eq(self, o: int) -> bool { return true } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn eq(self, o: int) -> bool }
+impl T for int { fn eq(self, o: int) -> bool { return true } }
+fn main() {}
+--- out
+error	2	0	line 2: int already has a method named 'eq'
+=== test_checked_matches[fn main() { print(1.eq(1, 2)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print(1.eq(1, 2)) }
+--- out
+error	1	0	line 1: .eq() takes 1 argument, got 2
+=== test_checked_matches[trait T { fn len(self) -> int }\nimpl T for str { fn len(self) -> int { return 1 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn len(self) -> int }
+impl T for str { fn len(self) -> int { return 1 } }
+fn main() {}
+--- out
+error	2	0	line 2: str already has a method named 'len'
+=== test_checked_matches[fn f() {}\nfn main() { print(f()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() {}
+fn main() { print(f()) }
+--- out
+error	2	0	line 2: cannot print a value of nothing
+=== test_checked_matches[fn main() { let x = 1\n let x = 2 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x = 1
+ let x = 2 }
+--- out
+error	2	0	line 2: 'x' is already declared in this block
+=== test_checked_matches[fn f() { return 1 }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() { return 1 }
+fn main() {}
+--- out
+error	1	0	line 1: f returns nothing
+=== test_checked_matches[fn f() -> int { return }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() -> int { return }
+fn main() {}
+--- out
+error	1	0	line 1: f must return an int
+=== test_checked_matches[struct S<P> { v: P }\nstruct P { x: int }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct S<P> { v: P }
+struct P { x: int }
+fn main() {}
+--- out
+struct "P" [<"x" int>]
+threads false
+tasks false
+tensors false
+func (Func 3 "main" "" "" nil [] void "" [])
+=== test_checked_matches[fn f(x: Self) {}\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f(x: Self) {}
+fn main() {}
+--- out
+error	1	0	line 1: Self names the type an impl or trait is for, and can only be used inside one
+=== test_checked_matches[struct P { x: int }\nfn main() { let p = P.nope() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn main() { let p = P.nope() }
+--- out
+error	2	0	line 2: P has no variant or method 'nope'
+=== test_checked_matches[fn main() { print("a".nope()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { print("a".nope()) }
+--- out
+error	1	0	line 1: strings have no method 'nope' (len, contains, starts_with, ends_with, find, slice, split, chars, bytes, trim, upper, lower, replace)
+=== test_checked_matches[fn main() { let s = "ab"\n print(s.chars(), s.bytes(), s.find("a"), s.replace("a", "b"), s.slice(0, 1), s.split(",")) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let s = "ab"
+ print(s.chars(), s.bytes(), s.find("a"), s.replace("a", "b"), s.slice(0, 1), s.split(",")) }
+--- out
+enum "Option<int>" [<"Some" [int]> <"None" []>]
+inst "Option<int>" "Option" [int]
+list [int]
+list [str]
+threads false
+tasks false
+tensors false
+func (Func 1 "main" "" "" nil [] void "" [(Let 1 "s" false str (Lit 1 str "ab")) (Expr 2 (Call 2 void "print" false false [(Method 2 [str] "chars" false (Name 2 str "s") [] nil nil false nil) (Method 2 [int] "bytes" false (Name 2 str "s") [] nil nil false nil) (Method 2 #Option<int> "find" false (Name 2 str "s") [(Lit 2 str "a")] nil nil false nil) (Method 2 str "replace" false (Name 2 str "s") [(Lit 2 str "a") (Lit 2 str "b")] nil nil false nil) (Method 2 str "slice" false (Name 2 str "s") [(Lit 2 int 0) (Lit 2 int 1)] nil nil false nil) (Method 2 [str] "split" false (Name 2 str "s") [(Lit 2 str ",")] nil nil false nil)]))])
+=== test_checked_matches[struct P { x: int }\nfn main() { let p = P { x: 1, y: 2 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn main() { let p = P { x: 1, y: 2 } }
+--- out
+error	2	0	line 2: P has no field 'y'
+=== test_checked_matches[struct P { x: int }\nfn main() { let p = P { x: 1, x: 2 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+fn main() { let p = P { x: 1, x: 2 } }
+--- out
+error	2	0	line 2: field 'x' is given twice
+=== test_checked_matches[fn main() { let p = Q { x: 1 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let p = Q { x: 1 } }
+--- out
+error	1	0	line 1: unknown struct 'Q'
+=== test_checked_matches[trait A { fn a(self) -> int }\ntrait B: A { fn b(self) -> int }\nstruct S { x: int }\nimpl B for S { fn b(self) -> int { return 1 } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait A { fn a(self) -> int }
+trait B: A { fn b(self) -> int }
+struct S { x: int }
+impl B for S { fn b(self) -> int { return 1 } }
+fn main() {}
+--- out
+error	4	0	line 4: B requires A, so S needs impl A for S as well
+=== test_checked_matches[struct B<T> { v: T }\nfn main() { let b: B<int, str> = B { v: 1 } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct B<T> { v: T }
+fn main() { let b: B<int, str> = B { v: 1 } }
+--- out
+error	2	0	line 2: B takes 1 type argument, got 2
+=== test_checked_matches[fn w() { print(1) }\nfn main() { let t: Thread<void> = spawn(w)\n t.join()\n print(t.is_done()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn w() { print(1) }
+fn main() { let t: Thread<void> = spawn(w)
+ t.join()
+ print(t.is_done()) }
+--- out
+threads true
+tasks false
+tensors false
+func (Func 1 "w" "" "" nil [] void "" [(Expr 1 (Call 1 void "print" false false [(Lit 1 int 1)]))])
+func (Func 2 "main" "" "" nil [] void "" [(Let 2 "t" false Thread<void> (Call 2 Thread<void> "spawn" false false [(FuncRef 2 fn()->void "w")])) (Expr 3 (Method 3 void "join" false (Name 3 Thread<void> "t") [] nil nil false nil)) (Expr 4 (Call 4 void "print" false false [(Method 4 bool "is_done" false (Name 4 Thread<void> "t") [] nil nil false nil)]))])
+=== test_checked_matches[trait T { fn a(self) }\ntrait T { fn b(self) }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self) }
+trait T { fn b(self) }
+fn main() {}
+--- out
+error	2	0	line 2: trait 'T' is defined twice
+=== test_checked_matches[trait T { fn a(self)\n fn a(self) }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self)
+ fn a(self) }
+fn main() {}
+--- out
+error	2	0	line 2: trait T has two methods named 'a'
+=== test_checked_matches[struct T { x: int }\ntrait T { fn a(self) }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct T { x: int }
+trait T { fn a(self) }
+fn main() {}
+--- out
+error	2	0	line 2: 'T' is already a type
+=== test_checked_matches[trait T { fn a(self, xs: [int], m: {str: int}, f: fn(int) -> str, o: Option<int>) -> int }\nstruct P { x: int }\nimpl T for P { fn a(self, xs: [int], m: {str: int}, f: fn(int) -> str, o: Option<int>) -> str { return "" } }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+trait T { fn a(self, xs: [int], m: {str: int}, f: fn(int) -> str, o: Option<int>) -> int }
+struct P { x: int }
+impl T for P { fn a(self, xs: [int], m: {str: int}, f: fn(int) -> str, o: Option<int>) -> str { return "" } }
+fn main() {}
+--- out
+error	3	0	line 3: a does not match trait T: it must be fn a(self, xs: [int], m: {str: int}, f: fn(int) -> str, o: Option<int>) -> int
+=== test_checked_matches[fn f() -> Option<int> { let x = 1? \n return None }\nfn main() {}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() -> Option<int> { let x = 1? 
+ return None }
+fn main() {}
+--- out
+error	1	0	line 1: ? works on an Option or a Result, not an int
+=== test_checked_matches[struct P { x: int }\nimpl P { fn get(self) -> int { return self.x } }\nfn main() { let p = P { x: 1 }\n print(p.get(2)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn get(self) -> int { return self.x } }
+fn main() { let p = P { x: 1 }
+ print(p.get(2)) }
+--- out
+error	4	0	line 4: P.get takes 0 arguments, got 1
+=== test_checked_matches[struct P { x: int }\nimpl P { fn new() -> P { return P { x: 1 } }\n fn get(self) -> int { return self.x }\n fn bump(var self) { self.x += 1 } }\nfn main() { let p = P.new()\n print(p.new()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn new() -> P { return P { x: 1 } }
+ fn get(self) -> int { return self.x }
+ fn bump(var self) { self.x += 1 } }
+fn main() { let p = P.new()
+ print(p.new()) }
+--- out
+error	6	0	line 6: P.new belongs to the type: call it as P.new(...)
+=== test_checked_matches[struct P { x: int }\nimpl P { fn get(self) -> int { return self.x } }\nfn main() { print(P.get()) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn get(self) -> int { return self.x } }
+fn main() { print(P.get()) }
+--- out
+error	3	0	line 3: P.get needs a value: call it as value.get(...)
+=== test_checked_matches[struct P { x: int }\nimpl P { fn bump(var self) { self.x += 1 } }\nfn mk() -> P { return P { x: 1 } }\nfn main() { mk().bump() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct P { x: int }
+impl P { fn bump(var self) { self.x += 1 } }
+fn mk() -> P { return P { x: 1 } }
+fn main() { mk().bump() }
+--- out
+error	4	0	line 4: P.bump changes its value, so it needs a variable, not a temporary
+=== test_checked_matches[fn main() { nope() }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { nope() }
+--- out
+error	1	0	line 1: unknown function 'nope'
+=== test_checked_matches[fn main() { let x = foo(1) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x = foo(1) }
+--- out
+error	1	0	line 1: unknown function 'foo'
+=== test_checked_matches[fn main() { let p: Q<int> = 1 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let p: Q<int> = 1 }
+--- out
+error	1	0	line 1: unknown type 'Q'
+=== test_checked_matches[fn main() { let x: Nope = 1 }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn main() { let x: Nope = 1 }
+--- out
+error	1	0	line 1: unknown type 'Nope'
+=== test_checked_matches[fn g(s: str) -> int { return 1 }\nfn main() { let m = mutex(1)\n let r = m.with(g) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn g(s: str) -> int { return 1 }
+fn main() { let m = mutex(1)
+ let r = m.with(g) }
+--- out
+error	3	0	line 3: .with() needs a function that takes an int, like m.with(fn(v) => ...), not a fn(str) -> int
+=== test_checked_matches[fn f<T>(x: T, n: int) -> int {\n if n == 0 { return 0 }\n return f([x], n - 1) }\nfn main() { print(f(1, 3)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f<T>(x: T, n: int) -> int {
+ if n == 0 { return 0 }
+ return f([x], n - 1) }
+fn main() { print(f(1, 3)) }
+--- out
+error	3	0	line 3: generic instances nest more than 32 deep here: a generic function that calls itself with a growing type (such as T, then [T]) needs a new instance at every level (in f<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>, needed at line 3)
+=== test_checked_matches[fn f<T>(x: T, n: int) -> int {\n if n == 0 { return 0 }\n let g = fn() -> int => f([x], n - 1)\n return g() }\nfn main() { print(f(1, 3)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f<T>(x: T, n: int) -> int {
+ if n == 0 { return 0 }
+ let g = fn() -> int => f([x], n - 1)
+ return g() }
+fn main() { print(f(1, 3)) }
+--- out
+error	3	0	line 3: generic instances nest more than 32 deep here: a generic function that calls itself with a growing type (such as T, then [T]) needs a new instance at every level (in f<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>, needed at line 3)
+=== test_checked_matches[fn f<T>(x: T, n: int) -> int {\n if n == 0 { return 0 }\n let h: fn([T], int) -> int = f\n return h([x], n - 1) }\nfn main() { print(f(1, 3)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f<T>(x: T, n: int) -> int {
+ if n == 0 { return 0 }
+ let h: fn([T], int) -> int = f
+ return h([x], n - 1) }
+fn main() { print(f(1, 3)) }
+--- out
+error	3	0	line 3: generic instances nest more than 32 deep here: a generic function that calls itself with a growing type (such as T, then [T]) needs a new instance at every level (in f<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>, needed at line 3)
+=== test_checked_matches[struct Box<T> { v: T }\nimpl Box<T> {\n fn deep(self, n: int) -> int {\n if n == 0 { return 0 }\n let b = Box { v: [self.v] }\n return b.deep(n - 1) }\n}\nfn main() { print(Box { v: 1 }.deep(3)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct Box<T> { v: T }
+impl Box<T> {
+ fn deep(self, n: int) -> int {
+ if n == 0 { return 0 }
+ let b = Box { v: [self.v] }
+ return b.deep(n - 1) }
+}
+fn main() { print(Box { v: 1 }.deep(3)) }
+--- out
+error	6	0	line 6: generic instances nest more than 32 deep here: a generic function that calls itself with a growing type (such as T, then [T]) needs a new instance at every level (in Box<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>.deep, needed at line 6)
+=== test_checked_matches[fn g0<T>(x: T) -> int { return g1([x]) }\nfn g1<T>(x: T) -> int { return g2([x]) }\nfn g2<T>(x: T) -> int { return g3([x]) }\nfn g3<T>(x: T) -> int { return g4([x]) }\nfn g4<T>(x: T) -> int { return g5([x]) }\nfn g5<T>(x: T) -> int { return g6([x]) }\nfn g6<T>(x: T) -> int { return g7([x]) }\nfn g7<T>(x: T) -> int { return g8([x]) }\nfn g8<T>(x: T) -> int { return g9([x]) }\nfn g9<T>(x: T) -> int { return g10([x]) }\nfn g10<T>(x: T) -> int { return g11([x]) }\nfn g11<T>(x: T) -> int { return g12([x]) }\nfn g12<T>(x: T) -> int { return g13([x]) }\nfn g13<T>(x: T) -> int { return g14([x]) }\nfn g14<T>(x: T) -> int { return g15([x]) }\nfn g15<T>(x: T) -> int { return g16([x]) }\nfn g16<T>(x: T) -> int { return g17([x]) }\nfn g17<T>(x: T) -> int { return g18([x]) }\nfn g18<T>(x: T) -> int { return g19([x]) }\nfn g19<T>(x: T) -> int { return g20([x]) }\nfn g20<T>(x: T) -> int { return g21([x]) }\nfn g21<T>(x: T) -> int { return g22([x]) }\nfn g22<T>(x: T) -> int { return g23([x]) }\nfn g23<T>(x: T) -> int { return g24([x]) }\nfn g24<T>(x: T) -> int { return g25([x]) }\nfn g25<T>(x: T) -> int { return g26([x]) }\nfn g26<T>(x: T) -> int { return g27([x]) }\nfn g27<T>(x: T) -> int { return g28([x]) }\nfn g28<T>(x: T) -> int { return g29([x]) }\nfn g29<T>(x: T) -> int { return g30([x]) }\nfn g30<T>(x: T) -> int { return 1 }\nfn main() { print(g0(1)) }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn g0<T>(x: T) -> int { return g1([x]) }
+fn g1<T>(x: T) -> int { return g2([x]) }
+fn g2<T>(x: T) -> int { return g3([x]) }
+fn g3<T>(x: T) -> int { return g4([x]) }
+fn g4<T>(x: T) -> int { return g5([x]) }
+fn g5<T>(x: T) -> int { return g6([x]) }
+fn g6<T>(x: T) -> int { return g7([x]) }
+fn g7<T>(x: T) -> int { return g8([x]) }
+fn g8<T>(x: T) -> int { return g9([x]) }
+fn g9<T>(x: T) -> int { return g10([x]) }
+fn g10<T>(x: T) -> int { return g11([x]) }
+fn g11<T>(x: T) -> int { return g12([x]) }
+fn g12<T>(x: T) -> int { return g13([x]) }
+fn g13<T>(x: T) -> int { return g14([x]) }
+fn g14<T>(x: T) -> int { return g15([x]) }
+fn g15<T>(x: T) -> int { return g16([x]) }
+fn g16<T>(x: T) -> int { return g17([x]) }
+fn g17<T>(x: T) -> int { return g18([x]) }
+fn g18<T>(x: T) -> int { return g19([x]) }
+fn g19<T>(x: T) -> int { return g20([x]) }
+fn g20<T>(x: T) -> int { return g21([x]) }
+fn g21<T>(x: T) -> int { return g22([x]) }
+fn g22<T>(x: T) -> int { return g23([x]) }
+fn g23<T>(x: T) -> int { return g24([x]) }
+fn g24<T>(x: T) -> int { return g25([x]) }
+fn g25<T>(x: T) -> int { return g26([x]) }
+fn g26<T>(x: T) -> int { return g27([x]) }
+fn g27<T>(x: T) -> int { return g28([x]) }
+fn g28<T>(x: T) -> int { return g29([x]) }
+fn g29<T>(x: T) -> int { return g30([x]) }
+fn g30<T>(x: T) -> int { return 1 }
+fn main() { print(g0(1)) }
+--- out
+list [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[[int]]]]]]]]]]]]]]
+list [[[[[[[[[[[[[int]]]]]]]]]]]]]
+list [[[[[[[[[[[[int]]]]]]]]]]]]
+list [[[[[[[[[[[int]]]]]]]]]]]
+list [[[[[[[[[[int]]]]]]]]]]
+list [[[[[[[[[int]]]]]]]]]
+list [[[[[[[[int]]]]]]]]
+list [[[[[[[int]]]]]]]
+list [[[[[[int]]]]]]
+list [[[[[int]]]]]
+list [[[[int]]]]
+list [[[int]]]
+list [[int]]
+list [int]
+threads false
+tasks false
+tensors false
+func (Func 32 "main" "" "" nil [] void "" [(Expr 32 (Call 32 void "print" false false [(Call 32 int "g0<int>" true false [(Lit 32 int 1)])]))])
+func (Func 1 "g0<int>" "" "" nil [<"x" int>] int "" [(Return 1 (Call 1 int "g1<[int]>" true false [(List 1 [int] [(Name 1 int "x")])]))])
+func (Func 2 "g1<[int]>" "" "" nil [<"x" [int]>] int "" [(Return 2 (Call 2 int "g2<[[int]]>" true false [(List 2 [[int]] [(Name 2 [int] "x")])]))])
+func (Func 3 "g2<[[int]]>" "" "" nil [<"x" [[int]]>] int "" [(Return 3 (Call 3 int "g3<[[[int]]]>" true false [(List 3 [[[int]]] [(Name 3 [[int]] "x")])]))])
+func (Func 4 "g3<[[[int]]]>" "" "" nil [<"x" [[[int]]]>] int "" [(Return 4 (Call 4 int "g4<[[[[int]]]]>" true false [(List 4 [[[[int]]]] [(Name 4 [[[int]]] "x")])]))])
+func (Func 5 "g4<[[[[int]]]]>" "" "" nil [<"x" [[[[int]]]]>] int "" [(Return 5 (Call 5 int "g5<[[[[[int]]]]]>" true false [(List 5 [[[[[int]]]]] [(Name 5 [[[[int]]]] "x")])]))])
+func (Func 6 "g5<[[[[[int]]]]]>" "" "" nil [<"x" [[[[[int]]]]]>] int "" [(Return 6 (Call 6 int "g6<[[[[[[int]]]]]]>" true false [(List 6 [[[[[[int]]]]]] [(Name 6 [[[[[int]]]]] "x")])]))])
+func (Func 7 "g6<[[[[[[int]]]]]]>" "" "" nil [<"x" [[[[[[int]]]]]]>] int "" [(Return 7 (Call 7 int "g7<[[[[[[[int]]]]]]]>" true false [(List 7 [[[[[[[int]]]]]]] [(Name 7 [[[[[[int]]]]]] "x")])]))])
+func (Func 8 "g7<[[[[[[[int]]]]]]]>" "" "" nil [<"x" [[[[[[[int]]]]]]]>] int "" [(Return 8 (Call 8 int "g8<[[[[[[[[int]]]]]]]]>" true false [(List 8 [[[[[[[[int]]]]]]]] [(Name 8 [[[[[[[int]]]]]]] "x")])]))])
+func (Func 9 "g8<[[[[[[[[int]]]]]]]]>" "" "" nil [<"x" [[[[[[[[int]]]]]]]]>] int "" [(Return 9 (Call 9 int "g9<[[[[[[[[[int]]]]]]]]]>" true false [(List 9 [[[[[[[[[int]]]]]]]]] [(Name 9 [[[[[[[[int]]]]]]]] "x")])]))])
+func (Func 10 "g9<[[[[[[[[[int]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[int]]]]]]]]]>] int "" [(Return 10 (Call 10 int "g10<[[[[[[[[[[int]]]]]]]]]]>" true false [(List 10 [[[[[[[[[[int]]]]]]]]]] [(Name 10 [[[[[[[[[int]]]]]]]]] "x")])]))])
+func (Func 11 "g10<[[[[[[[[[[int]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[int]]]]]]]]]]>] int "" [(Return 11 (Call 11 int "g11<[[[[[[[[[[[int]]]]]]]]]]]>" true false [(List 11 [[[[[[[[[[[int]]]]]]]]]]] [(Name 11 [[[[[[[[[[int]]]]]]]]]] "x")])]))])
+func (Func 12 "g11<[[[[[[[[[[[int]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[int]]]]]]]]]]]>] int "" [(Return 12 (Call 12 int "g12<[[[[[[[[[[[[int]]]]]]]]]]]]>" true false [(List 12 [[[[[[[[[[[[int]]]]]]]]]]]] [(Name 12 [[[[[[[[[[[int]]]]]]]]]]] "x")])]))])
+func (Func 13 "g12<[[[[[[[[[[[[int]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[int]]]]]]]]]]]]>] int "" [(Return 13 (Call 13 int "g13<[[[[[[[[[[[[[int]]]]]]]]]]]]]>" true false [(List 13 [[[[[[[[[[[[[int]]]]]]]]]]]]] [(Name 13 [[[[[[[[[[[[int]]]]]]]]]]]] "x")])]))])
+func (Func 14 "g13<[[[[[[[[[[[[[int]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[int]]]]]]]]]]]]]>] int "" [(Return 14 (Call 14 int "g14<[[[[[[[[[[[[[[int]]]]]]]]]]]]]]>" true false [(List 14 [[[[[[[[[[[[[[int]]]]]]]]]]]]]] [(Name 14 [[[[[[[[[[[[[int]]]]]]]]]]]]] "x")])]))])
+func (Func 15 "g14<[[[[[[[[[[[[[[int]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[int]]]]]]]]]]]]]]>] int "" [(Return 15 (Call 15 int "g15<[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]>" true false [(List 15 [[[[[[[[[[[[[[[int]]]]]]]]]]]]]]] [(Name 15 [[[[[[[[[[[[[[int]]]]]]]]]]]]]] "x")])]))])
+func (Func 16 "g15<[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]>] int "" [(Return 16 (Call 16 int "g16<[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]>" true false [(List 16 [[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]] [(Name 16 [[[[[[[[[[[[[[[int]]]]]]]]]]]]]]] "x")])]))])
+func (Func 17 "g16<[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]>] int "" [(Return 17 (Call 17 int "g17<[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]>" true false [(List 17 [[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]] [(Name 17 [[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 18 "g17<[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]>] int "" [(Return 18 (Call 18 int "g18<[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]>" true false [(List 18 [[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]] [(Name 18 [[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 19 "g18<[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]>] int "" [(Return 19 (Call 19 int "g19<[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]>" true false [(List 19 [[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]] [(Name 19 [[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 20 "g19<[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]>] int "" [(Return 20 (Call 20 int "g20<[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]>" true false [(List 20 [[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]] [(Name 20 [[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 21 "g20<[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 21 (Call 21 int "g21<[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]>" true false [(List 21 [[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]] [(Name 21 [[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 22 "g21<[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 22 (Call 22 int "g22<[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 22 [[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]] [(Name 22 [[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 23 "g22<[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 23 (Call 23 int "g23<[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 23 [[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]] [(Name 23 [[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 24 "g23<[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 24 (Call 24 int "g24<[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 24 [[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]] [(Name 24 [[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 25 "g24<[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 25 (Call 25 int "g25<[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 25 [[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 25 [[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 26 "g25<[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 26 (Call 26 int "g26<[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 26 [[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 26 [[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 27 "g26<[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 27 (Call 27 int "g27<[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 27 [[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 27 [[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 28 "g27<[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 28 (Call 28 int "g28<[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 28 [[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 28 [[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 29 "g28<[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 29 (Call 29 int "g29<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 29 [[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 29 [[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 30 "g29<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 30 (Call 30 int "g30<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" true false [(List 30 [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] [(Name 30 [[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]] "x")])]))])
+func (Func 31 "g30<[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>" "" "" nil [<"x" [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[int]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]>] int "" [(Return 31 (Lit 31 int 1))])
+=== test_checked_matches[component App(title: str = "hi") {\n state n = 0\n let big = n > 3\n fn inc() { n += 1 }\n on mount { inc() }\n on change(n) { print(n) }\n view {\n <div class="a"><h1>{title}</h1><button on:click={fn() => inc()}>add</button>\n if big { <p>big</p> }\n </div>\n }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component App(title: str = "hi") {
+ state n = 0
+ let big = n > 3
+ fn inc() { n += 1 }
+ on mount { inc() }
+ on change(n) { print(n) }
+ view {
+ <div class="a"><h1>{title}</h1><button on:click={fn() => inc()}>add</button>
+ if big { <p>big</p> }
+ </div>
+ }
+}
+--- out
+threads false
+tasks false
+tensors false
+component (Component 1 "App" "" [<"title" str (Lit 1 str "hi")>] [<"n" int (Lit 2 int 0)>] [(Let 3 "big" false bool (Binary 3 bool ">" (Name 3 int "n" "state") (Lit 3 int 3)))] [(Func 4 "inc" "" "" nil [] void "" [(Assign 4 "+=" (Name 4 int "n" "state") (Lit 4 int 1))])] [(On 5 "mount" nil [(Expr 5 (Invoke 5 void (Name 5 fn()->void "inc" "fn") []))]) (On 6 "change" "n" [(Expr 6 (Call 6 void "print" false false [(Name 6 int "n" "state")]))])] [(Element 8 "div" false [<"class" (Lit 8 str "a")>] [(Element 8 "h1" false [] [(Embed 8 (Name 8 str "title" "prop"))]) (Element 8 "button" false [<"on:click" (Lambda 8 fn()->void [] [] [(Expr 8 (Invoke 8 void (Name 8 fn()->void "inc" "fn") []))])>] [(Text 8 "add")]) (MIf 9 (Name 9 bool "big" "let") [(Element 9 "p" false [] [(Text 9 "big")])] [])])])
+=== test_checked_matches[component A() { view { <p>a</p> } }\ncomponent A() { view { <p>b</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p>a</p> } }
+component A() { view { <p>b</p> } }
+--- out
+error	2	0	line 2: component 'A' is defined twice
+=== test_checked_matches[struct A { x: int }\ncomponent A() { view { <p>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+struct A { x: int }
+component A() { view { <p>a</p> } }
+--- out
+error	2	0	line 2: 'A' is the name of a component and of a type
+=== test_checked_matches[component A(x: int, x: int) { view { <p>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A(x: int, x: int) { view { <p>a</p> } }
+--- out
+error	1	0	line 1: component A has two props named 'x'
+=== test_checked_matches[component A(children: int) { view { <p>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A(children: int) { view { <p>a</p> } }
+--- out
+error	1	0	line 1: children holds the markup between a component's tags, so its type is View
+=== test_checked_matches[component A(x: int) {\n state x = 1\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A(x: int) {
+ state x = 1
+ view { <p>a</p> }
+}
+--- out
+error	2	0	line 2: component A already has a prop named 'x'
+=== test_checked_matches[fn f() {}\ncomponent A() {\n state s = f()\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn f() {}
+component A() {
+ state s = f()
+ view { <p>a</p> }
+}
+--- out
+error	3	0	line 3: this expression has no value
+=== test_checked_matches[component A(children: View) {\n state s = children\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A(children: View) {
+ state s = children
+ view { <p>a</p> }
+}
+--- out
+error	2	0	line 2: state cannot hold a View; keep the data in state and build the view from it
+=== test_checked_matches[component A() {\n fn f<T>(x: T) {}\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ fn f<T>(x: T) {}
+ view { <p>a</p> }
+}
+--- out
+error	2	0	line 2: a function inside a component cannot be generic or take self
+=== test_checked_matches[component A() {\n fn f() -> int { }\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ fn f() -> int { }
+ view { <p>a</p> }
+}
+--- out
+error	2	0	line 2: function f can reach its end without returning an int
+=== test_checked_matches[component A() {\n on mount { }\n on mount { }\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ on mount { }
+ on mount { }
+ view { <p>a</p> }
+}
+--- out
+error	3	0	line 3: on mount is written twice
+=== test_checked_matches[component A() {\n fn f() {}\n on change(f) { }\n view { <p>a</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ fn f() {}
+ on change(f) { }
+ view { <p>a</p> }
+}
+--- out
+error	3	0	line 3: on change needs a state or prop name, and 'f' is not one
+=== test_checked_matches[component A(x: int) {\n fn f() { x = 2 }\n view { <p>{x}</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A(x: int) {
+ fn f() { x = 2 }
+ view { <p>{x}</p> }
+}
+--- out
+error	2	0	line 2: 'x' is a prop and cannot be changed; keep a value that changes in state
+=== test_checked_matches[component A() {\n state n = 1\n let m = n + 1\n fn f() { m = 2 }\n view { <p>{m}</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ state n = 1
+ let m = n + 1
+ fn f() { m = 2 }
+ view { <p>{m}</p> }
+}
+--- out
+error	4	0	line 4: 'm' is worked out from other values; change the state it reads instead
+=== test_checked_matches[component A() {\n state b = true\n view { <p>{b}</p> }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ state b = true
+ view { <p>{b}</p> }
+}
+--- out
+error	3	0	line 3: markup can show str, int, float or View values, not a bool (use if to choose what to show)
+=== test_checked_matches[component A() {\n state n = 3\n view {\n <ul>\n for x in n { <li>{x}</li> }\n </ul>\n }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() {
+ state n = 3
+ view {
+ <ul>
+ for x in n { <li>{x}</li> }
+ </ul>
+ }
+}
+--- out
+error	5	0	line 5: for in markup needs a list or a range a..b, not an int
+=== test_checked_matches[component A() { view { <B /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <B /> } }
+--- out
+error	1	0	line 1: unknown component 'B'
+=== test_checked_matches[fn B() {}\ncomponent A() { view { <B /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+fn B() {}
+component A() { view { <B /> } }
+--- out
+error	2	0	line 2: B is a function, not a component
+=== test_checked_matches[component A() { view { <blink>x</blink> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <blink>x</blink> } }
+--- out
+error	1	0	line 1: unknown element <blink>
+=== test_checked_matches[component A() { view { <br>x</br> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <br>x</br> } }
+--- out
+error	1	0	line 1: <br> cannot have children
+=== test_checked_matches[component A() { view { <p className="x">a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p className="x">a</p> } }
+--- out
+error	1	0	line 1: write class, not className
+=== test_checked_matches[component A() { view { <button onClick={fn() => print(1)}>a</button> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <button onClick={fn() => print(1)}>a</button> } }
+--- out
+error	1	0	line 1: events are written on:click, not onClick
+=== test_checked_matches[component A() { view { <p style="x">a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p style="x">a</p> } }
+--- out
+error	1	0	line 1: write styles in a style block and use class, and style:name={value} for a value that changes as the page runs
+=== test_checked_matches[component A() { view { <p class={1}>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p class={1}>a</p> } }
+--- out
+error	1	0	line 1: class takes a str, not an int
+=== test_checked_matches[component A() { view { <p title={[1]}>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p title={[1]}>a</p> } }
+--- out
+error	1	0	line 1: an attribute takes str, int, float or bool, not a [int]
+=== test_checked_matches[component A() { view { <p on:wobble={fn() => print(1)}>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p on:wobble={fn() => print(1)}>a</p> } }
+--- out
+error	1	0	line 1: unknown event on:wobble
+=== test_checked_matches[component A() { view { <p on:click={1}>a</p> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component A() { view { <p on:click={1}>a</p> } }
+--- out
+error	1	0	line 1: on:click takes fn() returning nothing, not an int
+=== test_checked_matches[component B() { view { <p>b</p> } }\ncomponent A() { view { <B on:click={fn() => print(1)} /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B() { view { <p>b</p> } }
+component A() { view { <B on:click={fn() => print(1)} /> } }
+--- out
+error	2	0	line 2: B is a component: pass a function prop (like on_click={...}), not on:click
+=== test_checked_matches[component B(size: int) { view { <p>{size}</p> } }\ncomponent A() { view { <B Size={1} /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B(size: int) { view { <p>{size}</p> } }
+component A() { view { <B Size={1} /> } }
+--- out
+error	2	0	line 2: B has no prop 'Size' (did you mean size?)
+=== test_checked_matches[component B(children: View) { view { <div>{children}</div> } }\ncomponent A() { view { <B children={1} /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B(children: View) { view { <div>{children}</div> } }
+component A() { view { <B children={1} /> } }
+--- out
+error	2	0	line 2: children of B go between <B> and </B>
+=== test_checked_matches[component B() { view { <p>b</p> } }\ncomponent A() { view { <B><p>x</p></B> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B() { view { <p>b</p> } }
+component A() { view { <B><p>x</p></B> } }
+--- out
+error	2	0	line 2: B takes no children (add a prop children: View to B)
+=== test_checked_matches[component B(size: int) { view { <p>{size}</p> } }\ncomponent A() { view { <B /> } }\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B(size: int) { view { <p>{size}</p> } }
+component A() { view { <B /> } }
+--- out
+error	2	0	line 2: <B> needs the prop 'size'
+=== test_checked_matches[component B(children: View, n: int = 2) { view { <div>{children}{n}</div> } }\ncomponent A() {\n state xs = [1, 2]\n view {\n <B><p>x</p>\n for x in xs { <i>{x}</i> }\n </B>\n }\n}\n]
+--- src nlsc=checked at=$WORK/main.nls
+component B(children: View, n: int = 2) { view { <div>{children}{n}</div> } }
+component A() {
+ state xs = [1, 2]
+ view {
+ <B><p>x</p>
+ for x in xs { <i>{x}</i> }
+ </B>
+ }
+}
+--- out
+list [int]
+threads false
+tasks false
+tensors false
+component (Component 1 "B" "" [<"children" View nil> <"n" int (Lit 1 int 2)>] [] [] [] [] [(Element 1 "div" false [] [(Embed 1 (Name 1 View "children" "prop")) (Embed 1 (Name 1 int "n" "prop"))])])
+component (Component 2 "A" "" [] [<"xs" [int] (List 3 [int] [(Lit 3 int 1) (Lit 3 int 2)])>] [] [] [] [(Element 5 "B" true [] [(Element 5 "p" false [] [(Text 5 "x")]) (MFor 6 "x" [(Name 6 [int] "xs" "state")] [(Element 6 "i" false [] [(Embed 6 (Name 6 int "x"))])])])])
+=== test_modules[files0]
+--- file shapes.nls
+pub struct Sq { side: int }
+impl Sq {
+    pub fn new(side: int) -> Sq { return Sq { side: side } }
+    fn secret(self) -> int { return self.side }
+    pub fn area(self) -> int { return self.secret() * self.side }
+    pub fn grow(var self) { self.side += 1 }
+}
+pub trait Named { fn name(self) -> str }
+impl Named for Sq { fn name(self) -> str { return "sq" } }
+pub fn total<T: Named>(xs: [T]) -> int { return xs.len() }
+--- src nlsc=checked at=$WORK/main.nls
+import shapes
+fn main() {
+    var s = shapes.Sq.new(2)
+    s.grow()
+    print(s.area(), s.name(), shapes.total([s]))
+}
+--- out
+struct "shapes.Sq" [<"side" int>]
+list [%shapes.Sq]
+threads false
+tasks false
+tensors false
+func (Func 2 "main" "" "" nil [] void "" [(Let 3 "s" true %shapes.Sq (Method 3 %shapes.Sq "new" true "shapes.Sq" [(Lit 3 int 2)] (F "shapes.Sq" "new" "" [int] %shapes.Sq) nil false nil)) (Expr 4 (Method 4 void "grow" false (Name 4 %shapes.Sq "s") [] (F "shapes.Sq" "grow" "var" [] void) nil false nil)) (Expr 5 (Call 5 void "print" false false [(Method 5 int "area" false (Name 5 %shapes.Sq "s") [] (F "shapes.Sq" "area" "let" [] int) nil false nil) (Method 5 str "name" false (Name 5 %shapes.Sq "s") [] (F "shapes.Sq" "name" "let" [] str) nil false nil) (Call 5 int "shapes.total<shapes.Sq>" true false [(List 5 [%shapes.Sq] [(Name 5 %shapes.Sq "s")])])]))])
+func (Func 10000003 "new" "shapes.Sq" "" %shapes.Sq [<"side" int>] %shapes.Sq "shapes" [(Return 10000003 (StructLit 10000003 %shapes.Sq "shapes.Sq" [<"side" (Name 10000003 int "side")>]))])
+func (Func 10000004 "secret" "shapes.Sq" "let" %shapes.Sq [] int "shapes" [(Return 10000004 (Field 10000004 int (Name 10000004 %shapes.Sq "self") "side"))])
+func (Func 10000005 "area" "shapes.Sq" "let" %shapes.Sq [] int "shapes" [(Return 10000005 (Binary 10000005 int "*" (Method 10000005 int "secret" false (Name 10000005 %shapes.Sq "self") [] (F "shapes.Sq" "secret" "let" [] int) nil false nil) (Field 10000005 int (Name 10000005 %shapes.Sq "self") "side")))])
+func (Func 10000006 "grow" "shapes.Sq" "var" %shapes.Sq [] void "shapes" [(Assign 10000006 "+=" (Field 10000006 int (Name 10000006 %shapes.Sq "self") "side") (Lit 10000006 int 1))])
+func (Func 10000009 "name" "shapes.Sq" "let" %shapes.Sq [] str "shapes" [(Return 10000009 (Lit 10000009 str "sq"))])
+func (Func 10000010 "shapes.total<shapes.Sq>" "" "" nil [<"xs" [%shapes.Sq]>] int "shapes" [(Return 10000010 (Method 10000010 int "len" false (Name 10000010 [%shapes.Sq] "xs") [] nil nil false nil))])
+=== test_modules[files1]
+--- file shapes.nls
+pub struct Sq { side: int }
+impl Sq {
+    pub fn new(side: int) -> Sq { return Sq { side: side } }
+    fn secret(self) -> int { return self.side }
+    pub fn area(self) -> int { return self.secret() * self.side }
+    pub fn grow(var self) { self.side += 1 }
+}
+pub trait Named { fn name(self) -> str }
+impl Named for Sq { fn name(self) -> str { return "sq" } }
+pub fn total<T: Named>(xs: [T]) -> int { return xs.len() }
+--- src nlsc=checked at=$WORK/main.nls
+import shapes
+fn main() { let s = shapes.Sq.new(2)
+ print(s.secret()) }
+--- out
+error	3	0	line 3: shapes.Sq.secret is private to its module; mark it pub to use it here
+=== test_modules[files2]
+--- file ui.nls
+pub component Badge(n: int) { view { <b>{n}</b> } }
+--- src nlsc=checked at=$WORK/main.nls
+import ui
+component App() {
+ state n = 1
+ view { <div><ui.Badge n={n} /></div> }
+}
+--- out
+threads false
+tasks false
+tensors false
+component (Component 2 "App" "" [] [<"n" int (Lit 3 int 1)>] [] [] [] [(Element 4 "div" false [] [(Element 4 "ui.Badge" true [<"n" (Name 4 int "n" "state")>] [])])])
+component (Component 10000001 "ui.Badge" "ui" [<"n" int nil>] [] [] [] [] [(Element 10000001 "b" false [] [(Embed 10000001 (Name 10000001 int "n" "prop"))])])

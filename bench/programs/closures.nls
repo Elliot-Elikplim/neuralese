@@ -1,0 +1,10 @@
+import std.lists
+fn main() {
+    let xs = lists.range_list(0, 2000000)
+    let k = 3
+    let ys = lists.map(xs, fn(x) => x * k + 1)
+    let evens = lists.filter(ys, fn(y) => y % 2 == 0)
+    let total = lists.fold(evens, 0, fn(a, y) => a + y % 1000)
+    let sorted = lists.sorted_by_key(lists.map(lists.range_list(0, 200000), fn(i) => (i * 7919) % 200003), fn(v) => -v)
+    print(evens.len(), total, sorted[0], sorted[199999])
+}

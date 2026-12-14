@@ -1,0 +1,49 @@
+struct Point { x: float, y: float }
+
+struct Person {
+    name: str
+    age: int
+    tags: [str]
+}
+
+fn norm(p: Point) -> float {
+    return sqrt(p.x * p.x + p.y * p.y)
+}
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn greet(p: Person) -> str {
+    return "hello " + p.name + ", " + str(p.age)
+}
+
+fn main() {
+    print("fib(20) =", fib(20))
+    let p = Point { x: 3.0, y: 4.0 }
+    print(norm(p), p)
+    var xs: [int] = []
+    for i in 0..10 { xs.push(i * i) }
+    print(xs, len(xs))
+    var total = 0
+    for x in xs {
+        if x % 2 == 1 { continue }
+        total += x
+    }
+    print("even squares sum:", total)
+    var people = [Person { name: "Ama", age: 30, tags: ["dev", "ml"] }, Person { name: "Kofi", age: 25, tags: [] }]
+    people[1].tags.push("gpu")
+    for q in people { print(greet(q), q.tags) }
+    print(people)
+    let words = "the quick brown fox".split(" ")
+    var s = ""
+    for w in words { s += w.upper() + "-" }
+    print(s, 0.1 + 0.2, 1.0 / 3.0, 1e20, 100.0, float(7) / 2)
+    var i = 0
+    while true {
+        i += 1
+        if i > 5 { break }
+    }
+    print(i, "done", 10 / 3, -7 % 3, min(2, 9), max(2.5, 1))
+}

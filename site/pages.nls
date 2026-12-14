@@ -1,0 +1,381 @@
+# The site's five inner pages: language, GPU, training, web and status. One layout serves them all (drawn in the
+# "Neuralese site, inner pages" design, docs/DESIGN.md): a head, a strip of what ran where, a list of the page's
+# sections beside them on wide screens, and links to the pages before and after. Every fact comes from the
+# repository: docs/STATUS.md, README.md, docs/performance.md and the decisions named beside each one.
+
+import std.strings
+import std.web
+import code
+
+pub struct Ev { kind: str, tag: str, text: str }   # kind: "gpu" (ran or live), "next" (not run yet) or "" (tested)
+
+pub struct Sec {
+    id: str
+    title: str
+    kind: str        # the section's evidence tag, as in Ev; tag "" for none
+    tag: str
+    paras: [str]
+    items: [str]
+    file: str        # a code sample, when code is not ""
+    code: str
+}
+
+pub struct Page {
+    n: str
+    name: str
+    href: str
+    title: str
+    title2: str      # the title's second line
+    lede: str
+    evs: [Ev]
+    secs: [Sec]
+    prev_label: str
+    prev_href: str
+    next_label: str
+    next_href: str
+}
+
+fn sec(id: str, title: str, paras: [str]) -> Sec {
+    return Sec { id: id, title: title, kind: "", tag: "", paras: paras, items: [], file: "", code: "" }
+}
+
+pub fn all() -> [Page] { return [language(), gpu(), training(), web_page(), status()] }
+
+pub fn language() -> Page {
+    var taste = sec("first", "A first program", [
+        "Programs compile through C to native executables. The command runs them, and the executables it builds do not use Python.",
+    ])
+    taste.file = "shapes.nls"
+    taste.code = strings.join([
+        "import std.lists\n\n",
+        "enum Shape {\n",
+        "    Circle(float)\n",
+        "    Rect(float, float)\n",
+        "}\n\n",
+        "fn area(s: Shape) -> float {\n",
+        "    match s {\n",
+        "        Circle(r) => return 3.14159 * r * r\n",
+        "        Rect(w, h) => return w * h\n",
+        "    }\n",
+        "}\n\n",
+        "fn main() {\n",
+        "    let shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.5), Shape.Circle(0.5)]\n",
+        "    let big = lists.filter(shapes, fn(s) => area(s) > 1.0)\n",
+        "    print(big.len(), \"shapes larger than 1.0\")\n",
+        "}",
+    ], "")
+    var compiler = sec("compiler", "The compiler is a Neuralese program", [
+        "nlsc lives in compiler/: about 12,400 lines covering the lexer, the parser, name resolution, the type checker, @derive, the C emitter, the GPU kernel checker and the PTX emitter.",
+        "It is bootstrapped from the earlier compiler written in Python. That compiler builds nlsc, nlsc compiles its own sources to C, and the result compiles them again. The tests check that the C from all three is the same, byte for byte.",
+        "Compiling its own sources to 70,139 lines of C takes nlsc 0.3 s. The Python compiler takes 0.9 to 1.2 s for the same file on the same machine.",
+    ])
+    compiler.tag = "Tested on CPU"
+    let memory = sec("memory", "Memory without a collector", [
+        "Strings, lists, maps, closures and enum payloads carry a reference count, and the compiler inserts every retain and release. Parameters are borrowed, results are owned and temporaries are released at the end of their statement. Structs and enums are values, copied on assignment.",
+        "A tracing collector would mean pauses and a runtime to tune; ownership as in Rust would make a much harder language to learn. Decision 0002 records the choice.",
+    ])
+    var python = sec("python", "Off Python, one step at a time", [
+        "The compiler, the web build, the package tools and the neuralese command itself now run in Neuralese. Python is left in three places: running a tensor kernel on NumPy arrays, the entry point that starts nlsc, and the Python compiler that builds the first nlsc.",
+    ])
+    python.items = [
+        "Read and write .npy files in Neuralese, so kernels run on data without NumPy",
+        "Install nlsc as the one native neuralese command",
+        "Keep a C copy of nlsc in the repository to build the first one from",
+    ]
+    return Page {
+        n: "01", name: "Language", href: "/language",
+        title: "A compiled language", title2: "that builds itself.",
+        lede: "Neuralese is statically typed and compiles through C to native executables, with generics, closures, pattern matching, errors as values and reference-counted memory with no garbage collector.",
+        evs: [
+            Ev { kind: "", tag: "Tested on CPU", text: "three generations of the compiler write the same C" },
+            Ev { kind: "", tag: "Tested on CPU", text: "every test program gives the same C from both compilers" },
+            Ev { kind: "", tag: "Measured on CPU", text: "0.3 s for nlsc to compile its own sources" },
+        ],
+        secs: [taste, compiler, memory, python],
+        prev_label: "Home", prev_href: "/", next_label: "GPU", next_href: "/gpu",
+    }
+}
+
+pub fn gpu() -> Page {
+    var lang = sec("kernels", "The kernel language", [
+        "Kernels have shared arrays, barrier(), @device functions, exp and log within 1.1 ulps, and the bit casts (decision 0014). A launch whose tensors are on the CPU runs the kernel on the CPU with the GPU's rules, so every kernel is tested in the cloud.",
+    ])
+    lang.file = "examples/gpu/saxpy.nls"
+    lang.code = strings.join([
+        "@kernel\n",
+        "fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {\n",
+        "    let i = global_id(0)\n",
+        "    if i < len(x) { y[i] = a * x[i] + y[i] }\n",
+        "}\n\n",
+        "let xg = x.to(\"cuda\")\n",
+        "let yg = y.to(\"cuda\")\n",
+        "saxpy.launch((n + 255) / 256, 256, 3.0, xg, yg)\n",
+        "print(yg.to(\"cpu\").allclose(x * 3.0 + y))",
+    ], "")
+    var ran = sec("ran", "What ran on the GPU", [
+        "examples/gpu/saxpy.nls ran on the owner's RTX 5060 Laptop GPU, compute capability 12.0, and matched the CPU on 1,000,000 elements. The first run took 33.7 s, most of it building nlsc.",
+        "examples/gpu/matmul.nls and the GPU tests have not run on the laptop yet.",
+    ])
+    ran.kind = "gpu"
+    ran.tag = "Ran on a GPU"
+    var gemm = sec("matmul", "Our own matrix product", [
+        "a.matmul(b) on GPU tensors runs through cuBLAS when it is found, and otherwise on matrix product kernels written in Neuralese in lib/std/gpu.nls: 64 by 64 tiles in shared memory with fused multiply-add. They are the start of a matrix product meant to match and then beat cuBLAS (decision 0016), and bench/gemm/run.py measures them against cuBLAS on general shapes.",
+        "Kernels can now hold f16, bf16 and FP8 arrays (decision 0029) and use tensor cores through warp-wide fragments and mma.sync (decision 0030). The f16, bf16 and FP8 products built on them come next.",
+    ])
+    gemm.kind = "next"
+    gemm.tag = "Not run on a GPU yet · bit for bit on the CPU path"
+    var tensors = sec("tensors", "Tensor operations on the GPU", [
+        "Elementwise expressions on f32 and f64 tensors fuse into one kernel (decision 0017), with tanh, sin, cos and pow (0021), integer tensors and += (0024). sum, mean, max and min fuse with the expression before them, so (x * x).mean(-1, true) reads x once (0028).",
+        "lib/std/nn.nls has a transformer's forward layers: RMSNorm, SwiGLU, RoPE, softmax and causal attention, checked on the CPU against NumPy ports of PyTorch's definitions.",
+    ])
+    tensors.kind = "next"
+    tensors.tag = "Not run on a GPU yet"
+    var streams = sec("streams", "Streams and CUDA graphs", [
+        "gpu.stream, gpu.on, events to order streams, gpu.capture and g.replay() (decision 0015). Kernels, the matrix product and the collectives all run on the current stream.",
+    ])
+    streams.tag = "Tested on CPU · against a stand-in driver"
+    let vendor = sec("vendor", "NVIDIA first, not the foundation", [
+        "User code, the kernel IR and std.gpu stay vendor-neutral. Anything NVIDIA-specific sits behind one header, src/neuralese/runtime/nls_gpu.h, and NVIDIA's libraries are replaced by Neuralese kernels one at a time. Nothing from the CUDA toolkit is installed or linked: the program opens the driver when it starts.",
+    ])
+    var next = sec("next", "What comes next", [])
+    next.items = [
+        "Run the kernels and the transformer layers on the owner's GPU",
+        "A tiled, flash-style attention kernel for long sequences",
+        "A parallel AVS scan, and f16 and bf16 kernels",
+        "Measure our matrix product against cuBLAS on the owner's GPU",
+        "f16, bf16 and FP8 matrix products on tensor cores",
+    ]
+    return Page {
+        n: "02", name: "GPU", href: "/gpu",
+        title: "Kernels in Neuralese,", title2: "compiled to PTX.",
+        lede: "Mark a function @kernel and nlsc compiles it to PTX. The program loads the NVIDIA driver when it starts, so nothing from the CUDA toolkit is installed or linked.",
+        evs: [
+            Ev { kind: "gpu", tag: "Ran on a GPU", text: "saxpy, 1,000,000 elements, RTX 5060 Laptop GPU" },
+            Ev { kind: "", tag: "Tested on CPU", text: "shared memory, barriers, exp and log, transformer layers" },
+            Ev { kind: "next", tag: "Not run on a GPU yet", text: "our own matrix product, 64 by 64 tiles" },
+        ],
+        secs: [lang, ran, gemm, tensors, streams, vendor, next],
+        prev_label: "Language", prev_href: "/language", next_label: "Training", next_href: "/training",
+    }
+}
+
+pub fn training() -> Page {
+    var lp = sec("loop", "One kernel program per rank", [
+        "The training steps are one kernel program per rank: a loop over the steps that carries the parameters and AdamW's state. Each round computes the loss of the whole model with this rank's share, takes grad of every parameter and applies the optimizer. No host work runs between steps.",
+        "The learning rate is computed in the program from the step number, warmup then cosine. A program can start at any step and take any number of steps, so a run stops and goes on from its parameters and AdamW's state with the same result as a whole run (decision 0022).",
+    ])
+    var checks = sec("checks", "Checked step for step against PyTorch", [
+        "A tiny sharded transformer trained for 20 steps, one process per rank through neuralese launch, against its own run in PyTorch with the same settings, seed and token shards. The loss of every step agrees to within 4e-7 of its size, both in float32, on one rank and on two, while the loss falls from 5.6 to 4.1.",
+        "The optimizer is checked against the PyTorch optimizer, schedule and gradient clipping step for step, and one rank's loss and every gradient against the PyTorch model on 1, 2 and 3 ranks.",
+    ])
+    checks.tag = "Tested on CPU · decision 0022"
+    let grads = sec("grad", "grad in the kernel language", [
+        "grad takes the gradient of a kernel-language function (decision 0014), through the collectives too, so a model split across ranks trains as one. Every layer has its backward pass this way.",
+    ])
+    var dist = sec("dist", "std.dist, in place of NCCL", [
+        "Every collective is checked: each rank says which call it is making, and std.dist stops every rank with a message when they differ, rather than hanging or mixing up data. Results are exact and the same on every rank: an all-reduce combines in rank order, and f16 and bf16 are combined in f32 and rounded once (decision 0013).",
+        "The transports are the project's own: GPU to GPU on one machine, staged through the CPU, TCP across machines, and InfiniBand and RoCE.",
+    ])
+    dist.tag = "Tested on CPU, 1 to 3 ranks · real NICs not run yet"
+    dist.file = "std.dist"
+    dist.code = strings.join([
+        "import std.dist\n",
+        "let g = dist.init()?\n",
+        "g.rank(), g.size(), g.local_rank(), g.gpu()\n",
+        "let y = g.all_to_all_f32(x)\n",
+        "let s = g.all_reduce_bf16(t, dist.Op.Sum)\n",
+        "g.barrier()",
+    ], "")
+    let init = sec("init", "Initial weights drawn by Neuralese", [
+        "The initial weights come from Neuralese with the model's distributions and per-rank seeds. The draws are NumPy's, bit for bit, through its ziggurat on PCG64, so a Python check can reproduce every weight and the numbers do not depend on the CPU (decision 0027).",
+    ])
+    var next = sec("next", "What comes next", [])
+    next.items = [
+        "Run training on real GPUs and NICs",
+        "Flash-style attention over long sequences",
+        "f16 and bf16 kernels for bf16 autocast",
+        "Checkpoints, data loading and the rest of a full training run",
+    ]
+    return Page {
+        n: "03", name: "Training", href: "/training",
+        title: "A transformer, trained by Neuralese,", title2: "checked against PyTorch.",
+        lede: "A tiny sharded transformer trained for 20 steps by a Neuralese kernel program gives the same loss as its own run in PyTorch at every step, to within 4e-7 of its size, without PyTorch.",
+        evs: [
+            Ev { kind: "", tag: "Tested on CPU", text: "4e-7, the largest gap in any step's loss" },
+            Ev { kind: "", tag: "Tested on CPU", text: "one rank and two, a run stopped and resumed" },
+            Ev { kind: "next", tag: "Not run on a GPU yet", text: "the training loop on a GPU" },
+        ],
+        secs: [lp, checks, grads, dist, init, next],
+        prev_label: "GPU", prev_href: "/gpu", next_label: "Web", next_href: "/web",
+    }
+}
+
+pub fn web_page() -> Page {
+    var comps = sec("components", "Components that compile to React", [
+        "A component has state, handlers, on mount and a view. The web build compiles it to React, styles it with Tailwind (decision 0020), bundles it and writes the page's head from a site block.",
+        "This site is one of these programs. The field at the top of the home page is drawn by std.webgl, pauses when it leaves the screen and holds still for visitors who ask for reduced motion.",
+    ])
+    comps.file = "site/site.nls"
+    comps.code = strings.join([
+        "component Field() {\n",
+        "    on mount {\n",
+        "        match field.open(\"field\", field.wide()) {\n",
+        "            Ok(s) => web.on_visible(\"field\", fn(v: bool) { if v { go(s) } })\n",
+        "            Err(e) => print(\"the field stays a picture: \" + e)\n",
+        "        }\n",
+        "    }\n",
+        "    view { <canvas id=\"field\"></canvas> }\n",
+        "}",
+    ], "")
+    let draw = sec("drawing", "std.webgl and std.webgpu", [
+        "std.webgl gives a program WebGL 2: shaders, buffers, uniforms, depth and blending. std.webgpu gives it WebGPU on a canvas, with WGSL render pipelines and vertex and uniform buffers.",
+    ])
+    var server = sec("server", "std.http in production", [
+        "Timeouts, a graceful stop on SIGTERM, a supervisor that starts crashed workers again, a JSON access log, request ids, cors and a strict request reader (decision 0023). An example API runs on Render's free plan in Frankfurt since 14 December.",
+        "Measured 13 December 2026 on a 4-processor cloud machine, best of three 4-second runs, 64 connections, GET /hello: Neuralese std.http with a task per connection, one process, 166,880 requests a second. Go's net/http with GOMAXPROCS=1, 60,962. Rust's tokio current-thread runtime, 227,508; it writes a fixed answer, where std.http builds a request and a response for each.",
+    ])
+    server.kind = "gpu"
+    server.tag = "Live on Render · measured on CPU"
+    var tls = sec("tls", "TLS 1.3 on both sides", [
+        "The client and the server speak TLS 1.3, post-quantum first with X25519MLKEM768, and the server signs with ECDSA P-256 keys (decision 0011). Signing a handshake takes about 0.17 ms against OpenSSL's 0.034 ms; faster P-256 signing is a follow-up.",
+    ])
+    tls.tag = "Tested on CPU"
+    var pg = sec("pg", "std.pg", [
+        "A PostgreSQL client written in Neuralese, with SCRAM, TLS and a pool (decision 0028). The example API uses it when DATABASE_URL is set.",
+    ])
+    pg.kind = "next"
+    pg.tag = "Not connected to a database on Render yet"
+    return Page {
+        n: "04", name: "Web", href: "/web",
+        title: "Pages and servers,", title2: "in the same language.",
+        lede: "Components compile to React and Tailwind styles them, std.webgl and std.webgpu draw, and std.http serves in production. This site is one of these programs.",
+        evs: [
+            Ev { kind: "gpu", tag: "Live", text: "this site, and an API on Render's free plan" },
+            Ev { kind: "", tag: "Measured on CPU", text: "166,880 requests a second from one process" },
+            Ev { kind: "", tag: "Tested on CPU", text: "TLS 1.3, post-quantum first" },
+        ],
+        secs: [comps, draw, server, tls, pg],
+        prev_label: "Training", prev_href: "/training", next_label: "Status", next_href: "/status",
+    }
+}
+
+pub fn status() -> Page {
+    let ran = sec("ran", "Ran on a GPU", [
+        "saxpy on 1,000,000 elements matched the CPU on the owner's RTX 5060 Laptop GPU, compute capability 12.0. Nothing else has run on a GPU yet.",
+    ])
+    var tested = sec("tested", "Tested on CPU", [])
+    tested.items = [
+        "The self-hosted compiler: three generations write the same C",
+        "Kernels and transformer forward layers, against NumPy",
+        "Streams and CUDA graphs, against a stand-in driver",
+        "Collectives and autograd, on 1 to 3 ranks",
+        "Sharded training, 20 steps, against PyTorch",
+    ]
+    let live = sec("live", "Live", [
+        "This site, on Vercel's free plan, and an example API written with std.http on Render's free plan in Frankfurt, both since 14 December 2026.",
+    ])
+    var next = sec("roadmap", "Next, in order", [])
+    next.items = [
+        "Kernels that can hold real models: run them on the owner's GPU, flash-style attention, a parallel AVS scan, f16 and bf16",
+        "Several GPUs: run the collectives on real GPUs and NICs",
+        "Streams and graphs: run them on the owner's GPU",
+        "Our own matrix product: measure it against cuBLAS, then f16, bf16 and FP8 on tensor cores",
+        "The rest of the move off Python: .npy in Neuralese, one native neuralese command, a C copy of nlsc",
+    ]
+    let rules = sec("rules", "The project's rules", [
+        "NVIDIA is the first target, not the foundation. Product code is written in Neuralese, and Python stays only where the bootstrap needs it. A change is finished, tested and documented, and numbers are reported plainly. Nothing is released yet: the first release will be 0.1.0.",
+    ])
+    return Page {
+        n: "05", name: "Status", href: "/status",
+        title: "What has run,", title2: "and where.",
+        lede: "From docs/STATUS.md, as of 14 December 2026. One program has run on a GPU; the rest is tested on the CPU, against stand-in drivers, or not run yet.",
+        evs: [
+            Ev { kind: "gpu", tag: "Ran on a GPU", text: "saxpy, the one program so far" },
+            Ev { kind: "", tag: "Tested on CPU", text: "the compiler, kernels, collectives, training" },
+            Ev { kind: "next", tag: "Not run on a GPU yet", text: "everything else on the GPU" },
+        ],
+        secs: [ran, tested, live, next, rules],
+        prev_label: "Web", prev_href: "/web", next_label: "Home", next_href: "/",
+    }
+}
+
+# The page itself, between the site's header and footer.
+pub component Inner(p: Page) {
+    state vis: [str] = []    # the sections on screen now
+
+    # The first section on screen, in the page's order; the first section before any is reported.
+    fn current() -> str {
+        for s in p.secs {
+            for x in vis {
+                if x == s.id { return s.id }
+            }
+        }
+        if p.secs.len() > 0 { return p.secs[0].id }
+        return ""
+    }
+
+    on mount {
+        for s in p.secs {
+            let id = s.id
+            web.on_visible(id, fn(v: bool) {
+                var out: [str] = []
+                for x in vis {
+                    if x != id { out.push(x) }
+                }
+                if v { out.push(id) }
+                vis = out
+            })
+        }
+    }
+
+    view {
+        <main id="main">
+            <div class="frame pt-12 wide:pt-20">
+                <p class="label text-ember m-0">{p.n}  {p.name}</p>
+                <h1 class="pagetitle mt-4 wide:mt-6">{p.title}<br />{p.title2}</h1>
+                <p class="lede mt-6 wide:mt-8">{p.lede}</p>
+                <ul class="evidence list-none p-0 m-0 mt-10 wide:mt-14 grid grid-cols-[minmax(0,1fr)] gap-5 wide:grid-cols-[repeat(3,minmax(0,1fr))] wide:gap-8">
+                    for e in p.evs {
+                        <li>
+                            <p class={"tag m-0 " + e.kind}>{e.tag}</p>
+                            <p class="text-muted text-[0.9375rem] mt-1 mb-0">{e.text}</p>
+                        </li>
+                    }
+                </ul>
+            </div>
+            <div class="frame grid grid-cols-[minmax(0,1fr)] desk:grid-cols-[14rem_minmax(0,1fr)] desk:gap-16 mt-12 wide:mt-16">
+                <nav class="toc hidden desk:block" aria-label="On this page">
+                    <p class="label text-muted m-0">On this page</p>
+                    <ul class="list-none p-0 m-0 mt-5 grid gap-2">
+                        for s in p.secs {
+                            if s.id == current() {
+                                <li><a href={"#" + s.id} aria-current="true">{s.title}</a></li>
+                            } else {
+                                <li><a href={"#" + s.id}>{s.title}</a></li>
+                            }
+                        }
+                    </ul>
+                </nav>
+                <div>
+                    for s in p.secs {
+                        <section id={s.id} class="pagesec" aria-labelledby={s.id + "-title"}>
+                            <h2 id={s.id + "-title"} class="h2s">{s.title}</h2>
+                            if s.tag != "" { <p class={"tag mt-4 mb-0 " + s.kind}>{s.tag}</p> }
+                            for t in s.paras { <p class="prose mt-5 mb-0">{t}</p> }
+                            if s.items.len() > 0 {
+                                <ol class="steps mt-6">
+                                    for it in s.items { <li>{it}</li> }
+                                </ol>
+                            }
+                            if s.code != "" { <div class="mt-8"><code.Sample file={s.file} src={s.code} /></div> }
+                        </section>
+                    }
+                </div>
+            </div>
+            <nav class="frame pager mt-20 wide:mt-28" aria-label="Pages">
+                <a class="pager-next" href={p.next_href}><span class="label text-muted">Next</span><span>{p.next_label}  →</span></a>
+                <a class="pager-prev" href={p.prev_href}>←  {p.prev_label}</a>
+            </nav>
+        </main>
+    }
+}

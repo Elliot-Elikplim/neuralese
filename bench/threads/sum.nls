@@ -1,0 +1,33 @@
+# Parallel sum: the same arithmetic split across N threads (N from the command line, default: every processor).
+import std.os
+
+fn part(lo: int, hi: int) -> int {
+    var s = 0
+    for i in lo..hi {
+        s += (i * i) % 1000003
+    }
+    return s
+}
+
+fn main() {
+    let a = os.args()
+    var n = os.cpus()
+    if len(a) > 1 {
+        n = int(a[1])
+    }
+    let total = 400000000
+    var ts: [Thread<int>] = []
+    for k in 0..n {
+        let lo = total / n * k
+        var hi = total / n * (k + 1)
+        if k == n - 1 {
+            hi = total
+        }
+        ts.push(spawn(fn() => part(lo, hi)))
+    }
+    var s = 0
+    for t in ts {
+        s += t.join()
+    }
+    print(s)
+}

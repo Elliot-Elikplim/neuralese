@@ -1,0 +1,20 @@
+struct Person { name: str, age: int, tags: [str] }
+
+fn main() {
+    var people: [Person] = []
+    for i in 0..300000 {
+        people.push(Person { name: "person" + str(i), age: i % 90, tags: ["t" + str(i % 7)] })
+    }
+    var total = 0
+    var hits = 0
+    for p in people {
+        if p.name.ends_with("7") && p.tags[0] != "t3" {
+            total += p.age
+            hits += 1
+        }
+    }
+    let line = "a,bb,ccc,dddd"
+    var parts = 0
+    for k in 0..200000 { parts += len(line.split(",")) }
+    print(total, hits, parts)
+}

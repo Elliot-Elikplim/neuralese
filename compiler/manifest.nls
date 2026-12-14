@@ -1,0 +1,349 @@
+# neuralese.toml: a package's name, version and dependencies. Ported from src/neuralese/pkg/manifest.py, with the
+# same checks in the same order and the same messages.
+
+import std.fs
+import std.json
+import std.lists
+import std.strings
+import source
+import toml
+import semver
+import pkgutil
+
+pub fn file_name() -> str { return "neuralese.toml" }
+
+pub struct Dependency {
+    name: str
+    git: Option<str>
+    path: Option<str>                     # absolute
+    requirement: Option<semver.Requirement>
+    rev: Option<str>
+}
+
+impl Dependency {
+    # "path /abs/dir", or the git URL and "rev HASH" or "version REQ".
+    pub fn describe(self) -> str {
+        match self.path {
+            Some(p) => return "path " + p
+            None => {}
+        }
+        var url = ""
+        match self.git {
+            Some(g) => { url = g }
+            None => {}
+        }
+        match self.rev {
+            Some(r) => return url + " rev " + r
+            None => {}
+        }
+        match self.requirement {
+            Some(q) => return url + " version " + q.text()
+            None => return url + " version None"
+        }
+    }
+}
+
+pub struct Manifest {
+    root: str                             # the folder holding neuralese.toml
+    name: str
+    version: semver.Version
+    neuralese: Option<toml.Val>
+    deps: {str: Dependency}
+    dev_deps: {str: Dependency}
+    c_sources: [str]                      # absolute paths
+}
+
+impl Manifest {
+    pub fn src(self) -> str { return pkgutil.join(self.root, "src") }
+}
+
+fn is_name(s: str) -> bool {
+    let b = bytes(s)
+    if b.len() == 0 || b[0] < 97 || b[0] > 122 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false }
+    }
+    return true
+}
+
+# A package or dependency name: lowercase letters, digits and _, starting with a letter, and not std.
+pub fn check_name(v: toml.Val, what: str) -> Result<str, str> {
+    let bad = what + " " + pkgutil.repr(v) + " must be lowercase letters, digits and _, starting with a letter"
+    match v {
+        Str(s) => {
+            if !is_name(s) { return Err(bad) }
+            if s == "std" { return Err(what + " cannot be std, the standard library's name") }
+            return Ok(s)
+        }
+        _ => return Err(bad)
+    }
+}
+
+fn is_rev(s: str) -> bool {
+    let b = bytes(s)
+    if b.len() < 7 || b.len() > 40 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    return true
+}
+
+# The keys of t that are not in allowed, sorted and joined with ", ".
+fn unknown(t: {str: toml.Val}, allowed: [str]) -> str {
+    var out: [str] = []
+    for k in t.keys() {
+        if !lists.contains(allowed, k) { out.push(k) }
+    }
+    return strings.join(lists.sorted(out), ", ")
+}
+
+fn deps(v: toml.Val, place: str, root: str) -> Result<{str: Dependency}, str> {
+    var table: {str: toml.Val} = {}
+    match v {
+        Table(t) => { table = t }
+        _ => return Err(place + ": [dependencies] must be a table")
+    }
+    var out: {str: Dependency} = {}
+    for name in table.keys() {
+        let _ = check_name(toml.Val.Str(name), "the dependency name")?
+        var spec: {str: toml.Val} = {}
+        match table[name] {
+            Str(s) => {
+                let fix = name + " = { git = \"https://...\", version = \"" + s + "\" }"
+                return Err(place + ": dependency " + name + " = " + source.py_repr(s) +
+                           " names only a version; until the package index exists, give a source: " + fix)
+            }
+            Table(t) => { spec = t }
+            _ => {
+                let eg = "{ path = \"../" + name + "\" }"
+                return Err(place + ": dependency " + name + " must be an inline table such as " + eg)
+            }
+        }
+        let odd = unknown(spec, ["git", "path", "version", "rev"])
+        if odd != "" { return Err(place + ": dependency " + name + " has unknown keys: " + odd) }
+        var d = Dependency { name: name, git: None, path: None, requirement: None, rev: None }
+        if spec.has("git") == spec.has("path") {
+            return Err(place + ": dependency " + name + " needs exactly one of git or path")
+        }
+        if spec.has("path") {
+            if spec.has("version") || spec.has("rev") {
+                return Err(place + ": dependency " + name + " is a path; version and rev are for git sources")
+            }
+            match spec["path"] {
+                Str(p) => { d.path = Some(pkgutil.normpath(pkgutil.join(root, p))) }
+                _ => {
+                    let shown = pkgutil.repr(spec["path"])
+                    return Err(place + ": dependency " + name + ": path must be a string, not " + shown)
+                }
+            }
+        } else {
+            let url = spec["git"]
+            let not_https = (place + ": dependency " + name + ": git sources must be https URLs, not " +
+                             pkgutil.repr(url))
+            match url {
+                Str(u) => {
+                    if !u.starts_with("https://") { return Err(not_https) }
+                    d.git = Some(u)
+                }
+                _ => return Err(not_https)
+            }
+            if spec.has("version") == spec.has("rev") {
+                return Err(place + ": git dependency " + name + " needs exactly one of version or rev")
+            }
+            if spec.has("rev") {
+                let r = pkgutil.text(spec["rev"])
+                if !is_rev(r) { return Err(place + ": dependency " + name + ": rev must be a commit hash") }
+                d.rev = Some(r)
+            } else {
+                d.requirement = Some(semver.parse_requirement(pkgutil.text(spec["version"]))?)
+            }
+        }
+        out[name] = d
+    }
+    return Ok(out)
+}
+
+# The manifest in folder root.
+pub fn read(root: str) -> Result<Manifest, str> {
+    let path = pkgutil.join(root, file_name())
+    if !fs.is_file(path) { return Err("no " + file_name() + " in " + root) }
+    let text = fs.read(path)
+    var data: {str: toml.Val} = {}
+    match text {
+        Err(e) => return Err(path + ": " + e)
+        Ok(s) => { data = toml.loads(s, path)? }
+    }
+    var pkg: {str: toml.Val} = {}
+    var has_pkg = false
+    if data.has("package") {
+        match data["package"] {
+            Table(t) => {
+                pkg = t
+                has_pkg = true
+            }
+            _ => {}
+        }
+    }
+    if !has_pkg { return Err(path + ": needs a [package] table with name and version") }
+    let odd = unknown(data, ["package", "dependencies", "dev-dependencies"])
+    if odd != "" { return Err(path + ": unknown tables: " + odd) }
+    let odd_keys = unknown(pkg, ["name", "version", "neuralese", "c-sources"])
+    if odd_keys != "" { return Err(path + ": [package] has unknown keys: " + odd_keys) }
+    if !pkg.has("name") || !pkg.has("version") { return Err(path + ": [package] needs name and version") }
+    let name = check_name(pkg["name"], "the package name")?
+    let v = semver.parse_version(pkgutil.text(pkg["version"]), "version")?
+    var m = Manifest { root: root, name: name, version: v, neuralese: None, deps: {}, dev_deps: {}, c_sources: [] }
+    if pkg.has("neuralese") { m.neuralese = Some(pkg["neuralese"]) }
+    if pkg.has("c-sources") {
+        # Python iterates the value: a list's items, a string's characters, a table's keys.
+        var items: [toml.Val] = []
+        match pkg["c-sources"] {
+            Arr(xs) => { items = xs }
+            Str(s) => {
+                for ch in s.chars() { items.push(toml.Val.Str(ch)) }
+            }
+            Table(t) => {
+                for k in t.keys() { items.push(toml.Val.Str(k)) }
+            }
+            _ => return Err(path + ": c-sources must be a list of .c files, not " + pkgutil.repr(pkg["c-sources"]))
+        }
+        let inside = pkgutil.normpath(root) + "/"
+        for c in items {
+            var full = ""
+            match c {
+                Str(s) => { full = pkgutil.normpath(pkgutil.join(root, s)) }
+                _ => {}
+            }
+            if !full.starts_with(inside) || !full.ends_with(".c") {
+                return Err(path + ": c-sources must be .c files inside the package, not " + pkgutil.repr(c))
+            }
+            m.c_sources.push(full)
+        }
+    }
+    var dv = toml.Val.Table({})
+    if data.has("dependencies") { dv = data["dependencies"] }
+    m.deps = deps(dv, path, root)?
+    var ddv = toml.Val.Table({})
+    if data.has("dev-dependencies") { ddv = data["dev-dependencies"] }
+    m.dev_deps = deps(ddv, path, root)?
+    for n in m.dev_deps.keys() {
+        if m.deps.has(n) { return Err(path + ": " + n + " is in both dependencies and dev-dependencies") }
+    }
+    return Ok(m)
+}
+
+# Add, replace (spec) or remove (spec None) one line in the [dependencies] table, or [dev-dependencies] with dev,
+# keeping the rest of the file.
+pub fn write_dependency(root: str, name: str, spec: Option<toml.Val>, dev: bool) -> Result<int, str> {
+    let path = pkgutil.join(root, file_name())
+    var lines = pkgutil.splitlines(fs.read(path)?)
+    var table = "[dependencies]"
+    if dev { table = "[dev-dependencies]" }
+    var start = -1
+    for i in 0..lines.len() {
+        if start == -1 && pkgutil.strip(lines[i]) == table { start = i }
+    }
+    if start == -1 {
+        match spec {
+            None => return Ok(0)
+            Some(_) => {}
+        }
+        if lines.len() > 0 && pkgutil.strip(lines[lines.len() - 1]) != "" { lines.push("") }
+        lines.push(table)
+        start = lines.len() - 1
+    }
+    var end = lines.len()
+    for i in start + 1..lines.len() {
+        if end == lines.len() && pkgutil.lstrip(lines[i]).starts_with("[") { end = i }
+    }
+    var at = -1
+    for i in start + 1..end {
+        if at == -1 && names(lines[i], name) { at = i }
+    }
+    var new = ""
+    var has_new = false
+    match spec {
+        Some(v) => {
+            new = name + " = " + toml.value(v)
+            has_new = true
+        }
+        None => {}
+    }
+    var out: [str] = []
+    if at != -1 {
+        for i in 0..lines.len() {
+            if i != at {
+                out.push(lines[i])
+            } else if has_new {
+                out.push(new)
+            }
+        }
+    } else if has_new {
+        var ins = end
+        while ins > start + 1 && pkgutil.strip(lines[ins - 1]) == "" { ins -= 1 }
+        for i in 0..lines.len() {
+            if i == ins { out.push(new) }
+            out.push(lines[i])
+        }
+        if ins == lines.len() { out.push(new) }
+    } else {
+        out = lines
+    }
+    let _ = fs.write(path, strings.join(out, "\n") + "\n")?
+    return Ok(0)
+}
+
+# Whether line sets key: whitespace, the key, whitespace and = (the regex \s*KEY\s*= in manifest.py).
+fn names(line: str, key: str) -> bool {
+    let t = pkgutil.lstrip(line)
+    if !t.starts_with(key) { return false }
+    return pkgutil.lstrip(t.slice(key.len(), t.len())).starts_with("=")
+}
+
+fn dep_json(ds: {str: Dependency}) -> json.Json {
+    var out: [json.Json] = []
+    for n in ds.keys() { out.push(json.Json.Arr([json.Json.Str(n), json.Json.Str(ds[n].describe())])) }
+    return json.Json.Arr(out)
+}
+
+# For nlsc manifest: the manifest in folder root as one line of JSON, or error TAB message.
+pub fn dump(root: str) -> str {
+    match read(root) {
+        Err(e) => return "error\t" + e
+        Ok(m) => {
+            var o: {str: json.Json} = {}
+            o["root"] = json.Json.Str(m.root)
+            o["name"] = json.Json.Str(m.name)
+            o["version"] = json.Json.Str(m.version.text())
+            match m.neuralese {
+                Some(v) => { o["neuralese"] = toml.to_json(v) }
+                None => { o["neuralese"] = json.Json.Null }
+            }
+            o["deps"] = dep_json(m.deps)
+            o["dev_deps"] = dep_json(m.dev_deps)
+            var cs: [json.Json] = []
+            for c in m.c_sources { cs.push(json.Json.Str(c)) }
+            o["c_sources"] = json.Json.Arr(cs)
+            o["src"] = json.Json.Str(m.src())
+            return json.stringify(json.Json.Obj(o))
+        }
+    }
+}
+
+# For nlsc setdep: write_dependency with spec given as an inline table, or - to remove the line; ok or error TAB
+# message.
+pub fn set_dependency(root: str, name: str, dev: bool, spec: str) -> str {
+    var v: Option<toml.Val> = None
+    if spec != "-" {
+        match toml.loads("v = " + spec, "spec") {
+            Err(e) => return "error\t" + e
+            Ok(t) => { v = Some(t["v"]) }
+        }
+    }
+    match write_dependency(root, name, v, dev) {
+        Err(e) => return "error\t" + e
+        Ok(_) => return "ok"
+    }
+}

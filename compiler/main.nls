@@ -1,0 +1,350 @@
+# nlsc: the Neuralese compiler written in Neuralese.
+#
+#   nlsc tokens FILE     the tokens of FILE, one per line (for comparing with the Python lexer)
+#   nlsc tree FILE       the syntax tree of FILE as one S-expression (for comparing with the Python parser)
+#   nlsc resolved FILE PATH
+#                        FILE with its modules loaded and names resolved, as one S-expression; PATH is where the
+#                        program is compiled from (imports are found next to it), or - for none
+#   nlsc checked FILE PATH
+#                        FILE after type checking: the types, extern functions and every function with each
+#                        expression's type, as one line per item
+#   nlsc check FILE PATH ok when FILE loads and type checks (components included), else the error as in checked
+#   nlsc ptx FILE PATH   the PTX module for FILE's @kernel functions (docs/decisions/0012-gpu.md)
+#   nlsc c FILE PATH     the C program for FILE (runtime headers from NEURALESE_RUNTIME, else src/neuralese/runtime)
+#   nlsc js FILE PATH    the JavaScript program for FILE (runtime/nls_core.js from the same place), or
+#                        unsupported TAB line TAB message TAB text when the JavaScript target cannot run it
+#   nlsc web FILE PATH   the web program for FILE: one JavaScript module that renders its App component with React
+#                        (runtime/nls_web.js), or an error or unsupported line as for js
+#   nlsc build FILE [-o OUT]
+#                        an executable for FILE, at OUT or FILE without its extension (as `neuralese build`)
+#   nlsc run FILE [ARGS...]
+#                        build FILE into the cache and run it with ARGS; exits with its exit code
+#   nlsc launch N [--nodes M --node K --addr HOST:PORT] FILE [ARGS...]
+#                        run FILE as N ranks, one process each (std.launch), for std.dist programs; a .nls FILE is
+#                        built first, anything else is run as it is. Exits with the first failing rank's code
+#   nlsc nlz FILE        the NLZ version 0 program for a tensor kernel source FILE (klang.nls), as JSON; a program
+#                        that uses grad comes out with its words inlined and the backward pass written out (kgrad.nls)
+#   nlsc toml FILE       FILE read as TOML (toml.nls): the document as JSON on one line and as one inline table on the
+#                        next, or error TAB message (for comparing with src/neuralese/pkg/toml.py)
+#   nlsc semver FILE     one answer a line for FILE's lines (semver.nls): "v TEXT" a version, "r TEXT" a requirement,
+#                        "a REQ TAB VERSION" whether the requirement allows the version (for comparing with
+#                        src/neuralese/pkg/semver.py)
+#   nlsc manifest DIR    the neuralese.toml in DIR (manifest.nls) as one line of JSON, or error TAB message
+#   nlsc lock DIR        the neuralese.lock in DIR (lockfile.nls) as one line of JSON, null when there is none, or
+#                        error TAB message; nlsc relock DIR also writes it back as neuralese fetch writes it
+#   nlsc pkgsrc tags URL | hash DIR | fetch NAME URL COMMIT|- TAG|- VERSION
+#                        the git tags of a package, the hash over a folder's files, or a package fetched into the
+#                        cache (pkgsrc.nls), as one line of JSON or error TAB message
+#   nlsc build-web FILE PATH OUT TITLE|-
+#                        the web build (webbuild.nls): bundles the web program for FILE with esbuild and writes
+#                        OUT/index.html and OUT/app.HASH.js, then prints the sizes as one line of JSON; a program
+#                        that does not compile prints the line nlsc web prints, and a failed build prints
+#                        error TAB build TAB message
+#   nlsc project DIR packages [locked] [dev] | fetch [locked] | vendor | tree, nlsc project find START
+#                        the project in DIR (project.nls): its packages, fetched as needed (with the packages file
+#                        the compiler reads), its locked package names, the names it vendored, or its package tree,
+#                        as one line of JSON or error TAB message; find prints the folder of the nearest project at
+#                        or above START, or null
+#   nlsc setdep DIR NAME main|dev SPEC
+#                        sets dependency NAME in DIR's neuralese.toml to SPEC, an inline table, or removes it when
+#                        SPEC is -, keeping the rest of the file; prints ok or error TAB message
+#   nlsc neuralese ARGS...
+#                        the neuralese command (cli.nls): what `neuralese ARGS...` does, for programs, kernels (but
+#                        running one, which needs NumPy), projects and launch; the Python command hands its runs here
+#   nlsc kc FILE [nofuse] [meta]
+#                        the C for a tensor kernel: FILE is kernel source, or an NLZ program when it ends in .json
+#                        (kc.nls); nofuse turns fusion off, meta puts one JSON line with the inputs, outputs and
+#                        counts before the C. Errors print as one line, error TAB kind TAB line TAB column TAB
+#                        message, and exit 1.
+#
+# The commands grow with the port; see docs/decisions/0007-self-hosted-compiler.md.
+
+import std.os
+import std.fs
+import std.strings
+import std.json
+import std.launch
+import dumps
+import driver
+import klang
+import kc
+import kgrad
+import toml
+import semver
+import manifest
+import lockfile
+import pkgsrc
+import project
+import webbuild
+import cli
+import rtgen
+import lint
+
+fn usage() -> int {
+    print("usage: nlsc tokens|tree FILE, nlsc resolved|checked|check|ptx|c|js|web FILE PATH, nlsc build FILE [-o OUT], " +
+          "nlsc run FILE [ARGS...], nlsc launch N [--nodes M --node K --addr HOST:PORT] FILE [ARGS...], nlsc nlz FILE, " +
+          "nlsc kc FILE [nofuse] [meta], nlsc toml|semver FILE, nlsc manifest|lock|relock DIR, " +
+          "nlsc setdep DIR NAME main|dev SPEC, nlsc pkgsrc ..., nlsc project ..., nlsc build-web FILE PATH OUT TITLE|-, " +
+          "nlsc neuralese ARGS..., nlsc rt FILE HEADER [check]")
+    return 2
+}
+
+fn built(src: str, path: str, out: str) -> int {
+    match dumps.compile(src, path) {
+        Err(e) => return driver.fail(e)
+        Ok(c) => {
+            match driver.build(c, out) {
+                Err(e) => return driver.fail(e)
+                Ok(exe) => {
+                    print(exe)
+                    return 0
+                }
+            }
+        }
+    }
+}
+
+fn kernel_fail(e: klang.KErr) -> int {
+    print(klang.show_err(e))
+    return 1
+}
+
+fn nlz(src: str) -> int {
+    match klang.compile_source(src) {
+        Err(e) => return kernel_fail(e)
+        Ok(p) => {
+            if !kgrad.has_grad(p) {
+                print(json.pretty(p, 1))
+                return 0
+            }
+            match kgrad.expand(p) {   # grad is not an NLZ instruction: write the program with it worked out
+                Err(e) => return kernel_fail(klang.KErr { kind: "lower", line: 0, col: 0, msg: e })
+                Ok(x) => print(json.pretty(x, 1))
+            }
+        }
+    }
+    return 0
+}
+
+fn kernel_c(src: str, path: str, opts: [str]) -> int {
+    var prog = json.Json.Null
+    if path.ends_with(".json") {
+        match json.parse(src) {
+            Err(e) => return kernel_fail(klang.KErr { kind: "compile", line: 0, col: 0, msg: "not an NLZ program: " + e })
+            Ok(p) => { prog = p }
+        }
+    } else {
+        match klang.compile_source(src) {
+            Err(e) => return kernel_fail(e)
+            Ok(p) => { prog = p }
+        }
+    }
+    var fuse = true
+    var meta = false
+    for o in opts {
+        if o == "nofuse" { fuse = false } else if o == "meta" { meta = true } else { return usage() }
+    }
+    match kc.compile(prog, fuse) {
+        Err(e) => return kernel_fail(klang.KErr { kind: "compile", line: 0, col: 0, msg: e })
+        Ok(c) => {
+            if meta { print(json.stringify(c.meta)) }
+            print(c.source)
+        }
+    }
+    return 0
+}
+
+fn launched(args: [str]) -> int {
+    var n = 0
+    match strings.parse_int(args[2]) {
+        None => return usage()
+        Some(v) => n = v
+    }
+    # --nodes M --node K --addr HOST:PORT, before FILE: this machine's ranks of a group on several machines
+    var nodes = 1
+    var node = 0
+    var addr = ""
+    var at = 3
+    while at + 1 < args.len() && (args[at] == "--nodes" || args[at] == "--node" || args[at] == "--addr") {
+        if args[at] == "--addr" { addr = args[at + 1] } else {
+            match strings.parse_int(args[at + 1]) {
+                None => return usage()
+                Some(v) => { if args[at] == "--nodes" { nodes = v } else { node = v } }
+            }
+        }
+        at = at + 2
+    }
+    if at >= args.len() { return usage() }
+    let path = args[at]
+    var argv: [str] = [path]
+    for i in at + 1..args.len() { argv.push(args[i]) }
+    if !path.ends_with(".nls") { return launch.run_nodes(n, nodes, node, addr, argv) }
+    match fs.read(path) {
+        Err(e) => {
+            print("nlsc: cannot read " + path + ": " + e)
+            return 1
+        }
+        Ok(src) => {
+            match dumps.compile(src, path) {
+                Err(e) => return driver.fail(e)
+                Ok(c) => {
+                    match driver.build(c, "") {
+                        Err(e) => return driver.fail(e)
+                        Ok(exe) => {
+                            if exe.contains("/") { argv[0] = exe } else { argv[0] = "./" + exe }
+                            return launch.run_nodes(n, nodes, node, addr, argv)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> int {
+    let args = os.args()
+    if args.len() >= 2 && args[1] == "neuralese" {
+        var rest: [str] = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        return cli.main(rest)
+    }
+    if args.len() >= 4 && args[1] == "launch" { return launched(args) }
+    if args.len() < 3 { return usage() }
+    let cmd = args[1]
+    let path = args[2]
+    if cmd == "manifest" && args.len() == 3 {
+        print(manifest.dump(path))
+        return 0
+    }
+    if cmd == "pkgsrc" {
+        var rest: [str] = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        print(pkgsrc.dump(rest))
+        return 0
+    }
+    if cmd == "project" {
+        var rest: [str] = []
+        for i in 2..args.len() { rest.push(args[i]) }
+        print(project.dump(rest))
+        return 0
+    }
+    if (cmd == "lock" || cmd == "relock") && args.len() == 3 {
+        print(lockfile.dump(path, cmd == "relock"))
+        return 0
+    }
+    if cmd == "setdep" && args.len() == 6 && (args[4] == "main" || args[4] == "dev") {
+        print(manifest.set_dependency(path, args[3], args[4] == "dev", args[5]))
+        return 0
+    }
+    if cmd == "lint" {
+        var paths: [str] = []
+        for i in 2..args.len() { paths.push(args[i]) }
+        return lint.run(paths)
+    }
+    if cmd == "rt" && (args.len() == 4 || (args.len() == 5 && args[4] == "check")) {
+        return rtgen.run(path, args[3], args.len() == 5)
+    }
+    let text = fs.read(path)
+    match text {
+        Err(e) => {
+            print("nlsc: cannot read " + path + ": " + e)
+            return 1
+        }
+        Ok(src) => {
+            if cmd == "tokens" {
+                print(dumps.tokens(src))
+                return 0
+            }
+            if cmd == "resolved" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.resolved(src, at))
+                return 0
+            }
+            if cmd == "checked" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.checked(src, at))
+                return 0
+            }
+            if cmd == "check" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.check_text(src, at))
+                return 0
+            }
+            if cmd == "ptx" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.ptx_text(src, at))
+                return 0
+            }
+            if cmd == "build-web" && args.len() == 6 {
+                var title = args[5]
+                if title == "-" { title = "" }
+                print(webbuild.build(src, args[3], args[4], title))
+                return 0
+            }
+            if cmd == "web" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.web(src, at))
+                return 0
+            }
+            if cmd == "js" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.js(src, at))
+                return 0
+            }
+            if cmd == "c" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.c(src, at))
+                return 0
+            }
+            if cmd == "build" && (args.len() == 3 || (args.len() == 5 && args[3] == "-o")) {
+                var out = driver.stem(path)
+                if args.len() == 5 { out = args[4] }
+                return built(src, path, out)
+            }
+            if cmd == "run" {
+                var rest: [str] = []
+                for i in 3..args.len() { rest.push(args[i]) }
+                match dumps.compile(src, path) {
+                    Err(e) => return driver.fail(e)
+                    Ok(c) => {
+                        match driver.build(c, "") {
+                            Err(e) => return driver.fail(e)
+                            Ok(exe) => {
+                                match driver.run(exe, rest) {
+                                    Err(e) => return driver.fail(e)
+                                    Ok(code) => return code
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if cmd == "nlz" && args.len() == 3 { return nlz(src) }
+            if cmd == "kc" {
+                var opts: [str] = []
+                for i in 3..args.len() { opts.push(args[i]) }
+                return kernel_c(src, path, opts)
+            }
+            if cmd == "toml" && args.len() == 3 {
+                print(toml.dump(src, path))
+                return 0
+            }
+            if cmd == "semver" && args.len() == 3 {
+                print(semver.dump(src))
+                return 0
+            }
+            if cmd == "tree" {
+                print(dumps.tree(src))
+                return 0
+            }
+            return usage()
+        }
+    }
+}

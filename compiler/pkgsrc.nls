@@ -1,0 +1,319 @@
+# Getting packages: git tags and commits, the shared package cache, and the hash over a package's files. Ported from
+# src/neuralese/pkg/source.py.
+#
+# git, the file listing (find), copies, removals and permission changes run through the shell, so the standard
+# library needs nothing new for them. Unlike source.py, tree_hash refuses a symbolic link to a folder too (os.walk
+# lists those among the folders and does not look inside).
+
+import std.os
+import std.fs
+import std.json
+import std.lists
+import std.strings
+import std.crypto
+import semver
+import pkgutil
+
+# The folder that holds the package cache and scratch space: NEURALESE_HOME, else ~/.cache/neuralese.
+pub fn home() -> str {
+    match os.env("NEURALESE_HOME") {
+        Some(h) => {
+            if h != "" { return h }
+        }
+        None => {}
+    }
+    var user = "~"
+    match os.env("HOME") {
+        Some(h) => {
+            if h != "" { user = h }
+        }
+        None => {}
+    }
+    return pkgutil.join(pkgutil.join(user, ".cache"), "neuralese")
+}
+
+pub fn cache_dir() -> str { return pkgutil.join(home(), "packages") }
+
+# A word for the shell, in single quotes.
+pub fn quote(s: str) -> str { return "'" + s.replace("'", "'\\''") + "'" }
+
+fn scratch() -> Result<str, str> {
+    let d = pkgutil.join(home(), "tmp")
+    let r = os.run("mkdir -p " + quote(d) + " 2>&1")?
+    if r.code != 0 { return Err(pkgutil.strip(r.out)) }
+    return Ok(d)
+}
+
+fn first_chars(s: str, n: int) -> str {
+    let cs = s.chars()
+    if cs.len() <= n { return s }
+    var out: [str] = []
+    for i in 0..n { out.push(cs[i]) }
+    return strings.join(out, "")
+}
+
+# Run git with args (in folder cwd, or here when cwd is ""); its standard output, or the error source.py gives.
+pub fn git(args: [str], cwd: str) -> Result<str, str> {
+    let found = os.run("command -v git >/dev/null 2>&1")?
+    if found.code != 0 { return Err("git dependencies need git installed") }
+    let err = pkgutil.join(scratch()?, "git-error-" + str(os.pid()))
+    var cmd = "GIT_TERMINAL_PROMPT=0 git"
+    for a in args { cmd = cmd + " " + quote(a) }
+    cmd = cmd + " 2>" + quote(err)
+    if cwd != "" { cmd = "cd " + quote(cwd) + " && " + cmd }
+    let r = os.run(cmd)?
+    var msg = ""
+    if fs.exists(err) {
+        msg = fs.read(err)?
+        let _ = fs.remove(err)
+    }
+    if r.code != 0 {
+        if msg == "" { msg = r.out }
+        return Err("git " + args[0] + " failed: " + first_chars(pkgutil.strip(msg), 500))
+    }
+    return Ok(r.out)
+}
+
+# The repository's version tags, vMAJOR.MINOR.PATCH, with their commits, in the order git lists them.
+pub struct Tag {
+    version: semver.Version
+    commit: str
+}
+
+fn is_digits(s: str) -> bool {
+    let b = bytes(s)
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return false }
+    }
+    return true
+}
+
+pub fn tags(url: str) -> Result<[Tag], str> {
+    var out: [Tag] = []
+    for line in pkgutil.splitlines(git(["ls-remote", "--tags", "--refs", url], "")?) {
+        var sha = line
+        var ref = ""
+        match line.find("\t") {
+            Some(i) => {
+                sha = line.slice(0, i)
+                ref = line.slice(i + 1, line.len())
+            }
+            None => {}
+        }
+        let r = pkgutil.strip(ref)
+        if !r.starts_with("refs/tags/v") { continue }
+        let v = r.slice(11, r.len())
+        let parts = v.split(".")
+        if parts.len() != 3 || !is_digits(parts[0]) || !is_digits(parts[1]) || !is_digits(parts[2]) { continue }
+        match semver.parse_version(v, "version") {
+            Err(_) => continue
+            Ok(ver) => {
+                let commit = pkgutil.strip(sha)
+                # A later tag for the same version replaces the earlier one, as in a Python dict.
+                var replaced = false
+                for i in 0..out.len() {
+                    if out[i].version.same(ver) {
+                        out[i] = Tag { version: ver, commit: commit }
+                        replaced = true
+                    }
+                }
+                if !replaced { out.push(Tag { version: ver, commit: commit }) }
+            }
+        }
+    }
+    return Ok(out)
+}
+
+# Every path find prints for root with the given tests, each without root and its /.
+fn found(root: str, tests: str) -> Result<[str], str> {
+    let r = os.run("find " + quote(root) + " -type d -name .git -prune -o " + tests + " -print0")?
+    if r.code != 0 { return Err("cannot list " + root) }
+    var out: [str] = []
+    for p in r.out.split(chr(0)) {
+        if p != "" { out.push(p) }
+    }
+    return Ok(out)
+}
+
+fn trimmed(root: str) -> str {
+    var r = root
+    while r.len() > 1 && r.ends_with("/") { r = r.slice(0, r.len() - 1) }
+    return r
+}
+
+# SHA-256 over every file's path and contents, in path order, leaving out .git: "sha256:" and the digest in hex.
+pub fn tree_hash(root: str) -> Result<str, str> {
+    let base = trimmed(root)
+    let links = found(base, "-type l")?
+    if links.len() > 0 { return Err(links[0] + " is a symbolic link; packages cannot contain links") }
+    var rels: [str] = []
+    for f in found(base, "! -type d")? { rels.push(f.slice(base.len() + 1, f.len())) }
+    var all = bytes.with_capacity(0)
+    for rel in lists.sorted(rels) {
+        let data = bytes(fs.read(pkgutil.join(base, rel))?)
+        all.extend(bytes(rel))
+        all.push(0)
+        all.extend(bytes(str(data.len())))
+        all.push(0)
+        all.extend(data)
+    }
+    return Ok("sha256:" + crypto.sha256(all).hex())
+}
+
+# The cache folder for one version of a package at one commit.
+pub fn stored(name: str, version: semver.Version, commit: str) -> str {
+    var short = commit
+    if short.len() > 12 { short = short.slice(0, 12) }
+    return pkgutil.join(pkgutil.join(cache_dir(), name), version.text() + "-" + short)
+}
+
+fn remove_tree(p: str) {
+    let _ = os.run("rm -rf " + quote(p))
+}
+
+fn fetch_all(url: str, tmp: str) -> Result<str, str> {
+    return git(["fetch", "-q", url, "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], tmp)
+}
+
+fn fetched(name: str, url: str, commit: str, tag: Option<semver.Version>, tmp: str) -> Result<str, str> {
+    let _ = git(["init", "-q", tmp], "")?
+    var by_tag = false
+    var tag_text = ""
+    match tag {
+        Some(t) => {
+            by_tag = true
+            tag_text = t.text()
+        }
+        None => {}
+    }
+    let full_commit = commit.len() == 40
+    if by_tag {
+        let _ = git(["fetch", "-q", "--depth", "1", url, "refs/tags/v" + tag_text], tmp)?
+    } else if full_commit {
+        match git(["fetch", "-q", "--depth", "1", url, commit], tmp) {
+            Ok(_) => {}
+            Err(_) => {
+                let _ = fetch_all(url, tmp)?
+            }
+        }
+    } else {
+        let _ = fetch_all(url, tmp)?
+    }
+    var target = commit
+    if by_tag || full_commit { target = "FETCH_HEAD" }
+    var full = ""
+    match git(["rev-parse", "--verify", "-q", target + "^{commit}"], tmp) {
+        Ok(out) => { full = pkgutil.strip(out) }
+        Err(_) => {
+            var shown = commit
+            if shown == "" { shown = "None" }
+            return Err(name + ": " + url + " has no commit " + shown)
+        }
+    }
+    if commit != "" && !full.starts_with(commit) {
+        if by_tag {
+            return Err(name + ": tag v" + tag_text + " in " + url + " now points to " + full.slice(0, 12) + ", not " +
+                       first_chars(commit, 12) + " as recorded in neuralese.lock; a published tag was moved")
+        }
+        let _ = fetch_all(url, tmp)?
+        full = pkgutil.strip(git(["rev-parse", "--verify", "-q", commit + "^{commit}"], tmp)?)
+    }
+    let _ = git(["-c", "advice.detachedHead=false", "checkout", "-q", full], tmp)?
+    remove_tree(pkgutil.join(tmp, ".git"))
+    return Ok(full)
+}
+
+pub struct Fetched {
+    folder: str
+    commit: str
+}
+
+# Check out url at commit ("" for none) or at tag vX.Y.Z into a temporary folder; returns the folder and the full
+# commit. The caller moves it into the cache once it knows the version.
+pub fn fetch(name: str, url: str, commit: str, tag: Option<semver.Version>) -> Result<Fetched, str> {
+    let r = os.run("mktemp -d " + quote(pkgutil.join(scratch()?, "nls-" + name + "-XXXXXXXX")))?
+    if r.code != 0 { return Err("cannot make a temporary folder for " + name) }
+    let tmp = pkgutil.strip(r.out)
+    match fetched(name, url, commit, tag, tmp) {
+        Ok(full) => return Ok(Fetched { folder: tmp, commit: full })
+        Err(e) => {
+            remove_tree(tmp)
+            return Err(e)
+        }
+    }
+}
+
+# Move a checked-out package into the cache (read-only from then on); returns its folder.
+pub fn store(tmp: str, name: str, version: semver.Version, commit: str) -> Result<str, str> {
+    let dest = stored(name, version, commit)
+    if fs.is_dir(dest) {
+        remove_tree(tmp)
+        return Ok(dest)
+    }
+    let made = os.run("mkdir -p " + quote(pkgutil.join(cache_dir(), name)) + " 2>&1")?
+    if made.code != 0 { return Err(pkgutil.strip(made.out)) }
+    match fs.rename(tmp, dest) {
+        Ok(_) => {}
+        Err(e) => {
+            # Another process stored it first.
+            remove_tree(tmp)
+            if !fs.is_dir(dest) { return Err(e) }
+            return Ok(dest)
+        }
+    }
+    let ro = os.run("find " + quote(dest) + " -type f -exec chmod a-w {} + 2>&1")?
+    if ro.code != 0 { return Err(pkgutil.strip(ro.out)) }
+    return Ok(dest)
+}
+
+# For nlsc pkgsrc: tags URL, hash DIR, or fetch NAME URL COMMIT TAG (- for none) then store under VERSION, as one
+# line of JSON or error TAB message.
+pub fn dump(args: [str]) -> str {
+    let what = args[0]
+    if what == "tags" && args.len() == 2 {
+        match tags(args[1]) {
+            Err(e) => return "error\t" + e
+            Ok(ts) => {
+                var out: [json.Json] = []
+                for t in ts { out.push(json.Json.Arr([json.Json.Str(t.version.text()), json.Json.Str(t.commit)])) }
+                return json.stringify(json.Json.Arr(out))
+            }
+        }
+    }
+    if what == "hash" && args.len() == 2 {
+        match tree_hash(args[1]) {
+            Err(e) => return "error\t" + e
+            Ok(h) => return h
+        }
+    }
+    if what == "fetch" && args.len() == 6 {
+        var commit = args[3]
+        if commit == "-" { commit = "" }
+        var tag: Option<semver.Version> = None
+        if args[4] != "-" {
+            match semver.parse_version(args[4], "version") {
+                Err(e) => return "error\t" + e
+                Ok(v) => { tag = Some(v) }
+            }
+        }
+        match fetch(args[1], args[2], commit, tag) {
+            Err(e) => return "error\t" + e
+            Ok(f) => {
+                match semver.parse_version(args[5], "version") {
+                    Err(e) => return "error\t" + e
+                    Ok(v) => {
+                        match store(f.folder, args[1], v, f.commit) {
+                            Err(e) => return "error\t" + e
+                            Ok(dest) => {
+                                let pair = [json.Json.Str(dest), json.Json.Str(f.commit)]
+                                return json.stringify(json.Json.Arr(pair))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return "error\tusage: nlsc pkgsrc tags URL | hash DIR | fetch NAME URL COMMIT|- TAG|- VERSION"
+}

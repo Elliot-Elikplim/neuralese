@@ -1,0 +1,132 @@
+# Moved from tests/compiler/test_web_3d.py. Format: tests/runner/README.md.
+# Interop for 3D and motion: members of an export (motion.div), elements a renderer knows by name, props that are
+# lists, maps and structs, callbacks with a number, and std.web's frame loop.
+=== test_module
+--- file lib/motion.jsx
+import * as React from "react";
+function Div({ initial, animate, transition, children, ...rest }) {
+  const show = (v) => JSON.stringify(v);
+  return React.createElement("div", { "data-initial": show(initial), "data-animate": show(animate),
+    "data-transition": show(transition), ...rest }, children);
+}
+export const motion = { div: Div };
+--- file lib/slider.jsx
+import * as React from "react";
+export function Slider({ onValue, onStep }) {
+  return React.createElement("button", { id: "slide", onClick: () => { onValue(0.25); onStep(3.7) } }, "slide");
+}
+--- src web
+import std.web
+
+struct Spring { stiffness: float, damping: float, rest_delta: float, kind: str }
+
+extern component MotionDiv(initial: {str: float}, animate: {str: float}, transition: Spring, children: View) from "./lib/motion" as "motion.div"
+extern component Viewer(src: str, camera_orbit: str, auto_rotate: bool, rotation: [float]) tag "model-viewer"
+extern component Mesh(position: [float], rotation: [float], cast_shadow: bool, children: View) tag "mesh"
+extern component BoxGeometry(args: [int]) tag "boxGeometry"
+extern component Slider(on_value: fn(float), on_step: fn(int)) from "./lib/slider"
+
+component Cube(angle: float) {
+    view {
+        <Mesh position={[0.0, 1.0, 0.0]} rotation={[0.0, angle, 0.0]} cast_shadow={true}>
+            <BoxGeometry args={[1, 2, 3]} />
+        </Mesh>
+    }
+}
+
+component App() {
+    state frames = 0
+    state angle = 0.0
+    state value = 0.0
+    state step = 0
+    on mount {
+        web.frame(fn(dt: float) -> bool {
+            frames += 1
+            angle = angle + dt
+            return frames < 3
+        })
+    }
+    view {
+        <main>
+            <MotionDiv initial={{"opacity": 0.0}} animate={{"opacity": 1.0, "y": 20.0}} transition={Spring { stiffness: 100.0, damping: 10.0, rest_delta: 0.5, kind: "spring" }} class="card">Hello</MotionDiv>
+            <Viewer src="/a.glb" camera_orbit="0deg 75deg" auto_rotate={true} rotation={[0.0, 1.5, 0.0]} />
+            <Slider on_value={fn(v: float) { value = v }} on_step={fn(s: int) { step = s }} />
+            <p id="s">{frames} {value} {step}</p>
+        </main>
+    }
+}
+--- js-has
+import { motion as C_MotionDiv_m } from "./lib/motion";
+import { Slider as C_Slider } from "./lib/slider";
+const C_MotionDiv = C_MotionDiv_m.div;
+h("mesh", { position: [0.0, 1.0, 0.0], rotation: [0.0, u_angle, 0.0], castShadow: true }
+h("boxGeometry", { args: [1, 2, 3].map((v0) => Number(v0)) })
+h("model-viewer", { src: nls_safe_url("/a.glb"), "camera-orbit": "0deg 75deg", "auto-rotate": true
+restDelta: v0.f_rest_delta, kind: nls_text(v0.f_kind)
+onValue: nls_arg_float(
+onStep: nls_arg_int(
+--- js-not
+C_Mesh
+C_Viewer
+=== test_in_the_page
+--- file lib/motion.jsx
+import * as React from "react";
+function Div({ initial, animate, transition, children, ...rest }) {
+  const show = (v) => JSON.stringify(v);
+  return React.createElement("div", { "data-initial": show(initial), "data-animate": show(animate),
+    "data-transition": show(transition), ...rest }, children);
+}
+export const motion = { div: Div };
+--- file lib/slider.jsx
+import * as React from "react";
+export function Slider({ onValue, onStep }) {
+  return React.createElement("button", { id: "slide", onClick: () => { onValue(0.25); onStep(3.7) } }, "slide");
+}
+--- src web
+import std.web
+
+struct Spring { stiffness: float, damping: float, rest_delta: float, kind: str }
+
+extern component MotionDiv(initial: {str: float}, animate: {str: float}, transition: Spring, children: View) from "./lib/motion" as "motion.div"
+extern component Viewer(src: str, camera_orbit: str, auto_rotate: bool, rotation: [float]) tag "model-viewer"
+extern component Mesh(position: [float], rotation: [float], cast_shadow: bool, children: View) tag "mesh"
+extern component BoxGeometry(args: [int]) tag "boxGeometry"
+extern component Slider(on_value: fn(float), on_step: fn(int)) from "./lib/slider"
+
+component Cube(angle: float) {
+    view {
+        <Mesh position={[0.0, 1.0, 0.0]} rotation={[0.0, angle, 0.0]} cast_shadow={true}>
+            <BoxGeometry args={[1, 2, 3]} />
+        </Mesh>
+    }
+}
+
+component App() {
+    state frames = 0
+    state angle = 0.0
+    state value = 0.0
+    state step = 0
+    on mount {
+        web.frame(fn(dt: float) -> bool {
+            frames += 1
+            angle = angle + dt
+            return frames < 3
+        })
+    }
+    view {
+        <main>
+            <MotionDiv initial={{"opacity": 0.0}} animate={{"opacity": 1.0, "y": 20.0}} transition={Spring { stiffness: 100.0, damping: 10.0, rest_delta: 0.5, kind: "spring" }} class="card">Hello</MotionDiv>
+            <Viewer src="/a.glb" camera_orbit="0deg 75deg" auto_rotate={true} rotation={[0.0, 1.5, 0.0]} />
+            <Slider on_value={fn(v: float) { value = v }} on_step={fn(s: int) { step = s }} />
+            <p id="s">{frames} {value} {step}</p>
+        </main>
+    }
+}
+--- dom
+[{"html": true}, {"wait": 200}, {"click": "#slide"}, {"html": true}]
+--- out-has
+data-animate="{&quot;opacity&quot;:1,&quot;y&quot;:20}" 
+&quot;restDelta&quot;:0.5,&quot;kind&quot;:&quot;spring&quot;
+class="card">Hello</div>
+<model-viewer src="/a.glb" camera-orbit="0deg 75deg" auto-rotate="" rotation="0,1.5,0">
+<p id="s">3 0.25 3</p>

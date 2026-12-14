@@ -1,0 +1,352 @@
+# Moved from tests/compiler/test_web_pages.py. Format: tests/runner/README.md.
+# Pages: one built index.html for each path, all loading one script that shows the page for the address.
+=== test_a_page_for_each_path
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- built index.html
+<title>Neuralese</title>
+<script defer src="/app.
+<link rel="canonical" href="https://neuralese.dev/">
+--- built about/index.html
+<title>About · Neuralese</title>
+<script defer src="/app.
+<link rel="canonical" href="https://neuralese.dev/about">
+--- built docs/start/index.html
+<title>Neuralese</title>
+<script defer src="/app.
+<link rel="canonical" href="https://neuralese.dev/docs/start">
+--- built 404.html
+<title>Neuralese</title>
+<script defer src="/app.
+--- built-not 404.html
+canonical
+--- out-has
+build: dist/index.html and 3 more pages: / /about /docs/start *
+=== test_sitemap_and_robots
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- built sitemap.xml
+  <url><loc>https://neuralese.dev/</loc></url>
+
+  <url><loc>https://neuralese.dev/about</loc></url>
+  <url><loc>https://neuralese.dev/docs/start</loc></url>
+</urlset>
+--- built-not sitemap.xml
+404
+*
+--- built robots.txt
+User-agent: *
+Allow: /
+
+Sitemap: https://neuralese.dev/sitemap.xml
+
+--- out-has
+build: sitemap.xml and robots.txt for the site's url
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- file public/robots.txt
+User-agent: *
+Disallow: /
+--- built robots.txt
+Disallow
+--- out-has
+build: sitemap.xml for the site's url
+--- src web at=$WORK/x/app.nls
+site {
+    title = "Neuralese"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- built-not sitemap.xml
+--- out-not
+sitemap.xml
+=== test_links_between_pages
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- dom
+[{"url": "https://neuralese.dev/about"}, {"title": true}, {"html": true}, {"click": "#home"}, {"click": "button"}, {"title": true}, {"html": true}, {"click": "#start"}, {"title": true}, {"back": true}, {"title": true}, {"html": true}]
+--- out-has
+title: About · Neuralese /about
+html: <main><nav>
+<h1>About</h1>
+title: Neuralese /
+html: 
+<h1>Home</h1><button>1</button>
+title: Neuralese /docs/start/
+title: Neuralese /
+
+=== test_not_found
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- dom
+[{"url": "https://neuralese.dev/nope"}, {"html": true}]
+--- out-has
+<h1>Not found</h1>
+=== test_trailing_slash
+--- src web
+site {
+    title = "Neuralese"
+    url = "https://neuralese.dev"
+}
+
+page "/" => Home
+page "/about" => About "About · Neuralese"
+page "/docs/start" => Start
+page "*" => Missing
+
+component Nav() {
+    view {
+        <nav><a id="home" href="/">Home</a> <a id="about" href="/about">About</a> <a id="start" href="/docs/start/">Start</a> <a id="out" href="https://example.com/x">Out</a></nav>
+    }
+}
+
+component Home() {
+    state n = 0
+    view { <main><Nav /><h1>Home</h1><button on:click={fn() { n += 1 }}>{n}</button></main> }
+}
+
+component About() {
+    view { <main><Nav /><h1>About</h1></main> }
+}
+
+component Start() {
+    view { <main><Nav /><h1>Start</h1></main> }
+}
+
+component Missing() {
+    view { <main><h1>Not found</h1></main> }
+}
+--- dom
+[{"url": "https://neuralese.dev/about/"}, {"html": true}]
+--- out-has
+<h1>About</h1>
+=== test_page_errors[0]
+--- src web
+page "/" => Home
+page "/" => Home
+
+component Home() {
+    view { <p>hi</p> }
+}
+
+component Needs(n: int) {
+    view { <p>{n}</p> }
+}
+--- error
+the page / is declared twice
+=== test_page_errors[1]
+--- src web
+page "/" => Nope
+
+component Home() {
+    view { <p>hi</p> }
+}
+
+component Needs(n: int) {
+    view { <p>{n}</p> }
+}
+--- error
+page / shows Nope, which is not a component
+=== test_page_errors[2]
+--- src web
+page "/" => Needs
+
+component Home() {
+    view { <p>hi</p> }
+}
+
+component Needs(n: int) {
+    view { <p>{n}</p> }
+}
+--- error
+Needs is a page, so each of its props needs a default
+=== test_page_path_syntax
+--- src error
+page "about" => Home
+
+component Home() {
+    view { <p>hi</p> }
+}
+--- error syntax
+a page's path starts with /

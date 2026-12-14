@@ -1,0 +1,881 @@
+# Modules and names, ported from src/neuralese/compiler/resolve.py.
+#
+# load() parses the main source and every module it imports (transitively). Each module's names get its path as a
+# prefix ("util.text.join"), uses of other modules (t.join(x), geometry.Shape) become those full names, pub is
+# checked across modules, and all modules are merged into one program. The main file keeps its names as written.
+#
+# Outside a project, imports are found next to the importing file, next to the main file, and in the standard
+# library. In a project (neuralese.toml), the package manager (src/neuralese/pkg) resolves the packages it builds
+# with and names them in the file NEURALESE_PACKAGES points to, one package a line: name, root, src folder and the
+# packages its imports may name, separated by tabs, the project first (see packages()).
+
+import std.os
+import std.fs
+import std.path
+import std.strings
+import ast
+import derive
+import parser
+import source
+
+# One module and the names other modules can see in it. The name maps hold the module's names as written; a name
+# declared twice keeps the last declaration, as a Python dict does.
+struct Mod {
+    prefix: str
+    path: str
+    prog: ast.Program
+    types: {str: bool}       # struct and enum names -> pub
+    funcs: {str: bool}       # function names -> pub
+    externs: {str: bool}     # function names -> extern
+    traits: {str: bool}      # trait names -> pub
+    comps: {str: bool}       # component names -> pub
+    aliases: {str: int}      # import alias -> index of the module in the program's module list
+    pkg: int                 # the package the module belongs to: an index in Pkgs.list, or -1 outside a project
+}
+
+# One package in a project's build: where its files are and which packages its imports may name.
+struct Pkg {
+    name: str
+    root: str
+    src: str
+    deps: [str]
+}
+
+# The project (list[0]) and the packages it builds with; list is empty outside a project.
+struct Pkgs {
+    list: [Pkg]
+    by_name: {str: int}
+}
+
+# The packages named by the file NEURALESE_PACKAGES points to, or none.
+pub fn packages() -> Result<Pkgs, str> {
+    var out = Pkgs { list: [], by_name: {} }
+    match os.env("NEURALESE_PACKAGES") {
+        None => return Ok(out)
+        Some(f) => {
+            if f == "" { return Ok(out) }
+            let lines = fs.read_lines(f)?
+            for line in lines {
+                if line == "" { continue }
+                let cols = line.split("\t")
+                if cols.len() != 4 { return Err("bad line in the packages file " + f + ": " + line) }
+                var deps: [str] = []
+                for d in cols[3].split(" ") {
+                    if d != "" { deps.push(d) }
+                }
+                out.by_name[cols[0]] = out.list.len()
+                out.list.push(Pkg { name: cols[0], root: cols[1], src: cols[2], deps: deps })
+            }
+            return Ok(out)
+        }
+    }
+}
+
+fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    return false
+}
+
+# A dependency's module is named after its package and its path under src/: jsonx/src/jsonx.nls is jsonx,
+# jsonx/src/parse.nls is jsonx.parse.
+fn package_prefix(p: Pkg, found: str) -> str {
+    var rel = relpath(found, p.src)
+    if rel.ends_with(".nls") { rel = rel.slice(0, rel.len() - 4) }
+    let parts = rel.split("/")
+    if parts.len() == 1 && parts[0] == p.name { return p.name }
+    return p.name + "." + strings.join(parts, ".")
+}
+
+fn new_mod(prefix: str, file: str, prog: ast.Program, pkg: int) -> Mod {
+    var types: {str: bool} = {}
+    for d in prog.structs { types[d.name] = d.public }
+    for d in prog.enums { types[d.name] = d.public }
+    var funcs: {str: bool} = {}
+    var externs: {str: bool} = {}
+    for f in prog.funcs {
+        funcs[f.name] = f.public
+        externs[f.name] = f.is_extern
+    }
+    var traits: {str: bool} = {}
+    for t in prog.traits { traits[t.name] = t.public }
+    var comps: {str: bool} = {}
+    for c in prog.components { comps[c.name] = c.public }
+    var aliases: {str: int} = {}
+    return Mod {
+        prefix: prefix, path: file, prog: prog, types: types, funcs: funcs, externs: externs, traits: traits,
+        comps: comps, aliases: aliases, pkg: pkg
+    }
+}
+
+# The program-wide name of one of m's names. C functions keep their C name.
+fn full(m: Mod, name: str) -> str {
+    if m.funcs.has(name) && m.externs[name] { return name }
+    if m.prefix == "" { return name }
+    return m.prefix + "." + name
+}
+
+fn err(msg: str, line: int) -> source.Diag { return source.diag(msg, line, 0) }
+
+# The standard library: NEURALESE_STD if set, else lib/std under the working directory.
+pub fn std_dir() -> str {
+    match os.env("NEURALESE_STD") {
+        Some(d) => return abspath(d)
+        None => return abspath("lib/std")
+    }
+}
+
+fn abspath(p: str) -> str {
+    if path.is_abs(p) { return path.normalize(p) }
+    return path.normalize(path.join(os.cwd(), p))
+}
+
+# relpath as Python's os.path.relpath gives it for two absolute paths.
+fn relpath(p: str, start: str) -> str {
+    match path.relative(start, p) {
+        Some(r) => return r
+        None => return p
+    }
+}
+
+# The main source and every module it imports, merged into one program. file is the path the main source was read
+# from ("" for none): imports are looked for next to it. Imported files are added to files (index 0 is the main
+# file), which an error's line refers to.
+pub fn load(src: str, file: str, std: str, files: [str]) -> Result<ast.Program, source.Diag> {
+    return load_with(src, file, std, files, [])
+}
+
+# load, with standard modules the program did not import added as if it had: the compiler adds std.gpu to a program
+# that uses the GPU, for the kernels its tensor operations launch. The alias is not a name, so it cannot clash.
+pub fn load_with(src: str, file: str, std: str, files: [str], extra: [str]) -> Result<ast.Program, source.Diag> {
+    files.clear()
+    var root = os.cwd()
+    var main_path = "<main>"
+    if file == "" {
+        files.push("<main>")
+    } else {
+        files.push(path.base(file))
+        main_path = abspath(file)
+        root = path.dir(main_path)
+    }
+    var pk = Pkgs { list: [], by_name: {} }
+    match packages() {
+        Err(e) => return Err(err(e, 0))
+        Ok(p) => { pk = p }
+    }
+    let in_project = pk.list.len() > 0
+    var project = -1
+    if in_project { project = 0 }
+    var main_prog = parser.parse(src, 0)?
+    for x in extra { main_prog.imports.push(ast.Import { path: x, alias: "<" + x + ">", line: 0 }) }
+    var mods: [Mod] = [new_mod("", main_path, main_prog, project)]
+    var by_path: {str: int} = {}
+    var todo: [int] = [0]
+    while todo.len() > 0 {
+        let k = todo.pop()
+        var here = root
+        if mods[k].prefix != "" || file != "" { here = path.dir(mods[k].path) }
+        let pkg = mods[k].pkg
+        for im in mods[k].prog.imports {
+            let parts = im.path.split(".")
+            var rel = path.join_all(parts) + ".nls"
+            var cands: [str] = []
+            if pkg == -1 || pkg == project {
+                cands = [path.join(here, rel), path.join(root, rel)]
+                if pkg != -1 { cands.push(path.join(pk.list[pkg].src, rel)) }
+            } else {
+                cands = [path.join(here, rel), path.join(pk.list[pkg].src, rel)]
+            }
+            if im.path.starts_with("std.") {
+                var sub: [str] = [std]
+                for i in 1..parts.len() { sub.push(parts[i]) }
+                cands.push(path.join_all(sub) + ".nls")
+            }
+            var found = ""
+            for c in cands {
+                if found == "" && fs.is_file(c) { found = abspath(c) }
+            }
+            var owner = pkg
+            if pkg != -1 && has_name(pk.list[pkg].deps, parts[0]) {
+                if found != "" {
+                    return Err(err("import " + im.path + ": " + relpath(found, root) + " has the same name as the " +
+                        "dependency " + parts[0] + "; rename the file", im.line))
+                }
+                owner = pk.by_name[parts[0]]
+                var sub: [str] = []
+                for i in 1..parts.len() { sub.push(parts[i]) }
+                if sub.len() == 0 { sub.push(parts[0]) }
+                rel = path.join_all(sub) + ".nls"
+                let local = path.join(pk.list[owner].src, rel)
+                if !fs.is_file(local) {
+                    return Err(err("cannot find module " + im.path + " (package " + pk.list[owner].name +
+                        " has no src/" + rel + ")", im.line))
+                }
+                found = abspath(local)
+            }
+            if found == "" {
+                if pkg != -1 && pk.by_name.has(parts[0]) && parts[0] != pk.list[pkg].name {
+                    return Err(err("cannot import " + im.path + ": " + parts[0] + " is not a dependency of " +
+                        pk.list[pkg].name + "; add it to [dependencies] in " + pk.list[pkg].name +
+                        "'s neuralese.toml", im.line))
+                }
+                return Err(err("cannot find module " + im.path + " (looked for " + rel + ")", im.line))
+            }
+            if mods[k].aliases.has(im.alias) {
+                return Err(err("two imports are named " + im.alias + "; use import ... as another_name", im.line))
+            }
+            if found.starts_with(std + "/") { owner = -1 }
+            if !by_path.has(found) {
+                var prefix = im.path
+                var shown = ""
+                if owner != -1 && owner != project {
+                    prefix = package_prefix(pk.list[owner], found)
+                    shown = pk.list[owner].name + "/" + relpath(found, pk.list[owner].root)
+                } else {
+                    if in_project && owner == project && pk.by_name.has(parts[0]) {
+                        return Err(err("module " + im.path + " has the same name as the package " + parts[0] +
+                            " this project builds with; rename the file", im.line))
+                    }
+                    shown = "std/" + relpath(found, std)
+                    if !found.starts_with(std) { shown = relpath(found, root) }
+                }
+                files.push(shown)
+                let text = fs.read(found)
+                match text {
+                    Err(e) => return Err(err("cannot read " + shown + ": " + e, im.line))
+                    Ok(t) => {
+                        let prog = parser.parse(t, (files.len() - 1) * source.stride())?
+                        by_path[found] = mods.len()
+                        todo.push(mods.len())
+                        mods.push(new_mod(prefix, found, prog, owner))
+                    }
+                }
+            }
+            mods[k].aliases[im.alias] = by_path[found]
+        }
+    }
+    for i in 0..mods.len() {
+        var aliases: {str: str} = {}
+        for alias in mods[i].aliases { aliases[alias] = mods[mods[i].aliases[alias]].prefix }
+        let scope = derive.Scope { prefix: mods[i].prefix, traits: mods[i].traits, aliases: aliases }
+        let got = derive.expand(scope, mods[i].prog)?
+        for f in got.funcs {
+            mods[i].prog.funcs.push(f)
+            mods[i].funcs[f.name] = false
+            mods[i].externs[f.name] = false
+        }
+        for f in got.methods { mods[i].prog.methods.push(f) }
+        for t in got.trait_impls { mods[i].prog.trait_impls.push(t) }
+    }
+    var r = Resolver { mods: mods, cur: 0, tparams: {}, vars: {} }
+    for i in 0..mods.len() {
+        r.cur = i
+        let _ = r.run()?
+    }
+    return Ok(merge(r.mods))
+}
+
+fn merge(mods: [Mod]) -> ast.Program {
+    var out = ast.Program { structs: [], funcs: [], enums: [], methods: [], imports: [], traits: [], trait_impls: [], components: [], themes: [], routes: [], sites: [] }
+    var externs: {str: bool} = {}
+    for m in mods {
+        for d in m.prog.structs { out.structs.push(d) }
+        for d in m.prog.enums { out.enums.push(d) }
+        for f in m.prog.funcs {
+            if f.is_extern {  # one C function, however many modules declare it
+                if externs.has(f.name) { continue }
+                externs[f.name] = true
+            }
+            out.funcs.push(f)
+        }
+        for f in m.prog.methods { out.methods.push(f) }
+        for t in m.prog.traits { out.traits.push(t) }
+        for t in m.prog.trait_impls { out.trait_impls.push(t) }
+        for c in m.prog.components { out.components.push(c) }
+        for t in m.prog.themes { out.themes.push(t) }
+        for t in m.prog.sites { out.sites.push(t) }
+        for r in m.prog.routes { out.routes.push(r) }
+    }
+    return out
+}
+
+fn set_of(names: [str]) -> {str: bool} {
+    var s: {str: bool} = {}
+    for n in names { s[n] = true }
+    return s
+}
+
+fn union(a: {str: bool}, names: [str]) -> {str: bool} {
+    var s: {str: bool} = {}
+    for n in a { s[n] = true }
+    for n in names { s[n] = true }
+    return s
+}
+
+fn is_builtin(name: str) -> bool {
+    return name == "int" || name == "float" || name == "bool" || name == "str" || name == "bytes"
+}
+
+# "a.b.c" -> ["a.b", "c"]
+fn split_last(name: str) -> [str] {
+    let parts = name.split(".")
+    var head: [str] = []
+    for i in 0..parts.len() - 1 { head.push(parts[i]) }
+    return [strings.join(head, "."), parts[parts.len() - 1]]
+}
+
+# The names a function body declares (let, for, match bindings), not looking inside closures.
+fn declared_in(body: [ast.Stmt], names: [str]) {
+    for s in body {
+        match s {
+            Let(n, _, _, _, _) => names.push(n)
+            ForRange(v, _, _, b, _) => {
+                names.push(v)
+                declared_in(b, names)
+            }
+            ForEach(v, _, b, _) => {
+                names.push(v)
+                declared_in(b, names)
+            }
+            If(_, then_body, other, _) => {
+                declared_in(then_body, names)
+                declared_in(other, names)
+            }
+            While(_, b, _) => declared_in(b, names)
+            Match(_, arms, _) => {
+                for a in arms {
+                    match a.pat {
+                        PVariant(_, binds, _) => { for n in binds { names.push(n) } }
+                        PLit(_, _) => {}
+                        PWild(_) => {}
+                    }
+                    declared_in(a.body, names)
+                }
+            }
+            Assign(_, _, _, _) => {}
+            Return(_, _) => {}
+            Break(_) => {}
+            Continue(_) => {}
+            ExprStmt(_, _) => {}
+        }
+    }
+}
+
+# Rewrites one module's names to their program-wide form and checks pub across modules.
+struct Resolver {
+    mods: [Mod]
+    cur: int
+    tparams: {str: bool}
+    vars: {str: bool}
+}
+
+impl Resolver {
+    fn m(self) -> Mod { return self.mods[self.cur] }
+
+    fn run(var self) -> Result<int, source.Diag> {
+        let m = self.m()
+        var prog = m.prog
+        var structs: [ast.StructDecl] = []
+        for d in prog.structs {
+            self.tparams = set_of(d.tparams)
+            var nd = d
+            nd.bounds = self.bounds(d.bounds, d.line)?
+            var fields: [ast.FieldDecl] = []
+            for fd in d.fields { fields.push(ast.FieldDecl { name: fd.name, ty: self.rtype(fd.ty)?, line: fd.line }) }
+            nd.fields = fields
+            structs.push(nd)
+        }
+        var enums: [ast.EnumDecl] = []
+        for d in prog.enums {
+            self.tparams = set_of(d.tparams)
+            var nd = d
+            nd.bounds = self.bounds(d.bounds, d.line)?
+            var variants: [ast.Variant] = []
+            for v in d.variants {
+                variants.push(ast.Variant { name: v.name, types: self.rtypes(v.types)?, line: v.line })
+            }
+            nd.variants = variants
+            enums.push(nd)
+        }
+        var funcs: [ast.Func] = []
+        for f in prog.funcs { funcs.push(self.top_func(f)?) }
+        var methods: [ast.Func] = []
+        for f in prog.methods { methods.push(self.top_func(f)?) }
+        var traits: [ast.TraitDecl] = []
+        for t in prog.traits {
+            self.tparams = {}
+            var nt = t
+            var supers: [str] = []
+            for s in t.supers { supers.push(self.trait_name(s, t.line)?) }
+            nt.supers = supers
+            var ms: [ast.Func] = []
+            for f in t.methods { ms.push(self.function(f)?) }
+            nt.methods = ms
+            traits.push(nt)
+        }
+        var impls: [ast.TraitImpl] = []
+        for ti in prog.trait_impls {
+            let trait_local = m.traits.has(ti.trait_name)
+            let owner_local = m.types.has(ti.owner)
+            var nt = ti
+            nt.trait_name = self.trait_name(ti.trait_name, ti.line)?
+            if !trait_local && !owner_local && !is_builtin(ti.owner) {
+                return Err(err("impl " + nt.trait_name + " for " + ti.owner + ": a trait can only be implemented in "
+                    + "the module that declares the trait or the type", ti.line))
+            }
+            if !trait_local && is_builtin(ti.owner) {
+                return Err(err("impl " + nt.trait_name + " for " + ti.owner + ": only traits declared in this "
+                    + "module can be added to " + ti.owner, ti.line))
+            }
+            self.tparams = set_of(ti.owner_params)
+            nt.owner_bounds = self.bounds(ti.owner_bounds, ti.line)?
+            var ms: [ast.Func] = []
+            for f in ti.methods { ms.push(self.function(f)?) }
+            nt.owner = self.type_name(ti.owner, ti.line)?
+            for i in 0..ms.len() {
+                var f = ms[i]
+                f.owner = nt.owner
+                f.trait_name = nt.trait_name
+                f.owner_bounds = nt.owner_bounds
+                ms[i] = f
+            }
+            nt.methods = ms
+            impls.push(nt)
+        }
+        for i in 0..structs.len() { structs[i].name = full(m, structs[i].name) }
+        for i in 0..enums.len() { enums[i].name = full(m, enums[i].name) }
+        for i in 0..funcs.len() { funcs[i].name = full(m, funcs[i].name) }  # (unchanged for extern functions)
+        for i in 0..methods.len() { methods[i].owner = full(m, methods[i].owner) }
+        for i in 0..traits.len() {
+            var t = traits[i]
+            t.name = full(m, t.name)
+            var ms: [ast.Func] = []
+            for f in t.methods {
+                var nf = f
+                nf.trait_name = t.name
+                ms.push(nf)
+            }
+            t.methods = ms
+            traits[i] = t
+        }
+        prog.structs = structs
+        prog.enums = enums
+        prog.funcs = funcs
+        prog.methods = methods
+        prog.traits = traits
+        prog.trait_impls = impls
+        var comps: [ast.Component] = []
+        for c in prog.components { comps.push(self.component(c)?) }
+        for i in 0..comps.len() { comps[i].name = full(m, comps[i].name) }
+        prog.components = comps
+        var nm = m
+        nm.prog = prog
+        self.mods[self.cur] = nm
+        return Ok(0)
+    }
+
+    # One component: its props, state, lets, functions, handlers and view.
+    fn component(var self, c: ast.Component) -> Result<ast.Component, source.Diag> {
+        let m = self.m()
+        self.tparams = {}
+        var names: [str] = []
+        for p in c.params { names.push(p.name) }
+        for s in c.states { names.push(s.name) }
+        for s in c.lets {
+            match s {
+                Let(n, _, _, _, _) => names.push(n)
+                _ => {}
+            }
+        }
+        for f in c.funcs { names.push(f.name) }
+        let base = set_of(names)
+        for alias in m.aliases {
+            if base.has(alias) {
+                return Err(err(source.py_repr(alias) + " is the name of an imported module; give it another name", c.line))
+            }
+        }
+        var nc = c
+        self.vars = {}
+        var params: [ast.CParam] = []
+        for p in c.params {
+            var np = p
+            np.ty = self.rtype(p.ty)?
+            np.default = self.exprs(p.default)?
+            params.push(np)
+        }
+        nc.params = params
+        self.vars = base
+        var states: [ast.State] = []
+        for s in c.states {
+            var ns = s
+            ns.ty = self.rtypes(s.ty)?
+            ns.value = self.expr(s.value)?
+            states.push(ns)
+        }
+        nc.states = states
+        nc.lets = self.body(c.lets)?
+        var fns: [ast.Func] = []
+        for f in c.funcs {
+            var fnames: [str] = []
+            for p in f.params { fnames.push(p.name) }
+            fnames.push("self")
+            declared_in(f.body, fnames)
+            self.vars = union(base, fnames)
+            var nf = f
+            nf.params = self.params(f.params)?
+            nf.ret = self.rtypes(f.ret)?
+            nf.body = self.body(f.body)?
+            nf.module = [m.prefix]
+            fns.push(nf)
+        }
+        nc.funcs = fns
+        var handlers: [ast.Handler] = []
+        for h in c.handlers {
+            var hnames: [str] = []
+            declared_in(h.body, hnames)
+            self.vars = union(base, hnames)
+            var nh = h
+            nh.body = self.body(h.body)?
+            handlers.push(nh)
+        }
+        nc.handlers = handlers
+        self.vars = base
+        nc.view = self.markup(c.view)?
+        nc.module = [m.prefix]
+        return Ok(nc)
+    }
+
+    fn markup(var self, nodes: [ast.Markup]) -> Result<[ast.Markup], source.Diag> {
+        var out: [ast.Markup] = []
+        for n in nodes {
+            match n {
+                Element(tag, attrs, children, l) => {
+                    var t = tag
+                    let first = tag.slice(0, 1)
+                    if (first.upper() == first && first.lower() != first) || tag.contains(".") {
+                        t = self.component_name(tag, l)?
+                    }
+                    var nattrs: [ast.MAttr] = []
+                    for a in attrs { nattrs.push(ast.MAttr { name: a.name, value: self.expr(a.value)?, line: a.line }) }
+                    out.push(ast.Markup.Element(t, nattrs, self.markup(children)?, l))
+                }
+                Text(_, _) => out.push(n)
+                Embed(e, l) => out.push(ast.Markup.Embed(self.expr(e)?, l))
+                MIf(cond, then, other, l) => {
+                    let nc = self.expr(cond)?
+                    let nt = self.markup(then)?
+                    out.push(ast.Markup.MIf(nc, nt, self.markup(other)?, l))
+                }
+                MFor(v, seq, hi, body, l) => {
+                    let ns = self.expr(seq)?
+                    let nh = self.exprs(hi)?
+                    let saved = self.vars
+                    self.vars = union(saved, [v])
+                    let nb = self.markup(body)?
+                    self.vars = saved
+                    out.push(ast.Markup.MFor(v, ns, nh, nb, l))
+                }
+            }
+        }
+        return Ok(out)
+    }
+
+    # <Card> or <ui.Card>: the component's program-wide name.
+    fn component_name(var self, name: str, line: int) -> Result<str, source.Diag> {
+        let m = self.m()
+        if name.contains(".") {
+            let parts = split_last(name)
+            let alias = parts[0]
+            let rest = parts[1]
+            if !m.aliases.has(alias) {
+                return Err(err("unknown module " + source.py_repr(alias) + " in <" + name + "> (add import " + alias + ")", line))
+            }
+            let mod = self.mods[m.aliases[alias]]
+            if !mod.comps.has(rest) {
+                return Err(err("module " + alias + " has no component " + source.py_repr(rest), line))
+            }
+            if !mod.comps[rest] {
+                return Err(err(alias + "." + rest + " is private to " + alias + "; mark it pub to use it here", line))
+            }
+            return Ok(full(mod, rest))
+        }
+        if m.comps.has(name) { return Ok(full(m, name)) }
+        return Ok(name)
+    }
+
+    # A top-level function or a method of an impl block.
+    fn top_func(var self, f: ast.Func) -> Result<ast.Func, source.Diag> {
+        let m = self.m()
+        if f.owner != "" {
+            if is_builtin(f.owner) {
+                return Err(err("methods cannot be added to " + f.owner + " directly; declare a trait and write impl "
+                    + "Trait for " + f.owner, f.line))
+            }
+            if !m.types.has(f.owner) {
+                return Err(err("impl for " + f.owner + ": methods can only be added in the module that declares the "
+                    + "type", f.line))
+            }
+            self.tparams = set_of(f.owner_params)
+        } else {
+            self.tparams = set_of(f.tparams)
+        }
+        return self.function(f)
+    }
+
+    # One function, method or trait method.
+    fn function(var self, f: ast.Func) -> Result<ast.Func, source.Diag> {
+        let m = self.m()
+        var nf = f
+        nf.bounds = self.bounds(f.bounds, f.line)?
+        nf.owner_bounds = self.bounds(f.owner_bounds, f.line)?
+        self.tparams = union(self.tparams, f.tparams)
+        var names: [str] = []
+        for p in f.params { names.push(p.name) }
+        names.push("self")
+        declared_in(f.body, names)
+        self.vars = set_of(names)
+        for alias in m.aliases {
+            if self.vars.has(alias) {
+                return Err(err(source.py_repr(alias) + " is the name of an imported module; give the variable "
+                    + "another name", f.line))
+            }
+        }
+        nf.params = self.params(f.params)?
+        nf.ret = self.rtypes(f.ret)?
+        nf.body = self.body(f.body)?
+        nf.module = [m.prefix]
+        return Ok(nf)
+    }
+
+    fn params(var self, ps: [ast.Param]) -> Result<[ast.Param], source.Diag> {
+        var out: [ast.Param] = []
+        for p in ps { out.push(ast.Param { name: p.name, ty: self.rtypes(p.ty)? }) }
+        return Ok(out)
+    }
+
+    fn bounds(var self, bs: [ast.Bound], line: int) -> Result<[ast.Bound], source.Diag> {
+        var out: [ast.Bound] = []
+        for b in bs {
+            var ts: [str] = []
+            for t in b.traits { ts.push(self.trait_name(t, line)?) }
+            out.push(ast.Bound { param: b.param, traits: ts })
+        }
+        return Ok(out)
+    }
+
+    # A trait as written (Show, shapes.Show) -> its program-wide name. Built-in traits keep their names.
+    fn trait_name(var self, name: str, line: int) -> Result<str, source.Diag> {
+        let m = self.m()
+        if name.contains(".") {
+            let ar = split_last(name)
+            if !m.aliases.has(ar[0]) {
+                return Err(err("unknown module " + source.py_repr(ar[0]) + " (add import " + ar[0] + ")", line))
+            }
+            return self.member(ar[0], ar[1], line, "trait")
+        }
+        if m.traits.has(name) { return Ok(full(m, name)) }
+        return Ok(name)
+    }
+
+    # alias.name -> the program-wide name, if alias is an imported module and name is pub there.
+    fn member(var self, alias: str, name: str, line: int, kind: str) -> Result<str, source.Diag> {
+        let mod = self.mods[self.m().aliases[alias]]
+        var k = kind
+        if k == "value" {  # geometry.area as a value, or geometry.Shape
+            k = "type"
+            if mod.funcs.has(name) { k = "fn" }
+        }
+        let private = alias + "." + name + " is private to " + alias + "; mark it pub to use it here"
+        if k == "trait" {
+            if !mod.traits.has(name) {
+                return Err(err("module " + alias + " has no trait " + source.py_repr(name), line))
+            }
+            if !mod.traits[name] { return Err(err(private, line)) }
+            return Ok(full(mod, name))
+        }
+        var found = mod.funcs.has(name)
+        var other = mod.types.has(name)
+        var what = "function"
+        var other_what = "type"
+        if k == "type" {
+            found = mod.types.has(name)
+            other = mod.funcs.has(name)
+            what = "type"
+            other_what = "function"
+        }
+        if !found {
+            var msg = "module " + alias + " has no " + what + " " + source.py_repr(name)
+            if other { msg = msg + " (" + name + " is a " + other_what + ")" }
+            return Err(err(msg, line))
+        }
+        var public = mod.funcs.get(name, false)
+        if k == "type" { public = mod.types[name] }
+        if !public { return Err(err(private, line)) }
+        return Ok(full(mod, name))
+    }
+
+    fn type_name(var self, name: str, line: int) -> Result<str, source.Diag> {
+        let m = self.m()
+        if name.contains(".") {
+            let ar = split_last(name)
+            if !m.aliases.has(ar[0]) {
+                return Err(err("unknown module " + source.py_repr(ar[0]) + " (add import " + ar[0] + ")", line))
+            }
+            return self.member(ar[0], ar[1], line, "type")
+        }
+        if self.tparams.has(name) { return Ok(name) }
+        if m.types.has(name) { return Ok(full(m, name)) }
+        return Ok(name)
+    }
+
+    fn rtype(var self, t: ast.Type) -> Result<ast.Type, source.Diag> {
+        match t {
+            TFn(ps, ret, l) => {
+                let nps = self.rtypes(ps)?
+                return Ok(ast.Type.TFn(nps, self.rtypes(ret)?, l))
+            }
+            TList(elem, l) => return Ok(ast.Type.TList(self.rtypes(elem)?, l))
+            TMap(kv, l) => return Ok(ast.Type.TMap(self.rtypes(kv)?, l))
+            TName(n, args, l) => {
+                let nn = self.type_name(n, l)?
+                return Ok(ast.Type.TName(nn, self.rtypes(args)?, l))
+            }
+        }
+    }
+
+    fn rtypes(var self, ts: [ast.Type]) -> Result<[ast.Type], source.Diag> {
+        var out: [ast.Type] = []
+        for t in ts { out.push(self.rtype(t)?) }
+        return Ok(out)
+    }
+
+    fn is_module(self, e: ast.Expr) -> bool {
+        match e {
+            Name(id, _) => return self.m().aliases.has(id) && !self.vars.has(id)
+            _ => return false
+        }
+    }
+
+    fn body(var self, b: [ast.Stmt]) -> Result<[ast.Stmt], source.Diag> {
+        var out: [ast.Stmt] = []
+        for s in b { out.push(self.stmt(s)?) }
+        return Ok(out)
+    }
+
+    fn stmt(var self, s: ast.Stmt) -> Result<ast.Stmt, source.Diag> {
+        match s {
+            Let(n, mutable, ty, value, l) => {
+                let nt = self.rtypes(ty)?
+                return Ok(ast.Stmt.Let(n, mutable, nt, self.expr(value)?, l))
+            }
+            Assign(target, op, value, l) => {
+                let nt = self.expr(target)?
+                return Ok(ast.Stmt.Assign(nt, op, self.expr(value)?, l))
+            }
+            If(cond, then_body, other, l) => {
+                let c = self.expr(cond)?
+                let t = self.body(then_body)?
+                return Ok(ast.Stmt.If(c, t, self.body(other)?, l))
+            }
+            While(cond, b, l) => {
+                let c = self.expr(cond)?
+                return Ok(ast.Stmt.While(c, self.body(b)?, l))
+            }
+            ForRange(v, lo, hi, b, l) => {
+                let a = self.expr(lo)?
+                let z = self.expr(hi)?
+                return Ok(ast.Stmt.ForRange(v, a, z, self.body(b)?, l))
+            }
+            ForEach(v, seq, b, l) => {
+                let q = self.expr(seq)?
+                return Ok(ast.Stmt.ForEach(v, q, self.body(b)?, l))
+            }
+            Return(value, l) => return Ok(ast.Stmt.Return(self.exprs(value)?, l))
+            ExprStmt(e, l) => return Ok(ast.Stmt.ExprStmt(self.expr(e)?, l))
+            Match(subject, arms, l) => {
+                let sub = self.expr(subject)?
+                var out: [ast.Arm] = []
+                for a in arms { out.push(ast.Arm { pat: a.pat, body: self.body(a.body)? }) }
+                return Ok(ast.Stmt.Match(sub, out, l))
+            }
+            _ => return Ok(s)
+        }
+    }
+
+    fn exprs(var self, es: [ast.Expr]) -> Result<[ast.Expr], source.Diag> {
+        var out: [ast.Expr] = []
+        for e in es { out.push(self.expr(e)?) }
+        return Ok(out)
+    }
+
+    fn expr(var self, e: ast.Expr) -> Result<ast.Expr, source.Diag> {
+        let m = self.m()
+        match e {
+            Name(id, l) => {  # Shape.Circle, f as a value
+                if !self.vars.has(id) && (m.types.has(id) || m.funcs.has(id)) { return Ok(ast.Expr.Name(full(m, id), l)) }
+                return Ok(e)
+            }
+            Lambda(lam, l) => {
+                let saved = self.vars
+                var names: [str] = []
+                for p in lam.params { names.push(p.name) }
+                declared_in(lam.body, names)
+                self.vars = union(self.vars, names)
+                let ps = self.params(lam.params)?
+                let ret = self.rtypes(lam.ret)?
+                let b = self.body(lam.body)?
+                self.vars = saved
+                return Ok(ast.Expr.Lambda(ast.LambdaE { params: ps, ret: ret, body: b, short: lam.short }, l))
+            }
+            Invoke(f, args, l) => {
+                let nf = self.exprs(f)?
+                return Ok(ast.Expr.Invoke(nf, self.exprs(args)?, l))
+            }
+            Call(fname, args, l) => {
+                let na = self.exprs(args)?
+                if m.funcs.has(fname) && !self.vars.has(fname) { return Ok(ast.Expr.Call(full(m, fname), na, l)) }
+                return Ok(ast.Expr.Call(fname, na, l))
+            }
+            Method(obj, name, args, l) => {
+                let na = self.exprs(args)?
+                if self.is_module(obj[0]) {  # geometry.area(x)
+                    return Ok(ast.Expr.Call(self.member(alias_of(obj[0]), name, l, "fn")?, na, l))
+                }
+                return Ok(ast.Expr.Method(self.exprs(obj)?, name, na, l))
+            }
+            Field(obj, name, l) => {
+                if self.is_module(obj[0]) {  # geometry.Shape (in geometry.Shape.X), geometry.area
+                    return Ok(ast.Expr.Name(self.member(alias_of(obj[0]), name, l, "value")?, l))
+                }
+                return Ok(ast.Expr.Field(self.exprs(obj)?, name, l))
+            }
+            StructLit(name, fnames, vals, l) => {
+                let nn = self.type_name(name, l)?
+                return Ok(ast.Expr.StructLit(nn, fnames, self.exprs(vals)?, l))
+            }
+            Unary(op, a, l) => return Ok(ast.Expr.Unary(op, self.exprs(a)?, l))
+            Binary(op, ab, l) => return Ok(ast.Expr.Binary(op, self.exprs(ab)?, l))
+            Index(oi, l) => return Ok(ast.Expr.Index(self.exprs(oi)?, l))
+            ListLit(items, l) => return Ok(ast.Expr.ListLit(self.exprs(items)?, l))
+            MapLit(keys, vals, l) => {
+                var nk: [ast.Expr] = []
+                var nv: [ast.Expr] = []
+                for i in 0..keys.len() {  # key, value, next key: the order errors are found in
+                    nk.push(self.expr(keys[i])?)
+                    nv.push(self.expr(vals[i])?)
+                }
+                return Ok(ast.Expr.MapLit(nk, nv, l))
+            }
+            Try(a, l) => return Ok(ast.Expr.Try(self.exprs(a)?, l))
+            Lit(_, _) => return Ok(e)
+        }
+    }
+}
+
+fn alias_of(e: ast.Expr) -> str {
+    match e {
+        Name(id, _) => return id
+        _ => return ""
+    }
+}

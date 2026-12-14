@@ -1,0 +1,179 @@
+# std.lists: generic list algorithms. The bounds say what each needs from the element type: sorted, min and max
+# need Ord, contains and index_of need Eq, sum needs Num. A struct or enum gets Eq or Ord with impl Eq or impl Ord.
+#   import std.lists
+#   lists.sorted(xs)
+
+pub fn reverse<T>(xs: [T]) -> [T] {
+    var out: [T] = []
+    var i = xs.len() - 1
+    while i >= 0 {
+        out.push(xs[i])
+        i -= 1
+    }
+    return out
+}
+
+pub fn contains<T: Eq>(xs: [T], x: T) -> bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+pub fn index_of<T: Eq>(xs: [T], x: T) -> Option<int> {
+    for i in 0..xs.len() { if xs[i] == x { return Some(i) } }
+    return None
+}
+
+pub fn sum<T: Num>(xs: [T]) -> T {
+    if xs.len() == 0 { panic("sum of an empty list") }
+    var total = xs[0]
+    for i in 1..xs.len() { total = total + xs[i] }
+    return total
+}
+
+pub fn min<T: Ord>(xs: [T]) -> Option<T> {
+    if xs.len() == 0 { return None }
+    var best = xs[0]
+    for x in xs { if x < best { best = x } }
+    return Some(best)
+}
+
+pub fn max<T: Ord>(xs: [T]) -> Option<T> {
+    if xs.len() == 0 { return None }
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return Some(best)
+}
+
+# A sorted copy (merge sort: O(n log n), stable).
+pub fn sorted<T: Ord>(xs: [T]) -> [T] {
+    var a: [T] = []
+    for x in xs { a.push(x) }
+    var tmp: [T] = []
+    for x in xs { tmp.push(x) }
+    var width = 1
+    let n = a.len()
+    while width < n {
+        var lo = 0
+        while lo < n {
+            let mid = min_int(lo + width, n)
+            let hi = min_int(lo + 2 * width, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi {
+                if i < mid && (j >= hi || !(a[j] < a[i])) {
+                    tmp[k] = a[i]
+                    i += 1
+                } else {
+                    tmp[k] = a[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo += 2 * width
+        }
+        let swap = a
+        a = tmp
+        tmp = swap
+        width *= 2
+    }
+    return a
+}
+
+fn min_int(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+pub fn range_list(lo: int, hi: int) -> [int] {
+    var out: [int] = []
+    for i in lo..hi { out.push(i) }
+    return out
+}
+
+# -- with functions ----------------------------------------------------------------------------------------------
+#   lists.map(xs, fn(x) => x * 2)    lists.filter(words, fn(w) => w.len() > 3)    lists.fold(xs, 0, fn(a, x) => a + x)
+
+pub fn map<T, U>(xs: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+pub fn filter<T>(xs: [T], keep: fn(T) -> bool) -> [T] {
+    var out: [T] = []
+    for x in xs { if keep(x) { out.push(x) } }
+    return out
+}
+
+pub fn fold<T, A>(xs: [T], start: A, f: fn(A, T) -> A) -> A {
+    var acc = start
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+
+pub fn any<T>(xs: [T], test: fn(T) -> bool) -> bool {
+    for x in xs { if test(x) { return true } }
+    return false
+}
+
+pub fn all<T>(xs: [T], test: fn(T) -> bool) -> bool {
+    for x in xs { if !test(x) { return false } }
+    return true
+}
+
+pub fn count<T>(xs: [T], test: fn(T) -> bool) -> int {
+    var n = 0
+    for x in xs { if test(x) { n += 1 } }
+    return n
+}
+
+pub fn find<T>(xs: [T], test: fn(T) -> bool) -> Option<T> {
+    for x in xs { if test(x) { return Some(x) } }
+    return None
+}
+
+pub fn each<T>(xs: [T], f: fn(T)) {
+    for x in xs { f(x) }
+}
+
+# A sorted copy, ordered by less(a, b) (merge sort: O(n log n), stable).
+pub fn sorted_by<T>(xs: [T], less: fn(T, T) -> bool) -> [T] {
+    var a: [T] = []
+    for x in xs { a.push(x) }
+    var tmp: [T] = []
+    for x in xs { tmp.push(x) }
+    var width = 1
+    let n = a.len()
+    while width < n {
+        var lo = 0
+        while lo < n {
+            let mid = min_int(lo + width, n)
+            let hi = min_int(lo + 2 * width, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi {
+                if i < mid && (j >= hi || !less(a[j], a[i])) {
+                    tmp[k] = a[i]
+                    i += 1
+                } else {
+                    tmp[k] = a[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo += 2 * width
+        }
+        let swap = a
+        a = tmp
+        tmp = swap
+        width *= 2
+    }
+    return a
+}
+
+# A sorted copy, ordered by the key each element maps to.
+pub fn sorted_by_key<T, K: Ord>(xs: [T], key: fn(T) -> K) -> [T] {
+    return sorted_by(xs, fn(a, b) => key(a) < key(b))
+}

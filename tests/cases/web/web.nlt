@@ -1,0 +1,552 @@
+# Moved from tests/compiler/test_web.py. Format: tests/runner/README.md.
+# The web target: components compiled to React, bundled with esbuild as a development build (React's own warnings
+# fail the case) and driven in jsdom the way a person uses the page: typing, clicking, pressing keys.
+=== test_todo_app
+--- src web
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on change(todos) { print("todos: " + str(todos.len())) }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+--- dom
+[{"html": true}, {"input": ["input", "Buy milk"]}, {"html": true}, {"click": "button"}, {"input": ["input", "Call the café"]}, {"click": "button"}, {"html": true}, {"click": "label input"}, {"html": true}, {"click": "label:nth-of-type(2) input"}, {"html": true}]
+--- out-has
+html: <main class="todos"><h1>To do (0 left)</h1><input placeholder="What next?" value=""><button disabled="">Add</button><p class="empty">Nothing yet</p></main>
+value="Buy milk"
+<h1>To do (2 left)</h1>
+Call the café
+<label class="done">
+<h1>To do (1 left)</h1>
+<p>All done</p>
+log: todos: 1
+log: todos: 2
+--- out-not
+log: todos: 3
+=== test_text_is_unicode_and_escaped
+--- src web
+component App() {
+    state s = "<script>alert(1)</script> & \u{1F600}"
+    view {
+        <p title={s}>{s}</p>
+        <p>مرحبا بالعالم · 日本語 · "quotes"</p>
+    }
+}
+--- out-has
+html: <p title="&lt;script&gt;alert(1)&lt;/script&gt; &amp; 😀">&lt;script&gt;alert(1)&lt;/script&gt; &amp; 😀</p><p>مرحبا بالعالم · 日本語 · "quotes"</p>
+=== test_typed_text_comes_back_as_utf8
+--- src web
+component App() {
+    state name = ""
+    view {
+        <input on:input={fn(v) => name = v} />
+        <p>{name.len()} bytes, {name.chars().len()} characters: {name}</p>
+    }
+}
+--- dom
+[{"input": ["input", "naïve 😀"]}, {"html": true}]
+--- out-has
+<p>11 bytes, 7 characters: naïve 😀</p>
+=== test_attributes_and_urls
+--- src web
+component App() {
+    let bad = "javascript:alert(1)"
+    view {
+        <label for="n" class="l" tabindex={0} aria-label="Name" data-row-id="7">x</label>
+        <a href={bad}>a</a>
+        <a href=" JaVa\tScRiPt:alert(1)">b</a>
+        <a href="https://example.com/?q=1">c</a>
+        <a href="/docs#top">d</a>
+        <img src="data:text/html,<b>" alt="no" />
+        <img src="data:image/png;base64,AAAA" alt="yes" />
+    }
+}
+--- out-has
+<label for="n" class="l" tabindex="0" aria-label="Name" data-row-id="7">x</label>
+<a href="about:blank">a</a><a href="about:blank">b</a>
+href="https://example.com/?q=1"
+href="/docs#top"
+<img alt="no" src="about:blank">
+src="data:image/png;base64,AAAA"
+=== test_children_loops_and_keys
+--- src web
+component Card(title: str, children: View) {
+    view {
+        <section>
+            <h2>{title}</h2>
+            {children}
+        </section>
+    }
+}
+
+component App() {
+    state n = 3
+    view {
+        <Card title="Squares">
+            <ol>
+                for i in 1..n + 1 { <li>{i * i}</li> }
+            </ol>
+        </Card>
+        <button on:click={fn() => n += 1}>more</button>
+        for w in ["a", "b"] {
+            <i>{w}</i>
+            <b>{w}</b>
+        }
+    }
+}
+--- dom
+[{"html": true}, {"click": "button"}, {"html": true}]
+--- out-has
+html: <section><h2>Squares</h2><ol><li>1</li><li>4</li><li>9</li></ol></section><button>more</button><i>a</i><b>a</b><i>b</i><b>b</b>
+<li>16</li></ol>
+=== test_keys_submit_and_lets_after_a_change
+--- src web
+component App() {
+    state text = ""
+    state sent: [str] = []
+    let count = sent.len()
+
+    fn send() {
+        sent.push(text)
+        text = ""
+        print("now " + str(count))
+    }
+
+    view {
+        <form on:submit={send}>
+            <input value={text} on:input={fn(v) => text = v} on:keydown={fn(k) {
+                if k == "Escape" { text = "" }
+            }} />
+        </form>
+        <p>{count} sent</p>
+    }
+}
+--- dom
+[{"input": ["input", "hello"]}, {"submit": "form"}, {"html": true}, {"input": ["input", "draft"]}, {"key": ["input", "Escape"]}, {"html": true}]
+--- out-has
+html: <form><input value=""></form><p>1 sent</p>
+log: now 1
+--- out-not
+value="draft"
+log: now 0
+=== test_state_is_per_component_and_structs_are_values
+--- src web
+struct P { x: int }
+
+component Counter(label: str, start: P) {
+    state p = start
+    view {
+        <button on:click={fn() => p.x += 1}>{label} {p.x}</button>
+    }
+}
+
+component App() {
+    state shared = P { x: 10 }
+    view {
+        <Counter label="a" start={shared} />
+        <Counter label="b" start={shared} />
+        <p>{shared.x}</p>
+    }
+}
+--- dom
+[{"click": "button"}, {"click": "button"}, {"click": "button:nth-of-type(2)"}, {"html": true}]
+--- out-has
+html: <button>a 12</button><button>b 11</button><p>10</p>
+=== test_mount_and_unmount
+--- src web
+component Clock() {
+    on mount { print("mount") }
+    on unmount { print("unmount") }
+    view { <span>tick</span> }
+}
+
+component App() {
+    state on = true
+    view {
+        <button on:click={fn() => on = !on}>toggle</button>
+        if on { <Clock /> }
+    }
+}
+--- dom
+[{"click": "button"}, {"html": true}, {"click": "button"}, {"html": true}]
+--- out-has
+html: <button>toggle</button>
+html: <button>toggle</button><span>tick</span>
+log: mount
+log: unmount
+=== test_components_from_another_module
+--- file ui/badge.nls
+pub component Badge(n: int) {
+    view { <span class="badge">{n}</span> }
+}
+--- src web
+import ui.badge
+component App() {
+    view { <badge.Badge n={4} /> }
+}
+--- out-has
+html: <span class="badge">4</span>
+=== test_a_panic_reports_its_line
+--- src web
+component App() {
+    state xs: [int] = []
+    view {
+        <button on:click={fn() => print(str(xs[3]))}>go</button>
+    }
+}
+--- dom
+[{"click": "button"}]
+--- err-has
+line 4: index 3 out of range
+=== test_web_program_needs_an_app
+--- src web
+component Page() {
+    view { <p>x</p> }
+}
+--- error
+needs a component named App
+=== test_web_programs_app_props_need_defaults
+--- src web
+component App(name: str) {
+    view { <p>{name}</p> }
+}
+--- error
+each of its props needs a default
+=== test_web_program_has_no_main
+--- src web
+fn main() { }
+component App() {
+    view { <p>x</p> }
+}
+--- error
+no fn main
+=== test_generated_module_shape
+--- src web
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on change(todos) { print("todos: " + str(todos.len())) }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+--- js-has
+import React from "react";
+import { createRoot } from "react-dom/client";
+function C_App(props)
+function C_Row(props)
+export const App = C_App;
+--- js-not
+eval(
+new Function(
+innerHTML
+dangerouslySetInnerHTML
+=== test_build_web_command
+--- src web
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on change(todos) { print("todos: " + str(todos.len())) }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+--- built index.html
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+<script defer src="app.
+integrity="sha384-
+--- built-not index.html
+<script>
+style=
+--- built-not app.*.js
+eval(
+new Function
+--- out-has
+build: dist/index.html
+KB gzipped
+=== test_build_web_without_npm_packages
+--- src web
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on change(todos) { print("todos: " + str(todos.len())) }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+--- env
+NEURALESE_WEB_MODULES=
+--- error
+npm install react react-dom esbuild
+=== test_build_web_with_a_folder_missing_the_packages
+--- dir empty
+--- src web
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    on change(todos) { print("todos: " + str(todos.len())) }
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}
+--- env
+NEURALESE_WEB_MODULES=$WORK/empty
+--- error
+needs react, react-dom, esbuild in it

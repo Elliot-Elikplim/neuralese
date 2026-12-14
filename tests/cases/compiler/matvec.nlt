@@ -1,0 +1,134 @@
+# The CPU matrix product's shapes with one row or one column (the matrix-vector paths) and its reused packing buffers,
+# against the integer product, which takes another path. Small whole numbers keep every sum exact in f32 and f64, so
+# the results must be equal whatever order the sums run in. Format: tests/runner/README.md.
+=== test_one_row_or_one_column
+--- src
+
+# Whole numbers from -3 to 3 in a pattern that does not repeat with the row length.
+fn ints(r: int, c: int, seed: int) -> Tensor<i64> {
+    return ((Tensor.arange(r * c).f64() * (0.37 * float(seed) + 0.11) + 0.5).sin() * 3.5).i64().reshape([r, c])
+}
+
+fn same(a: Tensor<i64>, b: Tensor<i64>) -> str {
+    let want = a @ b
+    let f = (a.f32() @ b.f32()).equal(want.f32())
+    let d = (a.f64() @ b.f64()).equal(want.f64())
+    return str(f) + " " + str(d)
+}
+
+fn main() {
+    # one row: x @ W, with W as stored (rows of W added in) and as a transposed view (dot products)
+    for s in [[1, 513, 1000], [1, 1030, 2051], [1, 4096, 4096], [1, 3, 5], [1, 1, 1]] {
+        let m = s[0]
+        let k = s[1]
+        let n = s[2]
+        let x = ints(m, k, 1)
+        let w = ints(k, n, 2)
+        let wt = ints(n, k, 3)
+        print("row", s, same(x, w), same(x, wt.t()))
+    }
+    # one column: W @ v, and W's transpose @ v
+    for s in [[1000, 513, 1], [2051, 1030, 1], [4096, 4096, 1], [5, 3, 1]] {
+        let m = s[0]
+        let k = s[1]
+        let w = ints(m, k, 4)
+        let wt = ints(k, m, 5)
+        let v = ints(k, 1, 6)
+        print("col", s, same(w, v), same(wt.t(), v))
+    }
+    # a vector on either side, and a column of a matrix as the vector (a stride other than 1)
+    let w = ints(300, 200, 7)
+    let big = ints(200, 9, 8)
+    let col = big.select(1, 4)
+    print("vec", (w.f64() @ col.f64()).equal((w @ col).f64()), (col.f32() @ w.t().f32()).equal((col @ w.t()).f32()))
+    # one row in each of a batch
+    let xb = ints(6, 700, 9).reshape([6, 1, 700])
+    let wb = ints(700, 300, 10)
+    print("batch", (xb.f32() @ wb.f32()).equal((xb @ wb).f32()), (xb.f64() @ wb.f64()).equal((xb @ wb).f64()))
+}
+--- out
+row [1, 513, 1000] true true true true
+row [1, 1030, 2051] true true true true
+row [1, 4096, 4096] true true true true
+row [1, 3, 5] true true true true
+row [1, 1, 1] true true true true
+col [1000, 513, 1] true true true true
+col [2051, 1030, 1] true true true true
+col [4096, 4096, 1] true true true true
+col [5, 3, 1] true true true true
+vec true true
+batch true true
+=== test_packing_buffers_reused_across_sizes
+--- src
+
+fn ints(r: int, c: int, seed: int) -> Tensor<i64> {
+    return ((Tensor.arange(r * c).f64() * (0.37 * float(seed) + 0.11) + 0.5).sin() * 3.5).i64().reshape([r, c])
+}
+
+fn main() {
+    # depths below and above one packed panel, in an order that shrinks and grows the buffers kept between products
+    var ok = true
+    for s in [[64, 100, 64], [300, 1000, 257], [17, 50, 513], [129, 384, 131], [500, 385, 40], [33, 7, 900]] {
+        let a = ints(s[0], s[1], s[0])
+        let b = ints(s[1], s[2], s[2])
+        let want = a @ b
+        if !(a.f32() @ b.f32()).equal(want.f32()) || !(a.f64() @ b.f64()).equal(want.f64()) {
+            print("differs at", s)
+            ok = false
+        }
+    }
+    # products inside threads, each with its own buffers
+    for i in 0..4 {
+        let t = spawn(fn() -> bool {
+            let a = ints(1 + 70 * i, 300, i)
+            let b = ints(300, 150, i + 1)
+            return (a.f32() @ b.f32()).equal((a @ b).f32())
+        })
+        let here = ints(90, 500, 9 + i)
+        let there = ints(500, 1 + 60 * i, 2)
+        if !(here.f64() @ there.f64()).equal((here @ there).f64()) { ok = false }
+        if !t.join() { ok = false }
+    }
+    print(ok)
+}
+--- out
+true
+=== test_split_products
+--- src
+
+fn ints(r: int, c: int, seed: int) -> Tensor<i64> {
+    return ((Tensor.arange(r * c).f64() * (0.37 * float(seed) + 0.11) + 0.5).sin() * 3.5).i64().reshape([r, c])
+}
+
+fn main() {
+    # products big enough to be cut into blocks across the threads, with partial tiles at the edges, A and B as stored
+    # and as transposed views (packed through strides)
+    var ok = true
+    for s in [[300, 300, 300], [17, 1000, 513], [1000, 17, 513], [256, 2000, 40], [15, 700, 300], [700, 33, 1000]] {
+        let a = ints(s[0], s[1], 1)
+        let b = ints(s[1], s[2], 2)
+        let want = a @ b
+        let at = ints(s[1], s[0], 3).t()
+        let bt = ints(s[2], s[1], 4).t()
+        if !(a.f32() @ b.f32()).equal(want.f32()) || !(a.f64() @ b.f64()).equal(want.f64()) { ok = false }
+        if !(at.f64() @ bt.f64()).equal((at @ bt).f64()) || !(at.f32() @ b.f32()).equal((at @ b).f32()) {
+            print("differs at", s)
+            ok = false
+        }
+    }
+    # with sums that round: each element is summed in the same order however the product is cut, so a block of rows
+    # or columns multiplied alone gives the same bits as the same block of the whole product
+    let x: Tensor<f32> = Tensor.randn([600, 900], 5)
+    let y: Tensor<f32> = Tensor.randn([900, 700], 6)
+    let whole = x @ y
+    let rows = x.slice(0, 100, 380) @ y
+    let cols = x @ y.slice(1, 200, 650)
+    print(ok, rows.equal(whole.slice(0, 100, 380)), cols.equal(whole.slice(1, 200, 650)))
+    let xd = x.f64()
+    let yd = y.f64()
+    let wd = xd @ yd
+    print((xd.slice(0, 14, 590) @ yd).equal(wd.slice(0, 14, 590)), (xd @ yd.slice(1, 16, 33)).equal(wd.slice(1, 16, 33)))
+}
+--- out
+true true true
+true true

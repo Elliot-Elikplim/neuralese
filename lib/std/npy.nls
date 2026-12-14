@@ -1,0 +1,200 @@
+# std.npy: NumPy's .npy files, read and written as tensors.
+#   import std.npy
+#   let x = npy.read_f32("x.npy")?          # any float, int or bool array, as Tensor<f32>
+#   npy.write_f32("y.npy", y)?              # what np.load reads back as float32
+#
+# The format is NumPy's: the 6 bytes "\x93NUMPY", a version (1, 2 or 3), the header's length, a header that is a
+# Python dict literal ({'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }) padded with spaces to a multiple
+# of 64 bytes with the magic, then the elements. read_f32 takes little-endian f4, f8, f2, i8, i4, i1, u1 and b1 in C
+# or Fortran order and converts them as np.asarray(a, dtype=np.float32) does; write_f32 writes version 1.0, f4, C
+# order, as np.save does.
+
+import std.io
+
+pub struct Header {
+    descr: str      # '<f4' and the like
+    fortran: bool   # fortran_order
+    shape: [int]
+    data_at: int    # where the elements start
+}
+
+fn after(h: str, key: str) -> Result<str, str> {
+    match h.find("'" + key + "'") {
+        Some(i) => {
+            var rest = h.slice(i + key.len() + 2, h.len()).trim()
+            if !rest.starts_with(":") { return Err("npy: no value for " + key) }
+            return Ok(rest.slice(1, rest.len()).trim())
+        }
+        None => return Err("npy: the header has no " + key)
+    }
+}
+
+# The header of a .npy file whose first bytes are b (at least the whole header).
+pub fn header(b: bytes) -> Result<Header, str> {
+    if b.len() < 10 || b.slice(0, 6) != b"\x93NUMPY" { return Err("npy: not a .npy file") }
+    let major = b[6]
+    var n = 0
+    var at = 0
+    if major == 1 {
+        n = b.uint_le(8, 2)
+        at = 10
+    } else if major == 2 || major == 3 {
+        if b.len() < 12 { return Err("npy: the header is cut short") }
+        n = b.uint_le(8, 4)
+        at = 12
+    } else {
+        return Err("npy: version " + str(major) + " is not one this reads (1, 2 or 3)")
+    }
+    if b.len() < at + n { return Err("npy: the header is cut short") }
+    var h = ""
+    match b.slice(at, at + n).to_str() {
+        Some(s) => { h = s }
+        None => return Err("npy: the header is not text")
+    }
+    let d = after(h, "descr")?
+    if !d.starts_with("'") { return Err("npy: descr is not a simple type") }
+    let descr = d.slice(1, d.len()).split("'")[0]
+    let f = after(h, "fortran_order")?
+    var fortran = false
+    if f.starts_with("True") {
+        fortran = true
+    } else if !f.starts_with("False") {
+        return Err("npy: fortran_order is neither True nor False")
+    }
+    let s = after(h, "shape")?
+    if !s.starts_with("(") { return Err("npy: shape is not a tuple") }
+    var shape: [int] = []
+    for part in s.slice(1, s.len()).split(")")[0].split(",") {
+        let p = part.trim()
+        if p == "" { continue }
+        match int_of(p) {
+            Some(k) => {
+                if k < 0 { return Err("npy: a size in the shape is negative") }
+                shape.push(k)
+            }
+            None => return Err("npy: shape holds " + "'" + p + "'" + ", not a size")
+        }
+    }
+    return Ok(Header { descr: descr, fortran: fortran, shape: shape, data_at: at + n })
+}
+
+# A size written in decimal digits.
+fn int_of(s: str) -> Option<int> {
+    if s == "" || s.len() > 18 { return None }
+    var n = 0
+    for c in s.chars() {
+        if c < "0" || c > "9" { return None }
+        n = n * 10 + ord(c) - 48
+    }
+    return Some(n)
+}
+
+fn reversed(xs: [int]) -> [int] {
+    var out: [int] = []
+    var i = xs.len() - 1
+    while i >= 0 {
+        out.push(xs[i])
+        i = i - 1
+    }
+    return out
+}
+
+fn count(shape: [int]) -> int {
+    var n = 1
+    for k in shape { n = n * k }
+    return n
+}
+
+# The elements of an array of type descr (C order, the given shape) as Tensor<f32>.
+fn elements(descr: str, data: bytes, shape: [int]) -> Result<Tensor<f32>, str> {
+    let n = count(shape)
+    var size = 0
+    if descr == "<f4" || descr == "<i4" { size = 4 }
+    if descr == "<f8" || descr == "<i8" { size = 8 }
+    if descr == "<f2" { size = 2 }
+    if descr == "|i1" || descr == "|u1" || descr == "|b1" { size = 1 }
+    if size == 0 {
+        return Err("npy: element type " + descr + " is not one this reads (little-endian f4, f8, f2, i8, i4, " +
+                   "i1, u1 or b1)")
+    }
+    if data.len() != n * size {
+        return Err("npy: the file holds " + str(data.len()) + " bytes of elements, the header says " + str(n * size))
+    }
+    if descr == "<f4" {
+        let t: Tensor<f32> = Tensor.from_bytes(data, shape)
+        return Ok(t)
+    }
+    if descr == "<f8" {
+        let t: Tensor<f64> = Tensor.from_bytes(data, shape)
+        return Ok(t.f32())
+    }
+    if descr == "<f2" {
+        let t: Tensor<f16> = Tensor.from_bytes(data, shape)
+        return Ok(t.f32())
+    }
+    if descr == "<i8" {
+        let t: Tensor<i64> = Tensor.from_bytes(data, shape)
+        return Ok(t.f32())
+    }
+    if descr == "<i4" {
+        let t: Tensor<i32> = Tensor.from_bytes(data, shape)
+        return Ok(t.f32())
+    }
+    if descr == "|i1" {
+        let t: Tensor<i8> = Tensor.from_bytes(data, shape)
+        return Ok(t.f32())
+    }
+    for i in 0..data.len() {
+        if descr == "|b1" && data[i] > 1 { return Err("npy: a bool element is neither 0 nor 1") }
+    }
+    let t: Tensor<u8> = Tensor.from_bytes(data, shape)
+    return Ok(t.f32())
+}
+
+# The array in a .npy file's bytes, as Tensor<f32>.
+pub fn decode_f32(b: bytes) -> Result<Tensor<f32>, str> {
+    let h = header(b)?
+    let data = b.slice(h.data_at, b.len())
+    if !h.fortran || h.shape.len() < 2 { return elements(h.descr, data, h.shape) }
+    let t = elements(h.descr, data, reversed(h.shape))?   # Fortran order: the reversed shape in C order, transposed
+    var axes: [int] = []
+    for i in 0..h.shape.len() { axes.push(h.shape.len() - 1 - i) }
+    return Ok(t.permute(axes).contiguous())
+}
+
+pub fn read_f32(path: str) -> Result<Tensor<f32>, str> {
+    let f = io.open(path)?
+    let b = f.read_all()?
+    let _ = f.close()?
+    match decode_f32(b) {
+        Ok(t) => return Ok(t)
+        Err(e) => return Err(path + ": " + e)
+    }
+}
+
+# The bytes of a .npy file holding t: version 1.0, '<f4', C order.
+pub fn encode_f32(t: Tensor<f32>) -> bytes {
+    var shape = "("
+    let s = t.shape()
+    for i in 0..s.len() {
+        if i > 0 { shape = shape + ", " }
+        shape = shape + str(s[i])
+    }
+    if s.len() == 1 { shape = shape + "," }
+    shape = shape + ")"
+    var h = "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape + ", }"
+    while (10 + h.len() + 1) % 64 != 0 { h = h + " " }
+    h = h + "\n"
+    var out = bytes.with_capacity(10 + h.len() + 4 * t.numel())
+    out.extend(b"\x93NUMPY\x01\x00")
+    out.push_uint_le(2, h.len())
+    out.extend_str(h)
+    out.extend(t.to_bytes())
+    return out
+}
+
+pub fn write_f32(path: str, t: Tensor<f32>) -> Result<int, str> {
+    let f = io.create(path)?
+    let _ = f.write(encode_f32(t))?
+    return f.close()
+}

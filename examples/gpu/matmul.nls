@@ -1,0 +1,38 @@
+# A matrix product on the GPU, checked against the CPU, with its time.
+#
+#   neuralese run examples/gpu/matmul.nls
+#
+# t.matmul on two GPU tensors goes through NVIDIA's cuBLAS when it is found, and otherwise through the kernels in
+# std.gpu; the program says which. NLS_CUBLAS=off makes it use the kernels.
+
+import std.gpu
+import std.time
+
+fn main() {
+    if gpu.count() == 0 {
+        print("no GPU: " + gpu.why())
+        return
+    }
+    let d = gpu.device(0).unwrap()
+    print(d.name + ", compute " + d.capability + ", driver " + gpu.driver_version())
+    print("matmul runs on " + gpu.matmul_library())
+
+    let n = 1024
+    let a: Tensor<f32> = Tensor.randn([n, n], 1)
+    let b: Tensor<f32> = Tensor.randn([n, n], 2)
+    let ag = a.to("cuda")
+    let bg = b.to("cuda")
+
+    let first = ag.matmul(bg)      # the first product also loads the kernels or cuBLAS
+    gpu.sync()
+    let t0 = time.monotonic_ns()
+    let reps = 10
+    for _ in 0..reps { let c = ag.matmul(bg) }
+    gpu.sync()
+    let ns = (time.monotonic_ns() - t0) / reps
+    let flops = 2.0 * float(n) * float(n) * float(n)
+    print(str(n) + " x " + str(n) + " f32: " + str(ns / 1000) + " us per product, " + str(int(flops / float(ns))) + " GFLOP/s")
+
+    let want = a.matmul(b)
+    print("same as the CPU: " + str(first.to("cpu").allclose(want, 1e-3, 1e-3)))
+}

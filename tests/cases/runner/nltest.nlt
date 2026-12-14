@@ -1,0 +1,97 @@
+# The runner's own tests: nltest runs a small repository of cases written below (--- file sections) and its report
+# is checked. A case file inside a case file escapes its === and --- lines with a backslash.
+=== test_reports_each_outcome
+timeout: 120
+--- file tests/cases/demo/a.nlt
+\=== test_passes
+\--- src
+fn main() { print("hi", 1 + 2) }
+\--- out
+hi 3
+\=== test_wrong_output
+\--- src
+fn main() {
+    print("hi")
+    print("b")
+}
+\--- out
+hi
+a
+\=== test_wrong_panic
+\--- src run
+fn main() {
+    let xs = [1]
+    print(xs[3])
+}
+\--- code
+101
+\--- panic
+panic at line 3: something else
+\=== test_wrong_error
+\--- src error
+fn main() { let x: int = "a" }
+\--- error
+not this error
+\=== test_skipped
+skip: not today
+\--- src
+fn main() {}
+\=== test_hangs
+timeout: 2
+\--- src
+fn main() { var i = 0; while true { i = i + 1 } }
+\--- out
+\=== test_two_steps
+\--- src
+fn main() { print(1) }
+\--- out
+1
+\--- src
+fn main() { print(2) }
+\--- out
+3
+--- src run
+import std.os
+
+fn sh(cmd: str) -> os.Output { return os.run(cmd + " 2>&1").unwrap() }
+
+fn main() {
+    let work = os.env("NLTEST_WORK").unwrap()
+    let root = os.cwd()
+    # the small repository uses this one's standard library and runtime
+    let _ = sh("mkdir -p " + work + "/src/neuralese && ln -s " + root + "/lib " + work + "/lib && ln -s " + root + "/src/neuralese/runtime " + work + "/src/neuralese/runtime")
+    let nltest = os.env("NLTEST_EXE").unwrap() + " --root " + work + " --nlsc " + os.env("NLSC").unwrap() + " --node 0"
+    let r = sh(nltest + " -j 3")
+    print(r.out)
+    print("exit", r.code)
+    print("--lf:", sh(nltest + " --lf --list").out)
+    print("-k:", sh(nltest + " -k 'passes or (two and not wrong)' --list").out)
+    print("one file:", sh(nltest + " demo/a::test_passes -q").code)
+    print("nothing selected:", sh(nltest + " -k nothing_matches -q").code)
+}
+--- code
+0
+--- out-has
+FAILED demo/a::test_wrong_output - the program printed something else
+FAILED demo/a::test_wrong_panic - a different panic
+FAILED demo/a::test_wrong_error - a different error than expected
+FAILED demo/a::test_hangs - the case did not finish in 2 s and was stopped
+FAILED demo/a::test_two_steps - the program printed something else
+tests/cases/demo/a.nlt:44 (step 2 of 2)
+  expected: panic at line 3: something else
+  got:      panic at line 3: index 3 out of range for a list of 1
+  expected: not this error
+  - expected
+  + got
+      hi
+    - a
+    + b
+5 failed, 1 passed, 1 skipped in
+exit 1
+--lf: demo/a::test_wrong_output
+5 cases (2 deselected)
+-k: demo/a::test_passes
+demo/a::test_two_steps
+2 cases (5 deselected)
+one file: 0
+nothing selected: 5

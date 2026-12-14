@@ -1,0 +1,111 @@
+# Moved from tests/compiler/test_modules.py. Format: tests/runner/README.md.
+=== test_strings_utf8
+--- src
+
+fn main() {
+print("héllo".find("llo"), "abc".find("z"), "héllo".slice(0, 3), "hé".chars(), "hé".bytes(), ord("é"), chr(955), len("λx"))
+}
+--- out
+Some(3) None hé ["h", "é"] [104, 195, 169] 233 λ 3
+=== test_module_errors[import shapes.geometry\nfn main() { print(geometry.sq(2.0)) }-geometry.sq is private to geometry; mark it pub]
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { print(geometry.sq(2.0)) }
+--- error
+geometry.sq is private to geometry; mark it pub
+=== test_module_errors[import shapes.geometry\nfn main() { let p = geometry.Point.origin()\nprint(p.secret()) }-shapes.geometry.Point.secret is private to its module]
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { let p = geometry.Point.origin()
+print(p.secret()) }
+--- error
+shapes.geometry.Point.secret is private to its module
+=== test_module_errors[import nothing.here\nfn main() { }-cannot find module nothing.here (looked for nothing/here.nls)]
+--- src error at=examples/modules/app.nls nonl
+import nothing.here
+fn main() { }
+--- error
+cannot find module nothing.here (looked for nothing/here.nls)
+=== test_module_errors[import shapes.geometry\nfn main() { print(geometry.nope(1)) }-module geometry has no function 'nope']
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { print(geometry.nope(1)) }
+--- error
+module geometry has no function 'nope'
+=== test_module_errors[import shapes.geometry\nfn main() { let x: geometry.Nope = 1 }-module geometry has no type 'Nope']
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { let x: geometry.Nope = 1 }
+--- error
+module geometry has no type 'Nope'
+=== test_module_errors[import shapes.geometry\nfn main() { let x: other.Point = 1 }-unknown module 'other']
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { let x: other.Point = 1 }
+--- error
+unknown module 'other'
+=== test_module_errors[import shapes.geometry\nimpl geometry.Point { fn f(self) { } }\nfn main() { }-methods can only be added in the module that declares the type]
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+impl geometry.Point { fn f(self) { } }
+fn main() { }
+--- error
+methods can only be added in the module that declares the type
+=== test_module_errors[import shapes.geometry\nfn main() { let geometry = 3 }-'geometry' is the name of an imported module]
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { let geometry = 3 }
+--- error
+'geometry' is the name of an imported module
+=== test_module_errors[import shapes.geometry\nfn main() { print(geometry.Point) }-Point is a type, not a value]
+--- src error at=examples/modules/app.nls nonl
+import shapes.geometry
+fn main() { print(geometry.Point) }
+--- error
+Point is a type, not a value
+=== test_module_errors[import std.lists\nstruct P { x: int }\nfn main() { print(lists.sorted([P { x: 1 }])) }-line 3: P does not implement Ord, which std.lists.sorted needs for T; add impl Ord for P { fn cmp(self, other: P) -> int }]
+--- src error at=examples/modules/app.nls nonl
+import std.lists
+struct P { x: int }
+fn main() { print(lists.sorted([P { x: 1 }])) }
+--- error
+line 3: P does not implement Ord, which std.lists.sorted needs for T; add impl Ord for P { fn cmp(self, other: P) -> int }
+=== test_panic_in_an_imported_file_names_it
+--- src run at=$WORK/main.nls
+import util
+fn main() { print(util.get([1], 3)) }
+--- file util.nls
+pub fn get(xs: [int], i: int) -> int {
+    return xs[i]
+}
+--- code
+101
+--- err-has
+panic at util.nls line 2: index 3 out of range
+--- src asan at=$WORK/main.nls
+import util
+fn main() { print(util.get([1], 3)) }
+--- code
+101
+--- err-has
+panic at util.nls line 2: index 3 out of range
+=== test_same_names_in_different_modules
+--- src at=$WORK/main.nls
+import a
+import b
+struct Item { f: float }
+fn helper() -> int { return 30 }
+fn main() { print(a.make(), b.make(), Item { f: 1.5 }, a.h(), b.h(), helper()) }
+--- file a.nls
+pub struct Item { n: int }
+pub fn make() -> Item { return Item { n: 1 } }
+fn helper() -> int { return 10 }
+pub fn h() -> int { return helper() }
+--- file b.nls
+import a
+pub struct Item { s: str }
+pub fn make() -> Item { return Item { s: "b" } }
+fn helper() -> int { return 20 }
+pub fn h() -> int { return helper() + a.h() }
+--- out
+Item { n: 1 } Item { s: "b" } Item { f: 1.5 } 10 30 30

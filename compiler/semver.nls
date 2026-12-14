@@ -1,0 +1,140 @@
+# Semantic versions and the requirements written in a manifest, ported from src/neuralese/pkg/semver.py.
+#
+# "1.2" or "1.2.0" means 1.2.0 or later with the same major version (for 0.x, the same minor); "=1.2.3" means that
+# version only. A number past 64 bits is an error here, where Python reads any size.
+
+import std.strings
+import source
+import pkgutil
+
+pub struct Version {
+    major: int
+    minor: int
+    patch: int
+}
+
+pub struct Requirement {
+    minimum: Version
+    exact: bool
+}
+
+# A number written as 0 or without a leading zero: its value, -1 when the text is not one, -2 when it is too large.
+fn number(t: str) -> int {
+    let b = bytes(t)
+    if b.len() == 0 { return -1 }
+    if b[0] == 48 && b.len() > 1 { return -1 }
+    var v = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 48 || c > 57 { return -1 }
+        if v > (9223372036854775807 - (c - 48)) / 10 { return -2 }
+        v = v * 10 + c - 48
+    }
+    return v
+}
+
+# Parse "1.4.2"; what names the text in the error ("version" in most places).
+pub fn parse_version(text: str, what: str) -> Result<Version, str> {
+    let parts = pkgutil.strip(text).split(".")
+    let bad = what + " " + source.py_repr(text) + " is not a version like 1.4.2"
+    if parts.len() != 3 { return Err(bad) }
+    var nums: [int] = []
+    for p in parts {
+        let n = number(p)
+        if n == -1 { return Err(bad) }
+        if n == -2 { return Err(what + " " + source.py_repr(text) + " has a number too large for 64 bits") }
+        nums.push(n)
+    }
+    return Ok(Version { major: nums[0], minor: nums[1], patch: nums[2] })
+}
+
+impl Version {
+    pub fn text(self) -> str { return str(self.major) + "." + str(self.minor) + "." + str(self.patch) }
+
+    # Negative, 0 or positive, comparing major, then minor, then patch.
+    pub fn compare(self, o: Version) -> int {
+        if self.major != o.major { return self.major.cmp(o.major) }
+        if self.minor != o.minor { return self.minor.cmp(o.minor) }
+        return self.patch.cmp(o.patch)
+    }
+
+    pub fn same(self, o: Version) -> bool { return self.compare(o) == 0 }
+
+    # Versions on one line are compatible: same major, or for 0.x the same minor.
+    pub fn line(self) -> str {
+        if self.major == 0 { return "0." + str(self.minor) }
+        return str(self.major)
+    }
+}
+
+pub fn parse_requirement(text: str) -> Result<Requirement, str> {
+    var t = pkgutil.strip(text)
+    let exact = t.starts_with("=")
+    if exact { t = pkgutil.strip(t.slice(1, t.len())) }
+    let parts = t.split(".")
+    let bad = "version requirement " + source.py_repr(text) + " is not like 1.2, 1.2.3 or =1.2.3"
+    if parts.len() < 1 || parts.len() > 3 { return Err(bad) }
+    var nums: [int] = []
+    for p in parts {
+        let n = number(p)
+        if n == -1 { return Err(bad) }
+        if n == -2 { return Err("version requirement " + source.py_repr(text) + " has a number too large for 64 bits") }
+        nums.push(n)
+    }
+    if exact && parts.len() != 3 {
+        return Err("an exact requirement names all three numbers, as in =1.2.3, not " + source.py_repr(text))
+    }
+    while nums.len() < 3 { nums.push(0) }
+    return Ok(Requirement { minimum: Version { major: nums[0], minor: nums[1], patch: nums[2] }, exact: exact })
+}
+
+impl Requirement {
+    pub fn allows(self, v: Version) -> bool {
+        if self.exact { return v.same(self.minimum) }
+        return v.compare(self.minimum) >= 0 && v.line() == self.minimum.line()
+    }
+
+    pub fn text(self) -> str {
+        if self.exact { return "=" + self.minimum.text() }
+        return self.minimum.text()
+    }
+}
+
+# For nlsc semver: each line of text is "v TEXT", "r TEXT" or "a REQ VERSION"; the answer for each is one line: the
+# version or requirement as written back, true or false, or error TAB message.
+pub fn dump(text: str) -> str {
+    var out: [str] = []
+    for line in text.split("\n") {
+        if line == "" { continue }
+        let kind = line.slice(0, 1)
+        let rest = line.slice(2, line.len())
+        if kind == "v" {
+            match parse_version(rest, "version") {
+                Ok(v) => out.push(v.text())
+                Err(e) => out.push("error\t" + e)
+            }
+        } else if kind == "r" {
+            match parse_requirement(rest) {
+                Ok(r) => out.push(r.text())
+                Err(e) => out.push("error\t" + e)
+            }
+        } else {
+            let sp = rest.split("\t")
+            match parse_requirement(sp[0]) {
+                Err(e) => out.push("error\t" + e)
+                Ok(r) => {
+                    match parse_version(sp[1], "version") {
+                        Err(e) => out.push("error\t" + e)
+                        Ok(v) => out.push(if_else(r.allows(v), "true", "false"))
+                    }
+                }
+            }
+        }
+    }
+    return strings.join(out, "\n")
+}
+
+fn if_else(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}

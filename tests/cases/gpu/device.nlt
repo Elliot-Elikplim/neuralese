@@ -1,0 +1,28 @@
+# GPU programs on a real NVIDIA GPU: the PTX the compiler writes, compiled by the driver and run. Where the driver
+# finds no GPU the programs are still compiled and built, and not run. Moved from tests/gpu/test_device.py.
+# Format: tests/runner/README.md.
+=== test_saxpy
+needs: gpu
+--- src run
+import std.gpu
+
+@kernel
+fn saxpy(a: f32, x: Tensor<f32>, y: Tensor<f32>) {
+    let i = global_id(0)
+    if i < len(x) { y[i] = a * x[i] + y[i] }
+}
+
+fn main() {
+    let n = 1_000_000
+    let x: Tensor<f32> = Tensor.arange(n).f32() / 1000.0
+    let y: Tensor<f32> = Tensor.full([n], 2.0)
+    let want = x * 3.0 + y
+    let yg = y.to("cuda")
+    saxpy.launch((n + 255) / 256, 256, 3.0, x.to("cuda"), yg)
+    let got = yg.to("cpu")
+    print("same as the CPU: " + str(got.allclose(want)))
+    print("y[999999] = " + str(got.at(999_999)))
+}
+--- out
+same as the CPU: true
+y[999999] = 3001.9970703125

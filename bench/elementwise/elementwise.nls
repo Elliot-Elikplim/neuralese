@@ -1,0 +1,69 @@
+# Elementwise expressions on the GPU, each one generated kernel (docs/decisions/0017-gpu-elementwise.md), timed.
+# elementwise ROWS WIDTH REPS prints, for each expression, its name, the milliseconds per evaluation (best of 5
+# rounds of REPS, timed with GPU events) and a sum of the result for checking. With "cpu" as a fourth argument the
+# same expressions run on the CPU, timed by the clock, for comparison. bench/elementwise/run.py runs it.
+import std.gpu as gpu
+import std.os as os
+import std.time as time
+
+fn report(name: str, ms: float, z: Tensor<f32>) {
+    print(name + " " + str(ms) + " " + str(z.to("cpu").f64().sum()))
+}
+
+fn main() {
+    let av = os.args()
+    let on_cpu = av.len() > 4 && av[4] == "cpu"
+    if !on_cpu && gpu.count() == 0 {
+        print("no-gpu " + gpu.why())
+        return
+    }
+    let m = int(av[1])
+    let w = int(av[2])
+    let reps = int(av[3])
+    var dev = "cuda"
+    if on_cpu { dev = "cpu" }
+    let x: Tensor<f32> = (Tensor.arange(m * w).f32() * 0.37 + 0.1).sin().reshape([m, w]).to(dev)
+    let y: Tensor<f32> = (Tensor.arange(m * w).f32() * 0.53 - 0.2).cos().reshape([m, w]).to(dev)
+    let r: Tensor<f32> = (Tensor.arange(m).f32() * 0.01).cos().abs().reshape([m, 1]).to(dev)
+    let g: Tensor<f32> = (Tensor.arange(w).f32() * 0.1).sin().to(dev)
+    for which in 0..4 {
+        var best = 1.0e300
+        var z: Tensor<f32> = x
+        for round in 0..5 {
+            var ms = 0.0
+            if on_cpu {
+                let t0 = time.monotonic_ns()
+                for i in 0..reps { z = run(which, x, y, r, g) }
+                ms = float(time.monotonic_ns() - t0) / 1.0e6 / float(reps)
+            } else {
+                let s = gpu.current_stream(dev)
+                let e0 = gpu.event(dev)
+                let e1 = gpu.event(dev)
+                z = run(which, x, y, r, g)  # warm-up: loads the module
+                s.record(e0)
+                for i in 0..reps { z = run(which, x, y, r, g) }
+                s.record(e1)
+                e1.sync()
+                ms = e1.ms_since(e0) / float(reps)
+            }
+            if ms < best { best = ms }
+        }
+        report(name(which), best, z)
+    }
+}
+
+fn name(which: int) -> str {
+    if which == 0 { return "residual" }
+    if which == 1 { return "swiglu" }
+    if which == 2 { return "rmsnorm-apply" }
+    return "relu6-chain"
+}
+
+# The four expressions: two operands read and one result written, except rmsnorm-apply, which broadcasts a column
+# and a row and so takes the kernel's strided path.
+fn run(which: int, x: Tensor<f32>, y: Tensor<f32>, r: Tensor<f32>, g: Tensor<f32>) -> Tensor<f32> {
+    if which == 0 { return x + y * 0.5 }
+    if which == 1 { return x.sigmoid() * x * y }
+    if which == 2 { return x * r * g }
+    return ((x * 1.5 - y).relu() + 0.25).clamp(0.0, 6.0)
+}

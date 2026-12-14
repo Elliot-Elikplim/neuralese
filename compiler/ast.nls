@@ -1,0 +1,219 @@
+# The syntax tree, as the parser builds it. It mirrors src/neuralese/compiler/syntax/nodes.py field for field.
+#
+# A node that holds another node of its own kind holds it through a list, because a struct or enum cannot contain
+# itself: Binary("+", [a, b], line). A part that may be missing is a list of zero or one element (a function's
+# result type, a let's written type, a return's value). Every node carries its line.
+
+# A type as written.
+pub enum Type {
+    TName(str, [Type], int)      # name, type arguments: Pair<int, str>
+    TList([Type], int)           # [elem]
+    TFn([Type], [Type], int)     # parameter types, result type (empty: returns nothing)
+    TMap([Type], int)            # [key, value]
+}
+
+pub enum LitVal {
+    LInt(str)                    # decimal digits, with a minus sign when negative
+    LFloat(float)
+    LStr(str)
+    LBytes(bytes)
+    LBool(bool)
+}
+
+# A parameter: a function's always has a type; a closure's may leave it to the checker (ty is empty).
+pub struct Param { name: str, ty: [Type] }
+
+# fn(x: int, y) -> int { ... }   or   fn(x) => x * 2 (short: the body is one ExprStmt)
+pub struct LambdaE { params: [Param], ret: [Type], body: [Stmt], short: bool }
+
+pub enum Expr {
+    Lit(LitVal, int)
+    Name(str, int)
+    Unary(str, [Expr], int)                  # op, [operand]
+    Binary(str, [Expr], int)                 # op, [left, right]
+    Call(str, [Expr], int)                   # f(args) where f is a name
+    Method([Expr], str, [Expr], int)         # [object], name, args
+    Field([Expr], str, int)                  # [object], name
+    Index([Expr], int)                       # [object, index]
+    Lambda(LambdaE, int)
+    Invoke([Expr], [Expr], int)              # [any function value], args
+    Try([Expr], int)                         # [value]?
+    ListLit([Expr], int)
+    MapLit([Expr], [Expr], int)              # keys, values
+    StructLit(str, [str], [Expr], int)       # name, field names, field values
+}
+
+pub enum Pattern {
+    PVariant(str, [str], int)                # variant, the names it binds ("_" for none)
+    PLit(Expr, int)
+    PWild(int)
+}
+
+pub struct Arm { pat: Pattern, body: [Stmt] }
+
+pub enum Stmt {
+    Let(str, bool, [Type], Expr, int)        # name, mutable (var), written type, value
+    Assign(Expr, str, Expr, int)             # target, op (= += ...), value
+    If(Expr, [Stmt], [Stmt], int)            # cond, then, else ([] or [If] for else if)
+    While(Expr, [Stmt], int)
+    ForRange(str, Expr, Expr, [Stmt], int)   # var, lo, hi, body
+    ForEach(str, Expr, [Stmt], int)          # var, sequence, body
+    Return([Expr], int)
+    Break(int)
+    Continue(int)
+    ExprStmt(Expr, int)
+    Match(Expr, [Arm], int)
+}
+
+# A type parameter and the traits it must implement: <T: Ord + Eq>. Kept in the order written.
+pub struct Bound { param: str, traits: [str] }
+
+pub struct FieldDecl { name: str, ty: Type, line: int }
+
+# @name or @name(arg, key = arg) before a struct, an enum, a field or a variant. An argument's key is [] when none is
+# written; kind is "name" (the dotted name as written), "str", "int", "float" or "bool".
+pub enum AttrVal {
+    AText(str)                   # a name or a string
+    AInt(str)                    # decimal digits
+    AFloat(float)
+    ABool(bool)
+}
+
+pub struct AttrArg { key: [str], kind: str, val: AttrVal }
+
+pub struct Attr { name: str, args: [AttrArg], line: int }
+
+# The attributes of one field or variant, by its name: Python's field_attrs and variant_attrs dicts.
+pub struct NamedAttrs { name: str, attrs: [Attr] }
+
+pub struct StructDecl {
+    name: str
+    fields: [FieldDecl]
+    tparams: [str]
+    public: bool
+    bounds: [Bound]
+    line: int
+    attrs: [Attr]
+    field_attrs: [NamedAttrs]
+}
+
+pub struct Variant { name: str, types: [Type], line: int }
+
+pub struct EnumDecl {
+    name: str
+    variants: [Variant]
+    tparams: [str]
+    public: bool
+    bounds: [Bound]
+    line: int
+    attrs: [Attr]
+    variant_attrs: [NamedAttrs]
+}
+
+# A function or method. has_body is false for a trait method without a default (Python: body None); an extern
+# function has an empty body. self_mode is "", "let" or "var"; owner and trait are "" when there is none. module is
+# set by name resolution to the prefix of the module the function is written in ([] before that).
+pub struct Func {
+    name: str
+    params: [Param]
+    ret: [Type]
+    body: [Stmt]
+    has_body: bool
+    self_mode: str
+    owner: str
+    tparams: [str]
+    owner_params: [str]
+    public: bool
+    is_extern: bool
+    bounds: [Bound]
+    owner_bounds: [Bound]
+    trait_name: str
+    line: int
+    module: [str]
+    kernel: bool    # @kernel: runs on a device, once per thread (docs/decisions/0012-gpu.md)
+    device: bool    # @device: a function kernels call (docs/decisions/0014-kernel-features.md)
+    js_from: str    # extern fn ... from "module": the module, a newline and the export's path (web programs)
+}
+
+pub struct TraitDecl { name: str, methods: [Func], public: bool, supers: [str], line: int }
+
+pub struct TraitImpl { trait_name: str, owner: str, owner_params: [str], owner_bounds: [Bound], methods: [Func], line: int }
+
+pub struct Import { path: str, alias: str, line: int }
+
+pub struct Program {
+    structs: [StructDecl]
+    funcs: [Func]
+    enums: [EnumDecl]
+    methods: [Func]
+    imports: [Import]
+    traits: [TraitDecl]
+    trait_impls: [TraitImpl]
+    components: [Component]
+    themes: [Theme]          # theme { } blocks (css.nls); a program has at most one
+    routes: [Route]          # page "/path" => Component: the pages of a web program (decision 0006)
+    sites: [Theme]           # site { } blocks: the site's title and metadata (webbuild.nls); at most one
+}
+
+# page "/about" => About "About us": a page of a web program at a path ("*" for the not-found page), the component
+# it shows and its title ("" for the site's).
+pub struct Route { path: str, comp: str, title: str, line: int }
+
+# A theme block's text, from after its '{' to before its '}', and the line of the '{'.
+pub struct Theme { text: str, line: int, module: [str] }
+
+# Markup in a component's view: <tag attr={e}>children</tag>, text, {expression}, and if and for over markup.
+pub enum Markup {
+    Element(str, [MAttr], [Markup], int)     # tag, attributes, children
+    Text(str, int)
+    Embed(Expr, int)
+    MIf(Expr, [Markup], [Markup], int)       # cond, then, else ([] or [MIf] for else if)
+    MFor(str, Expr, [Expr], [Markup], int)   # var, sequence or low end, [high end] for lo..hi, body
+}
+
+pub struct MAttr { name: str, value: Expr, line: int }
+
+# A component's property: name: T, with an optional default value.
+pub struct CParam { name: str, ty: Type, default: [Expr], line: int }
+
+# state name: T = value (the type may be left out)
+pub struct State { name: str, ty: [Type], value: Expr, line: int }
+
+# on mount { }, on unmount { }, on change(name) { }
+pub struct Handler { event: str, target: [str], body: [Stmt], line: int }
+
+# component Name(props) { state, let, fn, on ..., view { markup } }
+pub struct Component {
+    name: str
+    params: [CParam]
+    states: [State]
+    lets: [Stmt]
+    funcs: [Func]
+    handlers: [Handler]
+    view: [Markup]
+    style: str               # the text of its style { } block (css.nls), "" without one
+    style_line: int          # the line of the block's '{', 0 without one
+    public: bool
+    line: int
+    module: [str]            # set by name resolution: the prefix of the module the component is in
+    extern_from: str         # extern component Name(props) from "module": the module it comes from, "" otherwise
+}
+
+pub fn expr_line(e: Expr) -> int {
+    match e {
+        Lit(_, l) => return l
+        Name(_, l) => return l
+        Unary(_, _, l) => return l
+        Binary(_, _, l) => return l
+        Call(_, _, l) => return l
+        Method(_, _, _, l) => return l
+        Field(_, _, l) => return l
+        Index(_, l) => return l
+        Lambda(_, l) => return l
+        Invoke(_, _, l) => return l
+        Try(_, l) => return l
+        ListLit(_, l) => return l
+        MapLit(_, _, l) => return l
+        StructLit(_, _, _, l) => return l
+    }
+}

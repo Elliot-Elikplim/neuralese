@@ -1,0 +1,2071 @@
+# std.tls: TLS 1.3 (RFC 8446), client and server, with the post-quantum hybrid key exchange X25519MLKEM768.
+#   import std.tls
+#   var conn = tls.connect("example.com", 443)?
+#   let _ = conn.write_str("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?
+#   print(conn.read_all()?.to_str())
+#   conn.close()
+#
+# Only TLS 1.3 is spoken. The first ClientHello carries two key shares: X25519MLKEM768 (ML-KEM-768 and X25519
+# together, so the session stays secret if either one is broken) and plain X25519 for servers that do not have the
+# hybrid yet. Config.groups decides what is accepted; set it to [Group.X25519MlKem768] to refuse any connection that
+# is not post-quantum.
+#
+# Key exchange groups, signature schemes and cipher suites are each a named list (Group, Scheme, Suite) with their
+# TLS code points, and a Config says which ones to offer, so an algorithm can be added or switched off without
+# touching the handshake. RSA is used only to check signatures, never for key exchange (TLS 1.3 has none).
+#
+# The protocol and all parsing of what the server sends are written here in Neuralese, where every index is checked.
+# The cryptography underneath (std.crypto) is C written to run in constant time.
+#
+# Client is the protocol without a socket: feed() it what the server sent, send what take_output() gives. Conn puts a
+# Client on a TCP connection.
+
+import std.crypto
+import std.der
+import std.x509
+
+extern fn nls_io_connect(host: str, port: int, timeout_ms: int) -> int
+extern fn nls_io_recv_bytes(fd: int) -> bytes
+extern fn nls_io_send_bytes(fd: int, b: bytes) -> int
+extern fn nls_io_state() -> int
+extern fn nls_io_close(fd: int)
+extern fn nls_io_nodelay(fd: int)
+extern fn nls_sys_error() -> str
+extern fn nls_fs_read(path: str) -> str
+
+# -- algorithms ---------------------------------------------------------------------------------------------------
+
+# Key exchange groups.
+pub enum Group { X25519MlKem768, X25519, Secp256r1 }
+
+impl Group {
+    pub fn code(self) -> int {
+        match self {
+            X25519MlKem768 => return 0x11ec
+            X25519 => return 0x001d
+            Secp256r1 => return 0x0017
+        }
+    }
+
+    pub fn name(self) -> str {
+        match self {
+            X25519MlKem768 => return "X25519MLKEM768"
+            X25519 => return "x25519"
+            Secp256r1 => return "secp256r1"
+        }
+    }
+
+    # True when the group stays secure against a quantum computer.
+    pub fn post_quantum(self) -> bool {
+        match self {
+            X25519MlKem768 => return true
+            X25519 => return false
+            Secp256r1 => return false
+        }
+    }
+}
+
+# Every group this module knows, best first.
+pub fn all_groups() -> [Group] { return [Group.X25519MlKem768, Group.X25519, Group.Secp256r1] }
+
+# The groups the first ClientHello carries a key share for. secp256r1 is accepted but sent only when a server asks
+# for it with a HelloRetryRequest (PostgreSQL before 18 offers only it), to keep the first message small.
+pub fn first_shares() -> [Group] { return [Group.X25519MlKem768, Group.X25519] }
+
+fn group_by_code(code: int) -> Option<Group> {
+    for g in all_groups() {
+        if g.code() == code { return Some(g) }
+    }
+    return None
+}
+
+# Cipher suites: the record protection and the hash of the key schedule.
+pub enum Suite { Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256 }
+
+impl Suite {
+    pub fn code(self) -> int {
+        match self {
+            Aes128GcmSha256 => return 0x1301
+            Aes256GcmSha384 => return 0x1302
+            ChaCha20Poly1305Sha256 => return 0x1303
+        }
+    }
+
+    pub fn name(self) -> str {
+        match self {
+            Aes128GcmSha256 => return "TLS_AES_128_GCM_SHA256"
+            Aes256GcmSha384 => return "TLS_AES_256_GCM_SHA384"
+            ChaCha20Poly1305Sha256 => return "TLS_CHACHA20_POLY1305_SHA256"
+        }
+    }
+
+    pub fn aead(self) -> crypto.Aead {
+        match self {
+            Aes128GcmSha256 => return crypto.Aead.Aes128Gcm
+            Aes256GcmSha384 => return crypto.Aead.Aes256Gcm
+            ChaCha20Poly1305Sha256 => return crypto.Aead.ChaCha20Poly1305
+        }
+    }
+
+    pub fn hash(self) -> crypto.Hash {
+        match self {
+            Aes128GcmSha256 => return crypto.Hash.Sha256
+            Aes256GcmSha384 => return crypto.Hash.Sha384
+            ChaCha20Poly1305Sha256 => return crypto.Hash.Sha256
+        }
+    }
+}
+
+# The suites to offer on this machine: AES-GCM first when the CPU has AES instructions, ChaCha20-Poly1305 first when
+# it does not (the portable AES is about 100 times slower).
+pub fn default_suites() -> [Suite] {
+    if crypto.aes_hardware() {
+        return [Suite.Aes128GcmSha256, Suite.Aes256GcmSha384, Suite.ChaCha20Poly1305Sha256]
+    }
+    return [Suite.ChaCha20Poly1305Sha256, Suite.Aes128GcmSha256, Suite.Aes256GcmSha384]
+}
+
+fn suite_by_code(code: int) -> Option<Suite> {
+    for s in [Suite.Aes128GcmSha256, Suite.Aes256GcmSha384, Suite.ChaCha20Poly1305Sha256] {
+        if s.code() == code { return Some(s) }
+    }
+    return None
+}
+
+# Signature schemes, for the server's CertificateVerify and for certificates. The RSA PKCS #1 v1.5 schemes are
+# accepted only in certificates, as RFC 8446 requires.
+pub enum Scheme {
+    EcdsaP256Sha256, EcdsaP384Sha384, Ed25519, RsaPssSha256, RsaPssSha384, RsaPssSha512,
+    RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512
+}
+
+impl Scheme {
+    pub fn code(self) -> int {
+        match self {
+            EcdsaP256Sha256 => return 0x0403
+            EcdsaP384Sha384 => return 0x0503
+            Ed25519 => return 0x0807
+            RsaPssSha256 => return 0x0804
+            RsaPssSha384 => return 0x0805
+            RsaPssSha512 => return 0x0806
+            RsaPkcs1Sha256 => return 0x0401
+            RsaPkcs1Sha384 => return 0x0501
+            RsaPkcs1Sha512 => return 0x0601
+        }
+    }
+
+    pub fn name(self) -> str {
+        match self {
+            EcdsaP256Sha256 => return "ecdsa_secp256r1_sha256"
+            EcdsaP384Sha384 => return "ecdsa_secp384r1_sha384"
+            Ed25519 => return "ed25519"
+            RsaPssSha256 => return "rsa_pss_rsae_sha256"
+            RsaPssSha384 => return "rsa_pss_rsae_sha384"
+            RsaPssSha512 => return "rsa_pss_rsae_sha512"
+            RsaPkcs1Sha256 => return "rsa_pkcs1_sha256"
+            RsaPkcs1Sha384 => return "rsa_pkcs1_sha384"
+            RsaPkcs1Sha512 => return "rsa_pkcs1_sha512"
+        }
+    }
+
+    # False for the schemes that RFC 8446 allows only in certificates.
+    pub fn for_handshake(self) -> bool {
+        match self {
+            RsaPkcs1Sha256 => return false
+            RsaPkcs1Sha384 => return false
+            RsaPkcs1Sha512 => return false
+            EcdsaP256Sha256 => return true
+            EcdsaP384Sha384 => return true
+            Ed25519 => return true
+            RsaPssSha256 => return true
+            RsaPssSha384 => return true
+            RsaPssSha512 => return true
+        }
+    }
+}
+
+pub fn all_schemes() -> [Scheme] {
+    return [
+        Scheme.EcdsaP256Sha256, Scheme.Ed25519, Scheme.EcdsaP384Sha384, Scheme.RsaPssSha256, Scheme.RsaPssSha384,
+        Scheme.RsaPssSha512, Scheme.RsaPkcs1Sha256, Scheme.RsaPkcs1Sha384, Scheme.RsaPkcs1Sha512]
+}
+
+# -- configuration ------------------------------------------------------------------------------------------------
+
+pub struct Config {
+    host: str                       # the server's name: sent in server_name and checked against its certificate
+    roots: [x509.Certificate]       # trusted roots
+    groups: [Group]                 # key exchange groups accepted, best first
+    shares: [Group]                 # groups with a key share in the first ClientHello (each must be in groups)
+    suites: [Suite]                 # cipher suites offered, best first
+    schemes: [Scheme]               # signature schemes accepted
+    alpn: [str]                     # application protocols to offer (for example "h2", "http/1.1"); none if empty
+    verify: bool                    # check the certificate chain and host name; turn off only for tests
+    min_rsa_bits: int               # smallest RSA key accepted in CertificateVerify
+    now: int                        # time for certificate validity, in Unix seconds; 0 for the clock
+    timeout_ms: int                 # for connecting and for each read and write
+}
+
+# The defaults for host, with the system's trusted roots.
+pub fn config(host: str) -> Result<Config, str> {
+    return Ok(config_with_roots(host, x509.system_roots()?))
+}
+
+# The defaults for host, trusting only roots.
+pub fn config_with_roots(host: str, roots: [x509.Certificate]) -> Config {
+    return Config {
+        host: host, roots: roots, groups: all_groups(), shares: first_shares(), suites: default_suites(),
+        schemes: all_schemes(), alpn: [], verify: true, min_rsa_bits: 2048, now: 0, timeout_ms: 30000 }
+}
+
+# -- key schedule (RFC 8446 section 7.1) --------------------------------------------------------------------------
+
+# HKDF-Expand-Label.
+pub fn expand_label(h: crypto.Hash, secret: bytes, label: str, context: bytes, n: int) -> bytes {
+    let l = bytes("tls13 " + label)
+    var info = bytes.with_capacity(4 + len(l) + len(context))
+    info.push_uint_be(2, n)
+    info.push(len(l))
+    info.extend(l)
+    info.push(len(context))
+    info.extend(context)
+    return crypto.hkdf_expand(h, secret, info, n).unwrap()
+}
+
+# Derive-Secret: the label expanded with the hash of the transcript so far.
+pub fn derive_secret(h: crypto.Hash, secret: bytes, label: str, transcript: bytes) -> bytes {
+    return expand_label(h, secret, label, h.digest(transcript), h.size())
+}
+
+# The handshake secret from the (EC)DHE shared secret, with no pre-shared key.
+pub fn handshake_secret(h: crypto.Hash, shared: bytes) -> bytes {
+    let zero = bytes.zeros(h.size())
+    let early = crypto.hkdf_extract(h, zero, zero)
+    return crypto.hkdf_extract(h, derive_secret(h, early, "derived", b""), shared)
+}
+
+pub fn master_secret(h: crypto.Hash, handshake: bytes) -> bytes {
+    return crypto.hkdf_extract(h, derive_secret(h, handshake, "derived", b""), bytes.zeros(h.size()))
+}
+
+# The Finished value for a traffic secret over the transcript so far.
+pub fn finished(h: crypto.Hash, secret: bytes, transcript: bytes) -> bytes {
+    let key = expand_label(h, secret, "finished", b"", h.size())
+    return crypto.hmac(h, key, h.digest(transcript))
+}
+
+# The transcript of a ClientHello as it stands after a HelloRetryRequest: a synthetic message_hash message.
+pub fn message_hash(h: crypto.Hash, client_hello: bytes) -> bytes {
+    var m = bytes.with_capacity(4 + h.size())
+    m.push(254)
+    m.push_uint_be(3, h.size())
+    m.extend(h.digest(client_hello))
+    return m
+}
+
+# The random value that marks a ServerHello as a HelloRetryRequest: SHA-256 of "HelloRetryRequest".
+fn retry_random() -> bytes { return crypto.sha256(b"HelloRetryRequest") }
+
+# -- key shares ---------------------------------------------------------------------------------------------------
+
+# One key share of the ClientHello with its private half.
+pub struct KeyShare {
+    group: Group
+    public: bytes                   # as sent: X25519MLKEM768 is the ML-KEM-768 key (1184) then the X25519 key (32)
+    x25519_private: bytes           # the X25519 private key (for secp256r1, the P-256 one)
+    mlkem_decaps: bytes
+}
+
+# A fresh key share for g.
+pub fn new_share(g: Group) -> KeyShare {
+    let xp = crypto.x25519_private()
+    let xpub = crypto.x25519_public(xp).unwrap()
+    match g {
+        X25519 => return KeyShare { group: g, public: xpub, x25519_private: xp, mlkem_decaps: b"" }
+        Secp256r1 => {
+            let d = crypto.p256_private()
+            return KeyShare { group: g, public: crypto.ecdsa_public(crypto.Curve.P256, d).unwrap(), x25519_private: d,
+                              mlkem_decaps: b"" }
+        }
+        X25519MlKem768 => {
+            let k = crypto.mlkem768_keygen()
+            var public = k.encaps.copy()
+            public.extend(xpub)
+            return KeyShare { group: g, public: public, x25519_private: xp, mlkem_decaps: k.decaps }
+        }
+    }
+}
+
+# An X25519 key share from a given private key, for test vectors.
+pub fn x25519_share(private: bytes) -> Result<KeyShare, str> {
+    return Ok(KeyShare { group: Group.X25519, public: crypto.x25519_public(private)?, x25519_private: private,
+        mlkem_decaps: b"" })
+}
+
+# An X25519MLKEM768 key share from the ML-KEM seeds d and z and an X25519 private key, for test vectors.
+pub fn hybrid_share(d: bytes, z: bytes, x25519_private: bytes) -> Result<KeyShare, str> {
+    let k = crypto.mlkem768_keygen_from(d, z)?
+    var public = k.encaps.copy()
+    public.extend(crypto.x25519_public(x25519_private)?)
+    return Ok(KeyShare { group: Group.X25519MlKem768, public: public, x25519_private: x25519_private,
+        mlkem_decaps: k.decaps })
+}
+
+# The shared secret from the server's key share. For X25519MLKEM768 the server sends the ML-KEM ciphertext (1088)
+# then its X25519 key (32), and the secret is the ML-KEM secret then the X25519 secret.
+pub fn share_secret(s: KeyShare, server: bytes) -> Result<bytes, str> {
+    match s.group {
+        X25519 => {
+            if len(server) != 32 { return Err("the server's x25519 key share is " + str(len(server)) + " bytes") }
+            return crypto.x25519(s.x25519_private, server)
+        }
+        Secp256r1 => {
+            if len(server) != 65 { return Err("the server's secp256r1 key share is " + str(len(server)) + " bytes") }
+            return crypto.p256_ecdh(s.x25519_private, server)
+        }
+        X25519MlKem768 => {
+            if len(server) != 1120 {
+                return Err("the server's X25519MLKEM768 key share is " + str(len(server)) + " bytes, not 1120")
+            }
+            var secret = crypto.mlkem768_decaps(s.mlkem_decaps, server.slice(0, 1088))?
+            secret.extend(crypto.x25519(s.x25519_private, server.slice(1088, 1120))?)
+            return Ok(secret)
+        }
+    }
+}
+
+# -- wire format --------------------------------------------------------------------------------------------------
+
+struct Reader {
+    buf: bytes
+    pos: int
+    end: int
+}
+
+impl Reader {
+    fn new(b: bytes) -> Reader { return Reader { buf: b, pos: 0, end: len(b) } }
+
+    fn done(self) -> bool { return self.pos >= self.end }
+
+    fn int(var self, n: int) -> Result<int, str> {
+        if self.end - self.pos < n { return Err("a message is cut short") }
+        let v = self.buf.uint_be(self.pos, n)
+        self.pos += n
+        return Ok(v)
+    }
+
+    fn take(var self, n: int) -> Result<bytes, str> {
+        if self.end - self.pos < n { return Err("a message is cut short") }
+        let v = self.buf.slice(self.pos, self.pos + n)
+        self.pos += n
+        return Ok(v)
+    }
+
+    # A vector with an n-byte length, as a Reader over its contents.
+    fn vec(var self, n: int) -> Result<Reader, str> {
+        let l = self.int(n)?
+        if self.end - self.pos < l { return Err("a message is cut short") }
+        let r = Reader { buf: self.buf, pos: self.pos, end: self.pos + l }
+        self.pos += l
+        return Ok(r)
+    }
+
+    fn vec_bytes(var self, n: int) -> Result<bytes, str> {
+        let l = self.int(n)?
+        return self.take(l)
+    }
+
+    fn finish(self) -> Result<int, str> {
+        if self.pos != self.end { return Err("a message has bytes left over") }
+        return Ok(0)
+    }
+}
+
+fn put_vec(out: bytes, n: int, data: bytes) {
+    out.push_uint_be(n, len(data))
+    out.extend(data)
+}
+
+fn put_ext(out: bytes, kind: int, data: bytes) {
+    out.push_uint_be(2, kind)
+    put_vec(out, 2, data)
+}
+
+fn handshake_msg(kind: int, body: bytes) -> bytes {
+    var m = bytes.with_capacity(4 + len(body))
+    m.push(kind)
+    put_vec(m, 3, body)
+    return m
+}
+
+# The extensions of a message as (type, body) pairs; an error for a repeated type.
+struct Ext {
+    kind: int
+    body: bytes
+}
+
+fn read_exts(r: Reader) -> Result<[Ext], str> {
+    var list = r
+    var out: [Ext] = []
+    while !list.done() {
+        let kind = list.int(2)?
+        let body = list.vec_bytes(2)?
+        for e in out {
+            if e.kind == kind { return Err("extension " + str(kind) + " appears twice") }
+        }
+        out.push(Ext { kind: kind, body: body })
+    }
+    return Ok(out)
+}
+
+# Alert descriptions (RFC 8446 section 6) used here.
+fn alert_name(code: int) -> str {
+    if code == 0 { return "close_notify" }
+    if code == 10 { return "unexpected_message" }
+    if code == 20 { return "bad_record_mac" }
+    if code == 22 { return "record_overflow" }
+    if code == 40 { return "handshake_failure" }
+    if code == 42 { return "bad_certificate" }
+    if code == 43 { return "unsupported_certificate" }
+    if code == 45 { return "certificate_expired" }
+    if code == 46 { return "certificate_unknown" }
+    if code == 47 { return "illegal_parameter" }
+    if code == 48 { return "unknown_ca" }
+    if code == 50 { return "decode_error" }
+    if code == 51 { return "decrypt_error" }
+    if code == 70 { return "protocol_version" }
+    if code == 80 { return "internal_error" }
+    if code == 90 { return "user_canceled" }
+    if code == 109 { return "missing_extension" }
+    if code == 110 { return "unsupported_extension" }
+    if code == 112 { return "unrecognized_name" }
+    if code == 116 { return "certificate_required" }
+    if code == 120 { return "no_application_protocol" }
+    return "alert " + str(code)
+}
+
+# -- the client ---------------------------------------------------------------------------------------------------
+
+# Handshake states.
+fn wait_server_hello() -> int { return 0 }
+fn wait_extensions() -> int { return 1 }
+fn wait_certificate() -> int { return 2 }
+fn wait_verify() -> int { return 3 }
+fn wait_finished() -> int { return 4 }
+fn connected_state() -> int { return 5 }
+
+pub struct Client {
+    config: Config
+    state: int
+    random: bytes
+    session_id: bytes
+    shares: [KeyShare]
+    sent_exts: [int]                # extension types in our ClientHello
+    cookie: bytes
+    retried: bool                   # a HelloRetryRequest came
+    ccs_sent: bool
+    transcript: bytes
+    suite: Suite                    # the server's choice, once ServerHello is read
+    group: Group                    # the key exchange used
+    hash: crypto.Hash
+    hs_secret: bytes
+    client_hs: bytes
+    server_hs: bytes
+    client_ap: bytes
+    server_ap: bytes
+    read_on: bool                   # records from the server are encrypted
+    read_aead: crypto.Aead
+    read_key: bytes
+    read_iv: bytes
+    read_seq: int
+    write_on: bool
+    write_aead: crypto.Aead
+    write_key: bytes
+    write_iv: bytes
+    write_seq: int
+    record_limit: int               # largest plaintext the server accepts in one record
+    inbuf: bytes                    # bytes received and not yet a whole record
+    hsbuf: bytes                    # handshake bytes not yet a whole message
+    out: bytes                      # records waiting to be sent
+    data: bytes                     # application data received and not yet taken
+    certs: [x509.Certificate]       # the server's chain, leaf first
+    cert_requested: bool
+    cert_context: bytes
+    alpn: str                       # the protocol the server picked, or ""
+    key_updates: int                # KeyUpdate messages received
+    peer_closed: bool               # the server sent close_notify
+    closed: bool                    # we sent close_notify
+    error: str                      # set when the connection failed
+}
+
+fn new_client(cfg: Config) -> Client {
+    return Client {
+        config: cfg, state: 0, random: b"", session_id: b"", shares: [], sent_exts: [], cookie: b"",
+        retried: false, ccs_sent: false, transcript: b"", suite: Suite.Aes128GcmSha256, group: Group.X25519,
+        hash: crypto.Hash.Sha256, hs_secret: b"", client_hs: b"", server_hs: b"", client_ap: b"", server_ap: b"",
+        read_on: false, read_aead: crypto.Aead.Aes128Gcm, read_key: b"", read_iv: b"", read_seq: 0,
+        write_on: false, write_aead: crypto.Aead.Aes128Gcm, write_key: b"", write_iv: b"", write_seq: 0,
+        record_limit: 16384, inbuf: b"", hsbuf: b"", out: b"", data: b"", certs: [], cert_requested: false,
+        cert_context: b"", alpn: "", key_updates: 0, peer_closed: false, closed: false, error: "" }
+}
+
+fn check_config(cfg: Config) -> Result<int, str> {
+    if len(cfg.groups) == 0 { return Err("tls: the configuration has no key exchange groups") }
+    if len(cfg.suites) == 0 { return Err("tls: the configuration has no cipher suites") }
+    if len(cfg.shares) == 0 { return Err("tls: the configuration sends no key shares") }
+    for s in cfg.shares {
+        var found = false
+        for g in cfg.groups {
+            if g.code() == s.code() { found = true }
+        }
+        if !found { return Err("tls: a key share for " + s.name() + ", which is not in groups") }
+    }
+    for p in cfg.alpn {
+        if len(p) == 0 || len(p) > 255 { return Err("tls: an ALPN protocol name must be 1 to 255 bytes") }
+    }
+    return Ok(0)
+}
+
+# A client for cfg, with its ClientHello waiting in take_output().
+pub fn client(cfg: Config) -> Result<Client, str> {
+    let _ = check_config(cfg)?
+    var c = new_client(cfg)
+    c.random = crypto.random_bytes(32)
+    c.session_id = crypto.random_bytes(32)          # middlebox compatibility mode (RFC 8446 appendix D.4)
+    for g in cfg.shares { c.shares.push(new_share(g)) }
+    let hello = c.client_hello()
+    c.transcript.extend(hello)
+    c.put_plain(22, hello, 0x0301)
+    return Ok(c)
+}
+
+# A client that has already sent the ClientHello message hello with the key shares given, for test vectors. Nothing
+# is output; the extensions in hello count as sent.
+pub fn client_from_hello(cfg: Config, hello: bytes, shares: [KeyShare]) -> Result<Client, str> {
+    var c = new_client(cfg)
+    var r = Reader.new(hello)
+    if r.int(1)? != 1 { return Err("tls: not a ClientHello") }
+    var body = r.vec(3)?
+    let _ = body.int(2)?
+    c.random = body.take(32)?
+    c.session_id = body.vec_bytes(1)?
+    let _ = body.vec(2)?
+    let _ = body.vec(1)?
+    for e in read_exts(body.vec(2)?)? { c.sent_exts.push(e.kind) }
+    c.shares = shares
+    c.transcript.extend(hello)
+    return Ok(c)
+}
+
+impl Client {
+    # True once the handshake is complete.
+    pub fn connected(self) -> bool { return self.state == 5 && self.error == "" }
+
+    # The records to send to the server, and empties the queue.
+    pub fn take_output(var self) -> bytes {
+        let o = self.out
+        self.out = b""
+        return o
+    }
+
+    # The application data received so far, and empties it.
+    pub fn take_data(var self) -> bytes {
+        let d = self.data
+        self.data = b""
+        return d
+    }
+
+    fn client_hello(var self) -> bytes {
+        let cfg = self.config
+        var b = bytes.with_capacity(1600)
+        b.push_uint_be(2, 0x0303)
+        b.extend(self.random)
+        put_vec(b, 1, self.session_id)
+        var cs = b""
+        for s in cfg.suites { cs.push_uint_be(2, s.code()) }
+        put_vec(b, 2, cs)
+        b.push(1)
+        b.push(0)
+        var ext = b""
+        self.sent_exts = []
+        match x509.ip_bytes(cfg.host) {
+            Some(_) => {}
+            None => {
+                if cfg.host != "" {
+                    var names = b""
+                    names.push(0)
+                    put_vec(names, 2, bytes(cfg.host))
+                    var sni = b""
+                    put_vec(sni, 2, names)
+                    self.add_ext(ext, 0, sni)
+                }
+            }
+        }
+        var groups = b""
+        for g in cfg.groups { groups.push_uint_be(2, g.code()) }
+        var gl = b""
+        put_vec(gl, 2, groups)
+        self.add_ext(ext, 10, gl)
+        var schemes = b""
+        for s in cfg.schemes { schemes.push_uint_be(2, s.code()) }
+        var sl = b""
+        put_vec(sl, 2, schemes)
+        self.add_ext(ext, 13, sl)
+        if len(cfg.alpn) > 0 {
+            var protos = b""
+            for p in cfg.alpn { put_vec(protos, 1, bytes(p)) }
+            var al = b""
+            put_vec(al, 2, protos)
+            self.add_ext(ext, 16, al)
+        }
+        self.add_ext(ext, 43, b"\x02\x03\x04")
+        if len(self.cookie) > 0 {
+            var ck = b""
+            put_vec(ck, 2, self.cookie)
+            self.add_ext(ext, 44, ck)
+        }
+        var shares = b""
+        for s in self.shares {
+            shares.push_uint_be(2, s.group.code())
+            put_vec(shares, 2, s.public)
+        }
+        var ks = b""
+        put_vec(ks, 2, shares)
+        self.add_ext(ext, 51, ks)
+        put_vec(b, 2, ext)
+        return handshake_msg(1, b)
+    }
+
+    fn add_ext(var self, ext: bytes, kind: int, body: bytes) {
+        put_ext(ext, kind, body)
+        self.sent_exts.push(kind)
+    }
+
+    fn sent(self, kind: int) -> bool {
+        for k in self.sent_exts {
+            if k == kind { return true }
+        }
+        return false
+    }
+
+    # -- records --
+
+    fn put_plain(var self, kind: int, data: bytes, version: int) {
+        var at = 0
+        while at < len(data) || at == 0 {
+            let n = min(len(data) - at, 16384)
+            self.out.push(kind)
+            self.out.push_uint_be(2, version)
+            self.out.push_uint_be(2, n)
+            self.out.extend(data.slice(at, at + n))
+            at += n
+            if n == 0 { break }
+        }
+    }
+
+    fn put_ccs(var self) {
+        if len(self.session_id) > 0 && !self.ccs_sent {
+            self.out.extend(b"\x14\x03\x03\x00\x01\x01")
+        }
+        self.ccs_sent = true
+    }
+
+    fn put_sealed(var self, kind: int, data: bytes) {
+        if !self.ccs_sent { self.put_ccs() }
+        let limit = self.record_limit
+        var at = 0
+        while at < len(data) || at == 0 {
+            let n = min(len(data) - at, limit)
+            var inner = data.slice(at, at + n)
+            inner.push(kind)
+            var header = b"\x17\x03\x03"
+            header.push_uint_be(2, len(inner) + 16)
+            let sealed = self.write_aead.seal(self.write_key, nonce(self.write_iv, self.write_seq), header, inner).unwrap()
+            self.out.extend(header)
+            self.out.extend(sealed)
+            self.write_seq += 1
+            at += n
+            if n == 0 { break }
+        }
+    }
+
+    fn put(var self, kind: int, data: bytes) {
+        if self.write_on { self.put_sealed(kind, data) } else { self.put_plain(kind, data, 0x0303) }
+    }
+
+    fn set_read(var self, secret: bytes) {
+        let a = self.suite.aead()
+        self.read_aead = a
+        self.read_key = expand_label(self.hash, secret, "key", b"", a.key_size())
+        self.read_iv = expand_label(self.hash, secret, "iv", b"", 12)
+        self.read_seq = 0
+        self.read_on = true
+    }
+
+    fn set_write(var self, secret: bytes) {
+        let a = self.suite.aead()
+        self.write_aead = a
+        self.write_key = expand_label(self.hash, secret, "key", b"", a.key_size())
+        self.write_iv = expand_label(self.hash, secret, "iv", b"", 12)
+        self.write_seq = 0
+        self.write_on = true
+    }
+
+    # Stops the connection: queues a fatal alert for the server (unless one was already sent) and returns msg.
+    fn fail(var self, alert: int, msg: str) -> Result<int, str> {
+        let m = "tls: " + msg
+        if self.error == "" {
+            self.error = m
+            var a = b"\x02"
+            a.push(alert)
+            self.put(21, a)
+        }
+        return Err(m)
+    }
+
+    # Takes bytes the server sent. Complete records are processed; any reply waits in take_output() and any
+    # application data in take_data(). An error ends the connection.
+    pub fn feed(var self, received: bytes) -> Result<int, str> {
+        if self.error != "" { return Err(self.error) }
+        self.inbuf.extend(received)
+        while len(self.inbuf) >= 5 && self.error == "" {
+            let n = self.inbuf.uint_be(3, 2)
+            if n > 16384 + 256 { return self.fail(22, "a record of " + str(n) + " bytes is too long") }
+            if len(self.inbuf) < 5 + n { break }
+            let header = self.inbuf.slice(0, 5)
+            let body = self.inbuf.slice(5, 5 + n)
+            self.inbuf.remove_front(5 + n)
+            let _ = self.record(header, body)?
+        }
+        if self.error != "" { return Err(self.error) }
+        return Ok(0)
+    }
+
+    fn record(var self, header: bytes, body: bytes) -> Result<int, str> {
+        var kind = header[0]
+        if kind == 20 {
+            # change_cipher_spec, sent only for middleboxes; ignored during the handshake
+            if self.state < 5 && len(body) == 1 && body[0] == 1 { return Ok(0) }
+            return self.fail(10, "unexpected change_cipher_spec")
+        }
+        var content = body
+        if self.read_on {
+            if kind != 23 { return self.fail(10, "an unencrypted record after the handshake keys") }
+            match self.read_aead.open(self.read_key, nonce(self.read_iv, self.read_seq), header, body) {
+                Ok(p) => content = p
+                Err(_) => return self.fail(20, "a record failed its integrity check")
+            }
+            self.read_seq += 1
+            var end = len(content)
+            while end > 0 && content[end - 1] == 0 { end -= 1 }
+            if end == 0 { return self.fail(10, "an encrypted record with no content type") }
+            kind = content[end - 1]
+            content = content.slice(0, end - 1)
+            if len(content) > 16384 { return self.fail(22, "a record's plaintext is over 16384 bytes") }
+        } else if kind == 23 {
+            return self.fail(10, "application data before the handshake keys")
+        }
+        if kind == 21 { return self.alert(content) }
+        if kind == 22 {
+            if len(content) == 0 { return self.fail(10, "an empty handshake record") }
+            self.hsbuf.extend(content)
+            while len(self.hsbuf) >= 4 && self.error == "" {
+                let n = self.hsbuf.uint_be(1, 3)
+                if n > 1 << 20 { return self.fail(50, "a handshake message of " + str(n) + " bytes") }
+                if len(self.hsbuf) < 4 + n { break }
+                let msg = self.hsbuf.slice(0, 4 + n)
+                self.hsbuf.remove_front(4 + n)
+                let _ = self.message(msg)?
+            }
+            return Ok(0)
+        }
+        if kind == 23 {
+            if self.state != 5 { return self.fail(10, "application data during the handshake") }
+            if self.peer_closed { return self.fail(10, "application data after close_notify") }
+            self.data.extend(content)
+            return Ok(0)
+        }
+        return self.fail(10, "a record of unknown type " + str(kind))
+    }
+
+    fn alert(var self, content: bytes) -> Result<int, str> {
+        if len(content) != 2 { return self.fail(50, "a malformed alert") }
+        let code = content[1]
+        if code == 0 {
+            self.peer_closed = true
+            return Ok(0)
+        }
+        if code == 90 { return Ok(0) }               # user_canceled: a close_notify should follow
+        let m = "tls: the server sent " + alert_name(code)
+        self.error = m
+        return Err(m)
+    }
+
+    # A key change must come at the end of a record.
+    fn at_record_end(var self) -> Result<int, str> {
+        if len(self.hsbuf) > 0 { return self.fail(10, "handshake data after a key change in the same record") }
+        return Ok(0)
+    }
+
+    fn message(var self, msg: bytes) -> Result<int, str> {
+        let kind = msg[0]
+        var r = Reader.new(msg)
+        r.pos = 4
+        if self.state == 0 && kind == 2 { return self.server_hello(msg, r) }
+        if self.state == 1 && kind == 8 { return self.encrypted_extensions(msg, r) }
+        if self.state == 2 && kind == 13 && !self.cert_requested { return self.certificate_request(msg, r) }
+        if self.state == 2 && kind == 11 { return self.certificate(msg, r) }
+        if self.state == 3 && kind == 15 { return self.certificate_verify(msg, r) }
+        if self.state == 4 && kind == 20 { return self.server_finished(msg, r) }
+        if self.state == 5 && kind == 4 { return Ok(0) }                # NewSessionTicket: no resumption yet
+        if self.state == 5 && kind == 24 { return self.key_update(r) }
+        return self.fail(10, "unexpected handshake message " + str(kind))
+    }
+
+    fn decode(var self, e: str) -> Result<int, str> { return self.fail(50, e) }
+
+    fn server_hello(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var version = 0
+        var random = b""
+        var echo = b""
+        var code = 0
+        var compression = 0
+        var exts: [Ext] = []
+        let parsed = parse_server_hello(r)
+        match parsed {
+            Ok(p) => {
+                version = p.version
+                random = p.random
+                echo = p.session_id
+                code = p.suite
+                compression = p.compression
+                exts = p.exts
+            }
+            Err(e) => return self.decode(e)
+        }
+        let retry = random == retry_random()
+        var chosen_version = 0
+        var share_group = -1
+        var share = b""
+        var cookie = b""
+        for e in exts {
+            var er = Reader.new(e.body)
+            if e.kind == 43 {
+                match er.int(2) {
+                    Ok(v) => chosen_version = v
+                    Err(m) => return self.decode(m)
+                }
+            } else if e.kind == 51 {
+                match er.int(2) {
+                    Ok(g) => share_group = g
+                    Err(m) => return self.decode(m)
+                }
+                if !retry {
+                    match er.vec_bytes(2) {
+                        Ok(k) => share = k
+                        Err(m) => return self.decode(m)
+                    }
+                }
+            } else if e.kind == 44 && retry {
+                match er.vec_bytes(2) {
+                    Ok(k) => cookie = k
+                    Err(m) => return self.decode(m)
+                }
+            } else {
+                return self.fail(110, "the server sent extension " + str(e.kind) + " in ServerHello")
+            }
+            match er.finish() {
+                Ok(_) => {}
+                Err(m) => return self.decode(m)
+            }
+        }
+        if chosen_version != 0x0304 {
+            if chosen_version == 0 { return self.fail(70, "the server does not support TLS 1.3") }
+            return self.fail(47, "the server chose version " + str(chosen_version))
+        }
+        if version != 0x0303 || compression != 0 { return self.fail(47, "a malformed ServerHello") }
+        if echo != self.session_id { return self.fail(47, "the server did not echo the session id") }
+        var suite = Suite.Aes128GcmSha256
+        var offered = false
+        for s in self.config.suites {
+            if s.code() == code {
+                suite = s
+                offered = true
+            }
+        }
+        if !offered { return self.fail(47, "the server chose a cipher suite that was not offered") }
+        if self.retried && suite.code() != self.suite.code() {
+            return self.fail(47, "the server changed the cipher suite after HelloRetryRequest")
+        }
+        self.suite = suite
+        self.hash = suite.hash()
+        if retry { return self.hello_retry(msg, share_group, cookie) }
+        if share_group < 0 { return self.fail(109, "the ServerHello has no key share") }
+        var found = false
+        var mine = self.shares[0]
+        for s in self.shares {
+            if s.group.code() == share_group {
+                mine = s
+                found = true
+            }
+        }
+        if !found { return self.fail(47, "the server answered a key share that was not sent") }
+        var shared = b""
+        match share_secret(mine, share) {
+            Ok(s) => shared = s
+            Err(e) => return self.fail(47, e)
+        }
+        self.group = mine.group
+        self.transcript.extend(msg)
+        let h = self.hash
+        self.hs_secret = handshake_secret(h, shared)
+        self.client_hs = derive_secret(h, self.hs_secret, "c hs traffic", self.transcript)
+        self.server_hs = derive_secret(h, self.hs_secret, "s hs traffic", self.transcript)
+        let _ = self.at_record_end()?
+        self.set_read(self.server_hs)
+        self.set_write(self.client_hs)
+        self.state = 1
+        return Ok(0)
+    }
+
+    fn hello_retry(var self, msg: bytes, group: int, cookie: bytes) -> Result<int, str> {
+        if self.retried { return self.fail(10, "a second HelloRetryRequest") }
+        self.retried = true
+        var g = Group.X25519
+        match group_by_code(group) {
+            Some(x) => g = x
+            None => return self.fail(47, "HelloRetryRequest asks for an unknown group " + str(group))
+        }
+        var accepted = false
+        for a in self.config.groups {
+            if a.code() == g.code() { accepted = true }
+        }
+        for s in self.shares {
+            if s.group.code() == g.code() { accepted = false }
+        }
+        if !accepted && len(cookie) == 0 {
+            return self.fail(47, "HelloRetryRequest asks for " + g.name() + ", which was not offered or was already sent")
+        }
+        if !accepted { return self.fail(47, "HelloRetryRequest asks for a group that was not offered") }
+        let h = self.hash
+        var t = message_hash(h, self.transcript)
+        t.extend(msg)
+        self.shares = [new_share(g)]
+        self.cookie = cookie
+        let hello = self.client_hello()
+        t.extend(hello)
+        self.transcript = t
+        self.put_ccs()
+        self.put_plain(22, hello, 0x0303)
+        return Ok(0)
+    }
+
+    fn encrypted_extensions(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var exts: [Ext] = []
+        match ext_block(r) {
+            Ok(x) => exts = x
+            Err(e) => return self.decode(e)
+        }
+        for e in exts {
+            if !self.sent(e.kind) || e.kind == 43 || e.kind == 51 || e.kind == 13 || e.kind == 44 {
+                return self.fail(110, "the server sent extension " + str(e.kind) + " in EncryptedExtensions")
+            }
+            var er = Reader.new(e.body)
+            if e.kind == 16 {
+                var proto = ""
+                match alpn_answer(er) {
+                    Ok(p) => proto = p
+                    Err(m) => return self.decode(m)
+                }
+                var ok = false
+                for p in self.config.alpn {
+                    if p == proto { ok = true }
+                }
+                if !ok { return self.fail(47, "the server chose an application protocol that was not offered") }
+                self.alpn = proto
+            } else if e.kind == 28 {
+                match er.int(2) {
+                    Ok(v) => {
+                        if v < 64 { return self.fail(47, "record_size_limit below 64") }
+                        self.record_limit = min(v - 1, 16384)
+                    }
+                    Err(m) => return self.decode(m)
+                }
+            }
+        }
+        self.transcript.extend(msg)
+        self.state = 2
+        return Ok(0)
+    }
+
+    fn certificate_request(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var r = rr
+        match r.vec_bytes(1) {
+            Ok(c) => self.cert_context = c
+            Err(e) => return self.decode(e)
+        }
+        match ext_block(r) {
+            Ok(_) => {}
+            Err(e) => return self.decode(e)
+        }
+        self.cert_requested = true
+        self.transcript.extend(msg)
+        return Ok(0)
+    }
+
+    fn certificate(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var raw: [bytes] = []
+        match certificate_list(r) {
+            Ok(l) => raw = l
+            Err(e) => return self.fail(50, e)
+        }
+        if len(raw) == 0 { return self.fail(50, "the server sent no certificate") }
+        var chain: [x509.Certificate] = []
+        for d in raw {
+            match x509.parse(d) {
+                Ok(c) => chain.push(c)
+                Err(e) => return self.fail(42, e)
+            }
+        }
+        if self.config.verify {
+            var at = self.config.now
+            if at == 0 { at = x509.now() }
+            match x509.verify(chain, self.config.roots, self.config.host, at) {
+                Ok(_) => {}
+                Err(e) => {
+                    var code = 42
+                    if e.find("expired").is_some() || e.find("not valid yet").is_some() { code = 45 }
+                    if e.find("trusted").is_some() { code = 48 }
+                    return self.fail(code, e)
+                }
+            }
+        }
+        self.certs = chain
+        self.transcript.extend(msg)
+        self.state = 3
+        return Ok(0)
+    }
+
+    fn certificate_verify(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var code = 0
+        var sig = b""
+        match verify_fields(r) {
+            Ok(v) => {
+                code = v.code
+                sig = v.signature
+            }
+            Err(e) => return self.decode(e)
+        }
+        var scheme = Scheme.Ed25519
+        var known = false
+        for s in self.config.schemes {
+            if s.code() == code && s.for_handshake() {
+                scheme = s
+                known = true
+            }
+        }
+        if !known { return self.fail(47, "the server signed with scheme " + str(code) + ", which was not offered") }
+        var content = bytes.zeros(64)
+        content.fill(32)
+        content.extend(b"TLS 1.3, server CertificateVerify\x00")
+        content.extend(self.hash.digest(self.transcript))
+        let ok = check_signature(scheme, self.certs[0].key, content, sig, self.config.min_rsa_bits)
+        match ok {
+            Ok(good) => {
+                if !good { return self.fail(51, "the server's CertificateVerify signature does not match") }
+            }
+            Err(e) => return self.fail(42, e)
+        }
+        self.transcript.extend(msg)
+        self.state = 4
+        return Ok(0)
+    }
+
+    fn server_finished(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        let h = self.hash
+        let want = finished(h, self.server_hs, self.transcript)
+        let got = msg.slice(4, len(msg))
+        if len(got) != len(want) || !got.ct_eq(want) { return self.fail(51, "the server's Finished does not match") }
+        self.transcript.extend(msg)
+        let master = master_secret(h, self.hs_secret)
+        self.client_ap = derive_secret(h, master, "c ap traffic", self.transcript)
+        self.server_ap = derive_secret(h, master, "s ap traffic", self.transcript)
+        let _ = self.at_record_end()?
+        self.set_read(self.server_ap)
+        if self.cert_requested {
+            var body = b""
+            put_vec(body, 1, self.cert_context)
+            put_vec(body, 3, b"")
+            let m = handshake_msg(11, body)
+            self.transcript.extend(m)
+            self.put_sealed(22, m)
+        }
+        let fin = handshake_msg(20, finished(h, self.client_hs, self.transcript))
+        self.transcript.extend(fin)
+        self.put_sealed(22, fin)
+        self.set_write(self.client_ap)
+        self.state = 5
+        return Ok(0)
+    }
+
+    fn key_update(var self, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var request = 0
+        match r.int(1) {
+            Ok(v) => request = v
+            Err(e) => return self.decode(e)
+        }
+        if !r.done() || request > 1 { return self.fail(47, "a malformed KeyUpdate") }
+        let _ = self.at_record_end()?
+        self.key_updates += 1
+        self.server_ap = expand_label(self.hash, self.server_ap, "traffic upd", b"", self.hash.size())
+        self.set_read(self.server_ap)
+        if request == 1 { self.update_write_key() }
+        return Ok(0)
+    }
+
+    fn update_write_key(var self) {
+        self.put_sealed(22, b"\x18\x00\x00\x01\x00")
+        self.client_ap = expand_label(self.hash, self.client_ap, "traffic upd", b"", self.hash.size())
+        self.set_write(self.client_ap)
+    }
+
+    # Queues application data for the server.
+    pub fn send(var self, data: bytes) -> Result<int, str> {
+        if self.error != "" { return Err(self.error) }
+        if self.state != 5 { return Err("tls: the handshake is not finished") }
+        if self.closed { return Err("tls: the connection is closed") }
+        # change keys well before AES-GCM's limit of 2^24.5 records under one key
+        if self.write_seq >= 1 << 24 { self.update_write_key() }
+        self.put_sealed(23, data)
+        return Ok(len(data))
+    }
+
+    # Queues close_notify. Nothing can be sent after it.
+    pub fn close(var self) {
+        if !self.closed && self.error == "" && self.write_on {
+            self.put_sealed(21, b"\x01\x00")
+        }
+        self.closed = true
+    }
+}
+
+fn nonce(iv: bytes, seq: int) -> bytes {
+    var n = iv.copy()
+    for i in 0..8 { n[4 + i] = n[4 + i] ^ ((seq >>> (56 - 8 * i)) & 255) }
+    return n
+}
+
+struct ServerHello {
+    version: int
+    random: bytes
+    session_id: bytes
+    suite: int
+    compression: int
+    exts: [Ext]
+}
+
+fn parse_server_hello(rr: Reader) -> Result<ServerHello, str> {
+    var r = rr
+    let version = r.int(2)?
+    let random = r.take(32)?
+    let sid = r.vec_bytes(1)?
+    let suite = r.int(2)?
+    let compression = r.int(1)?
+    let exts = read_exts(r.vec(2)?)?
+    let _ = r.finish()?
+    return Ok(ServerHello { version: version, random: random, session_id: sid, suite: suite, compression: compression,
+        exts: exts })
+}
+
+fn ext_block(rr: Reader) -> Result<[Ext], str> {
+    var r = rr
+    let exts = read_exts(r.vec(2)?)?
+    let _ = r.finish()?
+    return Ok(exts)
+}
+
+fn alpn_answer(rr: Reader) -> Result<str, str> {
+    var r = rr
+    var list = r.vec(2)?
+    let p = list.vec_bytes(1)?
+    let _ = list.finish()?
+    let _ = r.finish()?
+    match p.to_str() {
+        Some(s) => {
+            if len(s) == 0 { return Err("an empty ALPN protocol") }
+            return Ok(s)
+        }
+        None => return Err("an ALPN protocol that is not text")
+    }
+}
+
+# The certificates of a Certificate message. Per-certificate extensions are allowed only empty: none were requested.
+fn certificate_list(rr: Reader) -> Result<[bytes], str> {
+    var r = rr
+    let context = r.vec_bytes(1)?
+    if len(context) != 0 { return Err("the server's Certificate has a request context") }
+    var list = r.vec(3)?
+    let _ = r.finish()?
+    var out: [bytes] = []
+    while !list.done() {
+        let data = list.vec_bytes(3)?
+        let exts = read_exts(list.vec(2)?)?
+        if len(exts) > 0 { return Err("a certificate entry has extension " + str(exts[0].kind) + ", which was not requested") }
+        if len(data) == 0 { return Err("an empty certificate") }
+        out.push(data)
+    }
+    return Ok(out)
+}
+
+struct Signed {
+    code: int
+    signature: bytes
+}
+
+fn verify_fields(rr: Reader) -> Result<Signed, str> {
+    var r = rr
+    let code = r.int(2)?
+    let sig = r.vec_bytes(2)?
+    let _ = r.finish()?
+    return Ok(Signed { code: code, signature: sig })
+}
+
+# Whether sig is scheme's signature of content by key. An error when the key does not fit the scheme.
+pub fn check_signature(scheme: Scheme, key: x509.PublicKey, content: bytes, sig: bytes, min_rsa_bits: int) -> Result<bool, str> {
+    match scheme {
+        EcdsaP256Sha256 => {
+            match key {
+                Ec(curve, point) => {
+                    if curve.size() != 32 { return Err("an ecdsa_secp256r1_sha256 signature from a key on another curve") }
+                    return Ok(crypto.ecdsa_verify(curve, point, crypto.sha256(content), sig))
+                }
+                _ => return Err("an ECDSA signature from a key that is not ECDSA")
+            }
+        }
+        EcdsaP384Sha384 => {
+            match key {
+                Ec(curve, point) => {
+                    if curve.size() != 48 { return Err("an ecdsa_secp384r1_sha384 signature from a key on another curve") }
+                    return Ok(crypto.ecdsa_verify(curve, point, crypto.sha384(content), sig))
+                }
+                _ => return Err("an ECDSA signature from a key that is not ECDSA")
+            }
+        }
+        Ed25519 => {
+            match key {
+                Ed25519(public) => return Ok(crypto.ed25519_verify(public, content, sig))
+                _ => return Err("an Ed25519 signature from a key that is not Ed25519")
+            }
+        }
+        RsaPssSha256 => return rsa_pss(crypto.Hash.Sha256, key, content, sig, min_rsa_bits)
+        RsaPssSha384 => return rsa_pss(crypto.Hash.Sha384, key, content, sig, min_rsa_bits)
+        RsaPssSha512 => return rsa_pss(crypto.Hash.Sha512, key, content, sig, min_rsa_bits)
+        _ => return Err(scheme.name() + " is not allowed in a handshake signature")
+    }
+}
+
+fn rsa_pss(h: crypto.Hash, key: x509.PublicKey, content: bytes, sig: bytes, min_bits: int) -> Result<bool, str> {
+    match key {
+        Rsa(n, e) => {
+            if crypto.bit_length(n) < min_bits { return Err("the server's RSA key is shorter than " + str(min_bits) + " bits") }
+            return Ok(crypto.rsa_pss_verify(h, n, e, content, sig))
+        }
+        _ => return Err("an RSA-PSS signature from a key that is not RSA")
+    }
+}
+
+# -- connections --------------------------------------------------------------------------------------------------
+
+pub struct Conn {
+    fd: int
+    tls: Client
+}
+
+# A TLS connection to host on port, checked against the system's trusted roots.
+pub fn connect(host: str, port: int) -> Result<Conn, str> {
+    return connect_with(host, port, config(host)?)
+}
+
+# A TLS connection to addr (a name or IP address) on port, with cfg. cfg.host is the name checked in the certificate.
+pub fn connect_with(addr: str, port: int, cfg: Config) -> Result<Conn, str> {
+    var c = client(cfg)?
+    let fd = nls_io_connect(addr, port, cfg.timeout_ms)
+    if fd < 0 { return Err("tls: " + nls_sys_error()) }
+    # The client's Finished and its first data go out as separate small writes; with Nagle's algorithm on, the second
+    # waits for the server's delayed acknowledgement (about 40 ms on Linux).
+    nls_io_nodelay(fd)
+    var conn = Conn { fd: fd, tls: c }
+    while !conn.tls.connected() {
+        match conn.flush() {
+            Ok(_) => {}
+            Err(e) => {
+                nls_io_close(fd)
+                return Err(e)
+            }
+        }
+        let got = nls_io_recv_bytes(fd)
+        if len(got) == 0 {
+            let e = nls_sys_error()
+            nls_io_close(fd)
+            if e != "" { return Err("tls: " + e) }
+            return Err("tls: the server closed the connection during the handshake")
+        }
+        let r = conn.tls.feed(got)
+        let _ = conn.flush()
+        match r {
+            Ok(_) => {}
+            Err(e) => {
+                nls_io_close(fd)
+                return Err(e)
+            }
+        }
+    }
+    let _ = conn.flush()?
+    return Ok(conn)
+}
+
+impl Conn {
+    fn flush(var self) -> Result<int, str> {
+        let o = self.tls.take_output()
+        if len(o) > 0 && nls_io_send_bytes(self.fd, o) < 0 { return Err("tls: " + nls_sys_error()) }
+        return Ok(0)
+    }
+
+    # Sends data; the number of bytes.
+    pub fn write(var self, data: bytes) -> Result<int, str> {
+        let n = self.tls.send(data)?
+        let _ = self.flush()?
+        return Ok(n)
+    }
+
+    pub fn write_str(var self, s: str) -> Result<int, str> { return self.write(bytes(s)) }
+
+    # The next data from the server, waiting for it; empty once the server has closed the connection with
+    # close_notify. A connection that ends without close_notify is an error, since the data may have been cut short.
+    pub fn read(var self) -> Result<bytes, str> {
+        while true {
+            let d = self.tls.take_data()
+            if len(d) > 0 { return Ok(d) }
+            if self.tls.peer_closed { return Ok(b"") }
+            let got = nls_io_recv_bytes(self.fd)
+            if len(got) == 0 {
+                if nls_io_state() == 2 { return Err("tls: the server closed the connection without close_notify") }
+                return Err("tls: " + nls_sys_error())
+            }
+            let r = self.tls.feed(got)
+            let _ = self.flush()
+            let _ = r?
+        }
+        return Ok(b"")
+    }
+
+    # Everything the server sends until it closes the connection.
+    pub fn read_all(var self) -> Result<bytes, str> {
+        var all = b""
+        while true {
+            let d = self.read()?
+            if len(d) == 0 { return Ok(all) }
+            all.extend(d)
+        }
+        return Ok(all)
+    }
+
+    # Sends close_notify and closes the socket.
+    pub fn close(var self) {
+        self.tls.close()
+        let _ = self.flush()
+        nls_io_close(self.fd)
+        self.fd = -1
+    }
+
+    # The key exchange, cipher suite and application protocol in use.
+    pub fn group(self) -> Group { return self.tls.group }
+    pub fn suite(self) -> Suite { return self.tls.suite }
+    pub fn alpn(self) -> str { return self.tls.alpn }
+    pub fn peer_certificates(self) -> [x509.Certificate] { return self.tls.certs }
+}
+
+# -- the server ---------------------------------------------------------------------------------------------------
+#
+#   let cfg = tls.server_config_files("cert.pem", "key.pem").unwrap()
+#   var s = tls.server(cfg)
+#   s.feed(bytes_from_client)?        # then send s.take_output() back, and read s.take_data()
+#
+# Like the client, the server has no socket: feed() takes what the client sent and take_output() gives what to send.
+# It speaks TLS 1.3 only, with the same key exchange groups (X25519MLKEM768 first, then X25519) and cipher suites,
+# and signs its handshake with an ECDSA P-256 key, the kind of key most certificate authorities issue for TLS today.
+# The server takes its first choice of group among those the client supports; a client that sent no key share for it
+# gets a HelloRetryRequest, so a client that supports X25519MLKEM768 but guessed X25519 still gets the hybrid. Session
+# resumption, 0-RTT and client certificates are not offered.
+
+pub struct ServerConfig {
+    chain: [x509.Certificate]       # the server's certificate first, then the intermediates
+    key: bytes                      # the P-256 private key, 32 bytes
+    groups: [Group]                 # key exchange groups accepted, best first
+    suites: [Suite]                 # cipher suites accepted, best first
+    alpn: [str]                     # application protocols, best first; none if empty
+}
+
+# A configuration from a PEM certificate chain (leaf first) and a PEM private key, as certificate authorities and
+# openssl write them.
+pub fn server_config(chain_pem: str, key_pem: str) -> Result<ServerConfig, str> {
+    let chain = x509.parse_pem(chain_pem)?
+    if len(chain) == 0 { return Err("tls: the certificate file has no CERTIFICATE block") }
+    let key = p256_private_key(key_pem)?
+    match chain[0].key {
+        Ec(curve, point) => {
+            if curve.size() != 32 { return Err("tls: the certificate's key is not on P-256") }
+            if crypto.ecdsa_public(crypto.Curve.P256, key)? != point {
+                return Err("tls: the private key does not belong to the certificate")
+            }
+        }
+        _ => return Err("tls: the certificate's key is not an ECDSA P-256 key; only those are supported for servers")
+    }
+    return Ok(ServerConfig { chain: chain, key: key, groups: all_groups(), suites: default_suites(),
+                             alpn: ["http/1.1"] })
+}
+
+# The same, reading the two files.
+pub fn server_config_files(chain_path: str, key_path: str) -> Result<ServerConfig, str> {
+    let chain = read_text(chain_path)?
+    let key = read_text(key_path)?
+    return server_config(chain, key)
+}
+
+fn read_text(path: str) -> Result<str, str> {
+    let s = nls_fs_read(path)
+    let e = nls_sys_error()
+    if e != "" { return Err("tls: " + e) }
+    return Ok(s)
+}
+
+# The 32-byte private key from PEM text: an "EC PRIVATE KEY" block (SEC 1) or an unencrypted "PRIVATE KEY" block
+# (PKCS #8), on P-256.
+pub fn p256_private_key(pem: str) -> Result<bytes, str> {
+    let sec1 = x509.pem_blocks(pem, "EC PRIVATE KEY")?
+    if len(sec1) > 0 { return ec_private_key(sec1[0], true) }
+    let p8 = x509.pem_blocks(pem, "PRIVATE KEY")?
+    if len(p8) > 0 {
+        var r = der.Reader.new(p8[0])
+        var seq = r.sequence()?.reader()
+        let _ = r.finish()?
+        if seq.integer()?.small_int()? != 0 { return Err("tls: an unknown PKCS #8 version") }
+        var alg = seq.sequence()?.reader()
+        if alg.oid()? != "1.2.840.10045.2.1" { return Err("tls: the private key is not an ECDSA key; only ECDSA P-256 keys are supported for servers") }
+        if alg.oid()? != "1.2.840.10045.3.1.7" { return Err("tls: the private key is not on P-256") }
+        let inner = seq.octet_string()?.content()
+        return ec_private_key(inner, false)
+    }
+    if len(x509.pem_blocks(pem, "ENCRYPTED PRIVATE KEY")?) > 0 {
+        return Err("tls: the private key is encrypted; give it without a password (openssl pkey -in KEY -out PLAIN)")
+    }
+    return Err("tls: no EC PRIVATE KEY or PRIVATE KEY block in the key file")
+}
+
+fn ec_private_key(data: bytes, curve_needed: bool) -> Result<bytes, str> {
+    var r = der.Reader.new(data)
+    var seq = r.sequence()?.reader()
+    if seq.integer()?.small_int()? != 1 { return Err("tls: an unknown EC private key version") }
+    let k = seq.octet_string()?.content()
+    if len(k) != 32 { return Err("tls: the private key is not a P-256 key") }
+    var named = false
+    while !seq.done() {
+        let e = seq.next()?
+        if e.tag == der.context(0) {
+            var p = e.reader()
+            if p.oid()? != "1.2.840.10045.3.1.7" { return Err("tls: the private key is not on P-256") }
+            named = true
+        }
+    }
+    if curve_needed && !named { return Err("tls: the private key does not name its curve") }
+    return Ok(k)
+}
+
+# Server handshake states.
+fn wait_client_hello() -> int { return 0 }
+fn wait_client_finished() -> int { return 4 }
+
+pub struct Server {
+    config: ServerConfig
+    state: int
+    retried: bool
+    retry_group: int
+    session_id: bytes
+    transcript: bytes
+    suite: Suite
+    group: Group
+    hash: crypto.Hash
+    hs_secret: bytes
+    client_hs: bytes
+    server_hs: bytes
+    client_ap: bytes
+    server_ap: bytes
+    read_on: bool
+    read_aead: crypto.Aead
+    read_key: bytes
+    read_iv: bytes
+    read_seq: int
+    write_on: bool
+    write_aead: crypto.Aead
+    write_key: bytes
+    write_iv: bytes
+    write_seq: int
+    inbuf: bytes
+    hsbuf: bytes
+    out: bytes
+    data: bytes
+    host: str                       # the name the client asked for (server_name), or ""
+    alpn: str                       # the protocol chosen, or ""
+    peer_closed: bool
+    closed: bool
+    error: str
+}
+
+pub fn server(cfg: ServerConfig) -> Server {
+    return Server {
+        config: cfg, state: 0, retried: false, retry_group: 0, session_id: b"", transcript: b"",
+        suite: Suite.Aes128GcmSha256, group: Group.X25519, hash: crypto.Hash.Sha256, hs_secret: b"", client_hs: b"",
+        server_hs: b"", client_ap: b"", server_ap: b"", read_on: false, read_aead: crypto.Aead.Aes128Gcm,
+        read_key: b"", read_iv: b"", read_seq: 0, write_on: false, write_aead: crypto.Aead.Aes128Gcm, write_key: b"",
+        write_iv: b"", write_seq: 0, inbuf: b"", hsbuf: b"", out: b"", data: b"", host: "", alpn: "",
+        peer_closed: false, closed: false, error: "" }
+}
+
+struct ClientHello {
+    random: bytes
+    session_id: bytes
+    suites: [int]
+    versions: [int]
+    groups: [int]
+    shares: [Ext]                   # key shares as (group, key)
+    schemes: [int]
+    host: str
+    alpn: [str]
+    has_shares: bool
+    has_groups: bool
+    has_schemes: bool
+}
+
+fn parse_client_hello(rr: Reader) -> Result<ClientHello, str> {
+    var r = rr
+    let _ = r.int(2)?                                       # legacy_version
+    let random = r.take(32)?
+    let sid = r.vec_bytes(1)?
+    if len(sid) > 32 { return Err("a session id over 32 bytes") }
+    var cs = r.vec(2)?
+    var suites: [int] = []
+    while !cs.done() { suites.push(cs.int(2)?) }
+    let comp = r.vec_bytes(1)?
+    if len(comp) != 1 || comp[0] != 0 { return Err("compression methods other than none") }
+    var hello = ClientHello { random: random, session_id: sid, suites: suites, versions: [], groups: [], shares: [],
+                              schemes: [], host: "", alpn: [], has_shares: false, has_groups: false,
+                              has_schemes: false }
+    if r.done() { return Ok(hello) }                        # no extensions: not TLS 1.3
+    let exts = read_exts(r.vec(2)?)?
+    let _ = r.finish()?
+    for e in exts {
+        var er = Reader.new(e.body)
+        if e.kind == 43 {
+            var l = er.vec(1)?
+            while !l.done() { hello.versions.push(l.int(2)?) }
+        } else if e.kind == 10 {
+            hello.has_groups = true
+            var l = er.vec(2)?
+            while !l.done() { hello.groups.push(l.int(2)?) }
+        } else if e.kind == 51 {
+            hello.has_shares = true
+            var l = er.vec(2)?
+            while !l.done() {
+                let g = l.int(2)?
+                let k = l.vec_bytes(2)?
+                for s in hello.shares {
+                    if s.kind == g { return Err("two key shares for one group") }
+                }
+                hello.shares.push(Ext { kind: g, body: k })
+            }
+        } else if e.kind == 13 {
+            hello.has_schemes = true
+            var l = er.vec(2)?
+            while !l.done() { hello.schemes.push(l.int(2)?) }
+        } else if e.kind == 0 {
+            var l = er.vec(2)?
+            while !l.done() {
+                let kind = l.int(1)?
+                let name = l.vec_bytes(2)?
+                if kind == 0 {
+                    match name.to_str() {
+                        Some(s) => hello.host = s.lower()
+                        None => return Err("a server name that is not text")
+                    }
+                }
+            }
+        } else if e.kind == 16 {
+            var l = er.vec(2)?
+            while !l.done() {
+                match l.vec_bytes(1)?.to_str() {
+                    Some(p) => hello.alpn.push(p)
+                    None => {}
+                }
+            }
+        }
+    }
+    return Ok(hello)
+}
+
+fn has_int(xs: [int], x: int) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    return false
+}
+
+impl Server {
+    # True once the handshake is complete.
+    pub fn connected(self) -> bool { return self.state == 5 && self.error == "" }
+
+    # The records to send to the client, and empties the queue.
+    pub fn take_output(var self) -> bytes {
+        let o = self.out
+        self.out = b""
+        return o
+    }
+
+    # The application data received so far, and empties it.
+    pub fn take_data(var self) -> bytes {
+        let d = self.data
+        self.data = b""
+        return d
+    }
+
+    fn put_plain(var self, kind: int, data: bytes) {
+        var at = 0
+        while at < len(data) || at == 0 {
+            let n = min(len(data) - at, 16384)
+            self.out.push(kind)
+            self.out.push_uint_be(2, 0x0303)
+            self.out.push_uint_be(2, n)
+            self.out.extend(data.slice(at, at + n))
+            at += n
+            if n == 0 { break }
+        }
+    }
+
+    fn put_sealed(var self, kind: int, data: bytes) {
+        var at = 0
+        while at < len(data) || at == 0 {
+            let n = min(len(data) - at, 16384)
+            var inner = data.slice(at, at + n)
+            inner.push(kind)
+            var header = b"\x17\x03\x03"
+            header.push_uint_be(2, len(inner) + 16)
+            let sealed = self.write_aead.seal(self.write_key, nonce(self.write_iv, self.write_seq), header, inner).unwrap()
+            self.out.extend(header)
+            self.out.extend(sealed)
+            self.write_seq += 1
+            at += n
+            if n == 0 { break }
+        }
+    }
+
+    fn put(var self, kind: int, data: bytes) {
+        if self.write_on { self.put_sealed(kind, data) } else { self.put_plain(kind, data) }
+    }
+
+    fn set_read(var self, secret: bytes) {
+        let a = self.suite.aead()
+        self.read_aead = a
+        self.read_key = expand_label(self.hash, secret, "key", b"", a.key_size())
+        self.read_iv = expand_label(self.hash, secret, "iv", b"", 12)
+        self.read_seq = 0
+        self.read_on = true
+    }
+
+    fn set_write(var self, secret: bytes) {
+        let a = self.suite.aead()
+        self.write_aead = a
+        self.write_key = expand_label(self.hash, secret, "key", b"", a.key_size())
+        self.write_iv = expand_label(self.hash, secret, "iv", b"", 12)
+        self.write_seq = 0
+        self.write_on = true
+    }
+
+    fn fail(var self, alert: int, msg: str) -> Result<int, str> {
+        let m = "tls: " + msg
+        if self.error == "" {
+            self.error = m
+            var a = b"\x02"
+            a.push(alert)
+            self.put(21, a)
+        }
+        return Err(m)
+    }
+
+    # Takes bytes the client sent. Complete records are processed; any reply waits in take_output() and any
+    # application data in take_data(). An error ends the connection, with an alert for the client in take_output().
+    pub fn feed(var self, received: bytes) -> Result<int, str> {
+        if self.error != "" { return Err(self.error) }
+        self.inbuf.extend(received)
+        while len(self.inbuf) >= 5 && self.error == "" {
+            let n = self.inbuf.uint_be(3, 2)
+            if n > 16384 + 256 { return self.fail(22, "a record of " + str(n) + " bytes is too long") }
+            if len(self.inbuf) < 5 + n { break }
+            let header = self.inbuf.slice(0, 5)
+            let body = self.inbuf.slice(5, 5 + n)
+            self.inbuf.remove_front(5 + n)
+            let _ = self.record(header, body)?
+        }
+        if self.error != "" { return Err(self.error) }
+        return Ok(0)
+    }
+
+    fn record(var self, header: bytes, body: bytes) -> Result<int, str> {
+        var kind = header[0]
+        if kind == 20 {
+            if self.state < 5 && len(body) == 1 && body[0] == 1 { return Ok(0) }
+            return self.fail(10, "unexpected change_cipher_spec")
+        }
+        if !self.read_on && (header[1] != 3 || header[2] > 4) { return self.fail(70, "not a TLS record") }
+        var content = body
+        if self.read_on {
+            if kind != 23 { return self.fail(10, "an unencrypted record after the handshake keys") }
+            match self.read_aead.open(self.read_key, nonce(self.read_iv, self.read_seq), header, body) {
+                Ok(p) => content = p
+                Err(_) => return self.fail(20, "a record failed its integrity check")
+            }
+            self.read_seq += 1
+            var end = len(content)
+            while end > 0 && content[end - 1] == 0 { end -= 1 }
+            if end == 0 { return self.fail(10, "an encrypted record with no content type") }
+            kind = content[end - 1]
+            content = content.slice(0, end - 1)
+            if len(content) > 16384 { return self.fail(22, "a record's plaintext is over 16384 bytes") }
+        } else if kind == 23 {
+            return self.fail(10, "application data before the handshake keys")
+        }
+        if kind == 21 { return self.alert(content) }
+        if kind == 22 {
+            if len(content) == 0 { return self.fail(10, "an empty handshake record") }
+            self.hsbuf.extend(content)
+            while len(self.hsbuf) >= 4 && self.error == "" {
+                let n = self.hsbuf.uint_be(1, 3)
+                if n > 65536 { return self.fail(50, "a handshake message of " + str(n) + " bytes") }
+                if len(self.hsbuf) < 4 + n { break }
+                let msg = self.hsbuf.slice(0, 4 + n)
+                self.hsbuf.remove_front(4 + n)
+                let _ = self.message(msg)?
+            }
+            return Ok(0)
+        }
+        if kind == 23 {
+            if self.state != 5 { return self.fail(10, "application data during the handshake") }
+            if self.peer_closed { return self.fail(10, "application data after close_notify") }
+            self.data.extend(content)
+            return Ok(0)
+        }
+        return self.fail(10, "a record of unknown type " + str(kind))
+    }
+
+    fn alert(var self, content: bytes) -> Result<int, str> {
+        if len(content) != 2 { return self.fail(50, "a malformed alert") }
+        let code = content[1]
+        if code == 0 {
+            self.peer_closed = true
+            return Ok(0)
+        }
+        if code == 90 { return Ok(0) }
+        let m = "tls: the client sent " + alert_name(code)
+        self.error = m
+        return Err(m)
+    }
+
+    fn message(var self, msg: bytes) -> Result<int, str> {
+        let kind = msg[0]
+        var r = Reader.new(msg)
+        r.pos = 4
+        if self.state == 0 && kind == 1 { return self.client_hello(msg, r) }
+        if self.state == 4 && kind == 20 { return self.client_finished(msg) }
+        if self.state == 5 && kind == 24 { return self.key_update(r) }
+        return self.fail(10, "unexpected handshake message " + str(kind))
+    }
+
+    fn client_hello(var self, msg: bytes, rr: Reader) -> Result<int, str> {
+        var hello = ClientHello { random: b"", session_id: b"", suites: [], versions: [], groups: [], shares: [],
+                                  schemes: [], host: "", alpn: [], has_shares: false, has_groups: false,
+                                  has_schemes: false }
+        match parse_client_hello(rr) {
+            Ok(h) => hello = h
+            Err(e) => return self.fail(50, e)
+        }
+        if !has_int(hello.versions, 0x0304) { return self.fail(70, "the client does not offer TLS 1.3") }
+        if !hello.has_groups || !hello.has_shares || !hello.has_schemes {
+            return self.fail(109, "the ClientHello lacks supported_groups, key_share or signature_algorithms")
+        }
+        if !has_int(hello.schemes, Scheme.EcdsaP256Sha256.code()) {
+            return self.fail(40, "the client does not accept ecdsa_secp256r1_sha256 signatures")
+        }
+        if self.retried {
+            if hello.session_id != self.session_id { return self.fail(47, "the second ClientHello changed the session id") }
+            if len(hello.shares) != 1 || hello.shares[0].kind != self.retry_group {
+                return self.fail(47, "the second ClientHello does not have the one key share asked for")
+            }
+        }
+        # the cipher suite: the server's preference
+        var suite_found = false
+        var suite = Suite.Aes128GcmSha256
+        for s in self.config.suites {
+            if !suite_found && has_int(hello.suites, s.code()) {
+                suite = s
+                suite_found = true
+            }
+        }
+        if !suite_found { return self.fail(40, "no cipher suite in common") }
+        if self.retried && suite.code() != self.suite.code() { return self.fail(47, "the cipher suites changed after HelloRetryRequest") }
+        # the group: the server's first choice among the client's. With no key share for it, the client is asked for
+        # one (HelloRetryRequest), so a client that supports X25519MLKEM768 but guessed X25519 still gets the hybrid.
+        var chosen = -1
+        for g in self.config.groups {
+            if chosen < 0 && has_int(hello.groups, g.code()) { chosen = g.code() }
+        }
+        if chosen < 0 { return self.fail(40, "no key exchange group in common") }
+        self.suite = suite
+        self.hash = suite.hash()
+        self.session_id = hello.session_id
+        var has_share = false
+        for s in hello.shares {
+            if s.kind == chosen { has_share = true }
+        }
+        if !has_share {
+            if self.retried { return self.fail(47, "no key share for the group asked for") }
+            return self.hello_retry(msg, chosen)
+        }
+        var client_share = b""
+        for s in hello.shares {
+            if s.kind == chosen { client_share = s.body }
+        }
+        var group = Group.X25519
+        match group_by_code(chosen) {
+            Some(g) => group = g
+            None => return self.fail(80, "an unknown group")
+        }
+        var shared = b""
+        var server_share = b""
+        match server_share_for(group, client_share) {
+            Ok(x) => {
+                shared = x.secret
+                server_share = x.share
+            }
+            Err(e) => return self.fail(47, e)
+        }
+        # ALPN
+        if len(hello.alpn) > 0 && len(self.config.alpn) > 0 {
+            for p in self.config.alpn {
+                if self.alpn == "" {
+                    for q in hello.alpn {
+                        if q == p { self.alpn = p }
+                    }
+                }
+            }
+            if self.alpn == "" { return self.fail(120, "no application protocol in common") }
+        }
+        self.host = hello.host
+        self.group = group
+        self.transcript.extend(msg)
+        # ServerHello
+        var b = bytes.with_capacity(1300)
+        b.push_uint_be(2, 0x0303)
+        b.extend(crypto.random_bytes(32))
+        put_vec(b, 1, hello.session_id)
+        b.push_uint_be(2, suite.code())
+        b.push(0)
+        var ext = b""
+        put_ext(ext, 43, b"\x03\x04")
+        var ks = b""
+        ks.push_uint_be(2, chosen)
+        put_vec(ks, 2, server_share)
+        put_ext(ext, 51, ks)
+        put_vec(b, 2, ext)
+        let sh = handshake_msg(2, b)
+        self.transcript.extend(sh)
+        self.put_plain(22, sh)
+        if len(hello.session_id) > 0 && !self.retried { self.out.extend(b"\x14\x03\x03\x00\x01\x01") }
+        let h = self.hash
+        self.hs_secret = handshake_secret(h, shared)
+        self.client_hs = derive_secret(h, self.hs_secret, "c hs traffic", self.transcript)
+        self.server_hs = derive_secret(h, self.hs_secret, "s hs traffic", self.transcript)
+        if len(self.hsbuf) > 0 { return self.fail(10, "handshake data after the ClientHello in the same record") }
+        self.set_read(self.client_hs)
+        self.set_write(self.server_hs)
+        # EncryptedExtensions
+        var ee = b""
+        if hello.host != "" { put_ext(ee, 0, b"") }
+        if self.alpn != "" {
+            var protos = b""
+            put_vec(protos, 1, bytes(self.alpn))
+            var al = b""
+            put_vec(al, 2, protos)
+            put_ext(ee, 16, al)
+        }
+        var eeb = b""
+        put_vec(eeb, 2, ee)
+        self.send_handshake(handshake_msg(8, eeb))
+        # Certificate
+        var list = b""
+        for c in self.config.chain {
+            put_vec(list, 3, c.raw)
+            list.push_uint_be(2, 0)
+        }
+        var cb = b""
+        cb.push(0)
+        put_vec(cb, 3, list)
+        self.send_handshake(handshake_msg(11, cb))
+        # CertificateVerify
+        var content = bytes.zeros(64)
+        content.fill(32)
+        content.extend(b"TLS 1.3, server CertificateVerify\x00")
+        content.extend(h.digest(self.transcript))
+        var sig = b""
+        match crypto.ecdsa_sign(crypto.Curve.P256, self.config.key, crypto.sha256(content)) {
+            Ok(s) => sig = s
+            Err(e) => return self.fail(80, e)
+        }
+        var vb = b""
+        vb.push_uint_be(2, Scheme.EcdsaP256Sha256.code())
+        put_vec(vb, 2, sig)
+        self.send_handshake(handshake_msg(15, vb))
+        # Finished, then the application keys for sending
+        self.send_handshake(handshake_msg(20, finished(h, self.server_hs, self.transcript)))
+        let master = master_secret(h, self.hs_secret)
+        self.client_ap = derive_secret(h, master, "c ap traffic", self.transcript)
+        self.server_ap = derive_secret(h, master, "s ap traffic", self.transcript)
+        self.set_write(self.server_ap)
+        self.state = 4
+        return Ok(0)
+    }
+
+    fn send_handshake(var self, m: bytes) {
+        self.transcript.extend(m)
+        self.put_sealed(22, m)
+    }
+
+    fn hello_retry(var self, msg: bytes, group: int) -> Result<int, str> {
+        let h = self.hash
+        var t = message_hash(h, msg)
+        var b = bytes.with_capacity(128)
+        b.push_uint_be(2, 0x0303)
+        b.extend(retry_random())
+        put_vec(b, 1, self.session_id)
+        b.push_uint_be(2, self.suite.code())
+        b.push(0)
+        var ext = b""
+        put_ext(ext, 43, b"\x03\x04")
+        var ks = b""
+        ks.push_uint_be(2, group)
+        put_ext(ext, 51, ks)
+        put_vec(b, 2, ext)
+        let hrr = handshake_msg(2, b)
+        t.extend(hrr)
+        self.transcript = t
+        self.put_plain(22, hrr)
+        if len(self.session_id) > 0 { self.out.extend(b"\x14\x03\x03\x00\x01\x01") }
+        self.retried = true
+        self.retry_group = group
+        if len(self.hsbuf) > 0 { return self.fail(10, "handshake data after the ClientHello in the same record") }
+        return Ok(0)
+    }
+
+    fn client_finished(var self, msg: bytes) -> Result<int, str> {
+        let h = self.hash
+        let want = finished(h, self.client_hs, self.transcript)
+        let got = msg.slice(4, len(msg))
+        if len(got) != len(want) || !got.ct_eq(want) { return self.fail(51, "the client's Finished does not match") }
+        self.transcript.extend(msg)
+        if len(self.hsbuf) > 0 { return self.fail(10, "handshake data after Finished in the same record") }
+        self.set_read(self.client_ap)
+        self.state = 5
+        return Ok(0)
+    }
+
+    fn key_update(var self, rr: Reader) -> Result<int, str> {
+        var r = rr
+        var request = 0
+        match r.int(1) {
+            Ok(v) => request = v
+            Err(e) => return self.fail(50, e)
+        }
+        if !r.done() || request > 1 { return self.fail(47, "a malformed KeyUpdate") }
+        if len(self.hsbuf) > 0 { return self.fail(10, "handshake data after a key change in the same record") }
+        self.client_ap = expand_label(self.hash, self.client_ap, "traffic upd", b"", self.hash.size())
+        self.set_read(self.client_ap)
+        if request == 1 { self.update_write_key() }
+        return Ok(0)
+    }
+
+    fn update_write_key(var self) {
+        self.put_sealed(22, b"\x18\x00\x00\x01\x00")
+        self.server_ap = expand_label(self.hash, self.server_ap, "traffic upd", b"", self.hash.size())
+        self.set_write(self.server_ap)
+    }
+
+    # Queues application data for the client.
+    pub fn send(var self, data: bytes) -> Result<int, str> {
+        if self.error != "" { return Err(self.error) }
+        if self.state != 5 { return Err("tls: the handshake is not finished") }
+        if self.closed { return Err("tls: the connection is closed") }
+        if self.write_seq >= 1 << 24 { self.update_write_key() }
+        self.put_sealed(23, data)
+        return Ok(len(data))
+    }
+
+    # Queues close_notify. Nothing can be sent after it.
+    pub fn close(var self) {
+        if !self.closed && self.error == "" && self.write_on { self.put_sealed(21, b"\x01\x00") }
+        self.closed = true
+    }
+
+    # The key exchange and cipher suite in use.
+    pub fn key_group(self) -> Group { return self.group }
+    pub fn cipher(self) -> Suite { return self.suite }
+}
+
+struct ServerShare {
+    share: bytes
+    secret: bytes
+}
+
+# The server's key share for the client's, and the shared secret. For X25519MLKEM768 the client sends its ML-KEM
+# encapsulation key (1184 bytes) then its X25519 key (32); the server answers with the ciphertext (1088) then its
+# X25519 key, and the secret is the ML-KEM secret then the X25519 secret.
+fn server_share_for(g: Group, client: bytes) -> Result<ServerShare, str> {
+    let x_private = crypto.x25519_private()
+    match g {
+        X25519 => {
+            if len(client) != 32 { return Err("the client's x25519 key share is " + str(len(client)) + " bytes") }
+            let secret = crypto.x25519(x_private, client)?
+            return Ok(ServerShare { share: crypto.x25519_public(x_private)?, secret: secret })
+        }
+        Secp256r1 => {
+            if len(client) != 65 { return Err("the client's secp256r1 key share is " + str(len(client)) + " bytes") }
+            let d = crypto.p256_private()
+            let secret = crypto.p256_ecdh(d, client)?
+            return Ok(ServerShare { share: crypto.ecdsa_public(crypto.Curve.P256, d)?, secret: secret })
+        }
+        X25519MlKem768 => {
+            if len(client) != 1216 {
+                return Err("the client's X25519MLKEM768 key share is " + str(len(client)) + " bytes, not 1216")
+            }
+            let ek = client.slice(0, 1184)
+            if !crypto.mlkem768_encaps_key_ok(ek) { return Err("the client's ML-KEM key is not valid") }
+            let sent = crypto.mlkem768_encaps(ek)?
+            var share = sent.ciphertext.copy()
+            share.extend(crypto.x25519_public(x_private)?)
+            var secret = sent.shared.copy()
+            secret.extend(crypto.x25519(x_private, client.slice(1184, 1216))?)
+            return Ok(ServerShare { share: share, secret: secret })
+        }
+    }
+}

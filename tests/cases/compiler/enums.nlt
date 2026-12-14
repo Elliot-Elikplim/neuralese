@@ -1,0 +1,189 @@
+# Moved from tests/compiler/test_enums.py. Format: tests/runner/README.md.
+=== test_enum_tree_and_recursive_match
+--- src
+
+enum Expr {
+    Num(float)
+    Add([Expr])
+    Mul([Expr])
+    Var(str)
+}
+fn eval(e: Expr, env: {str: float}) -> float {
+    match e {
+        Num(v) => return v
+        Var(n) => return env.get(n, 0.0)
+        Add(xs) => {
+            var s = 0.0
+            for x in xs { s += eval(x, env) }
+            return s
+        }
+        Mul(xs) => {
+            var p = 1.0
+            for x in xs { p *= eval(x, env) }
+            return p
+        }
+    }
+}
+
+fn main() {
+let e = Expr.Add([Expr.Num(2.0), Expr.Mul([Expr.Var("x"), Expr.Num(10.0)]), Expr.Var("y")])
+print(e)
+print(eval(e, {"x": 4.5}))
+}
+--- out
+Expr.Add([Expr.Num(2.0), Expr.Mul([Expr.Var("x"), Expr.Num(10.0)]), Expr.Var("y")])
+47.0
+=== test_match_arms_break_continue_and_payload_structs
+--- src
+struct Point { x: float, y: float }
+enum Token { Word(str)  Pt(Point)  End }
+struct Holder { t: Token }
+fn main() {
+
+var toks = [Token.Word("a"), Token.Pt(Point { x: 1.0, y: 2.0 }), Token.Word("b"), Token.End, Token.Word("never")]
+var words = 0
+for t in toks {
+    match t {
+        Word(w) => {
+            if w == "b" { continue }
+            words += 1
+        }
+        Pt(p) => print("point", p.x + p.y)
+        End => break
+    }
+}
+print("words", words)
+let h = Holder { t: Token.Word("x") }
+print(h, Token.End)
+}
+--- out
+point 3.0
+words 1
+Holder { t: Token.Word("x") } Token.End
+=== test_match_on_literals
+--- src
+
+fn main() {
+
+for n in [200, 404, 7] {
+    match n {
+        200 => print("ok")
+        404 => print("not found")
+        _ => print("other", n)
+    }
+}
+for s in ["a", "zz"] {
+    match s {
+        "a" => print("A")
+        _ => print("?")
+    }
+}
+match 3 > 2 {
+    true => print("yes")
+    false => print("no")
+}
+}
+--- out
+ok
+not found
+other 7
+A
+?
+yes
+=== test_enum_values_are_copied_with_their_payloads
+--- src
+enum Box { Items([int])  Empty }
+fn main() {
+var a = Box.Items([1, 2])
+let b = a
+a = Box.Empty
+print(a, b)
+}
+--- out
+Box.Empty Box.Items([1, 2])
+=== test_methods_static_self_and_var_self
+--- src
+
+struct Account {
+    owner: str
+    balance: int
+    history: [int]
+}
+impl Account {
+    fn open(owner: str) -> Account {
+        return Account { owner: owner, balance: 0, history: [] }
+    }
+    fn deposit(var self, amount: int) {
+        self.balance += amount
+        self.history.push(amount)
+    }
+    fn describe(self) -> str {
+        return self.owner + ": " + str(self.balance)
+    }
+}
+
+fn main() {
+var a = Account.open("Ama")
+a.deposit(50)
+a.deposit(25)
+print(a.describe(), a.history)
+var all = [Account.open("Kofi")]
+all[0].deposit(7)
+let copy = all[0]
+all[0].deposit(1)
+print(all[0].balance, copy.balance)
+}
+--- out
+Ama: 75 [50, 25]
+8 7
+=== test_methods_on_enums
+--- src
+
+enum Shape { Circle(float)  Rect(float, float)  Empty }
+impl Shape {
+    fn area(self) -> float {
+        match self {
+            Circle(r) => return 3.0 * r * r
+            Rect(w, h) => return w * h
+            Empty => return 0.0
+        }
+    }
+}
+fn main() {
+for s in [Shape.Circle(1.0), Shape.Rect(2.0, 3.5), Shape.Empty] { print(s.area()) }
+}
+--- out
+3.0
+7.0
+0.0
+=== test_match_on_temporary_released_on_early_exit
+--- src
+fn mk(n: int) -> Option<{str: int}> {
+    var m: {str: int} = {}
+    m["k" + str(n)] = n
+    return Some(m)
+}
+fn first_big(limit: int) -> int {
+    for i in 0..10 {
+        match mk(i) {
+            Some(m) => {
+                if i == 1 { continue }
+                for k in m { if m[k] > limit { return m[k] } }
+                if i == 8 { break }
+            }
+            None => return -1
+        }
+    }
+    return 0
+}
+fn size() -> int {
+    match mk(3) {
+        Some(m) => return m.len()
+        None => return 0
+    }
+}
+fn main() {
+    print(first_big(4), first_big(20), size())
+}
+--- out
+5 0 1

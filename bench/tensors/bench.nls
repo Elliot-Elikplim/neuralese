@@ -1,0 +1,57 @@
+# Tensor benchmark: the same operations as bench.py (NumPy) on the same sizes. Arguments: the operation, its size,
+# and how many timed runs. Prints the time of each run in milliseconds, after one run that is not counted.
+import std.os
+
+fn once(op: str, n: int, a: Tensor<f32>, b: Tensor<f32>, c: Tensor<f64>, d: Tensor<f64>, i: Tensor<i64>) -> float {
+    match op {
+        "matmul_f32" => return (a @ b).at(0, 0)
+        "matmul_f64" => return (c @ d).at(0, 0)
+        "matmul_i64" => return float((i @ i).at(0, 0))
+        "batched_f32" => return (a.reshape([64, 128, 128]) @ b.reshape([64, 128, 128])).at(0, 0, 0)
+        "add_f32" => return (a + b).at(0)
+        "mul_add_f32" => return (a * 2.0 + b).at(0)
+        "exp_f32" => return a.exp().at(0)
+        "sum_f32" => return a.sum()
+        "sum_axis_f32" => return a.reshape([n / 1000, 1000]).sum(1).at(0)
+        "transpose_copy_f32" => return a.reshape([4000, n / 4000]).t().contiguous().at(0, 0)
+        _ => return 0.0
+    }
+}
+
+fn main() {
+    let args = os.args()
+    let op = args[1]
+    let n = int(args[2])
+    let runs = int(args[3])
+    let mat = op.starts_with("matmul")
+    var shape = [n]
+    if mat {
+        shape = [n, n]
+    } else if op == "batched_f32" {
+        shape = [64 * 128, 128]
+    }
+    var a: Tensor<f32> = Tensor.zeros([1])
+    var b: Tensor<f32> = Tensor.zeros([1])
+    var c: Tensor<f64> = Tensor.zeros([1])
+    var d: Tensor<f64> = Tensor.zeros([1])
+    var i: Tensor<i64> = Tensor.zeros([1, 1])
+    if op == "matmul_f64" {
+        c = Tensor.randn(shape, 1)
+        d = Tensor.randn(shape, 2)
+    } else if op == "matmul_i64" {
+        i = (Tensor.randn(shape, 3) * 100.0).i64()
+    } else {
+        a = Tensor.randn(shape, 1)
+        b = Tensor.randn(shape, 2)
+    }
+    var check = once(op, n, a, b, c, d, i)
+    var out = ""
+    for r in 0..runs {
+        let t0 = os.clock_ns()
+        check += once(op, n, a, b, c, d, i)
+        let t1 = os.clock_ns()
+        out = out + str(float(t1 - t0) / 1000000.0) + " "
+    }
+    print(out)
+    print(check)
+}

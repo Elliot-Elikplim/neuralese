@@ -1,0 +1,111 @@
+# Moved from tests/compiler/test_str_append.py. Format: tests/runner/README.md.
+=== test_shared_strings_keep_their_value
+--- src
+
+fn main() {
+
+    var a = "x"
+    var b = a
+    b += "y"
+    b += "z"
+    print(a, b)
+    var l: [str] = []
+    var s = "start"
+    for i in 0..3 {
+        s += str(i)
+        l.push(s)
+    }
+    s += "!"
+    print(l, s)
+    var lit = ""
+    for i in 0..3 { lit += "ab" }
+    print(lit, "")
+    var c = lit
+    lit = lit + "c" + "d"
+    print(c, lit)
+    
+}
+--- out
+x xyz
+["start0", "start01", "start012"] start012!
+ababab 
+ababab abababcd
+=== test_fields_elements_map_values_and_self_append
+--- src
+struct P { name: str, n: int }
+fn main() {
+
+    var p = P { name: "n", n: 1 }
+    for i in 0..4 { p.name += str(i) }
+    var l = ["a", "b"]
+    for i in 0..3 { l[1] += "+" }
+    var m: {str: str} = {}
+    m["k"] = "v"
+    m["k"] += "w"
+    m["k"] += m["k"]
+    print(p.name, l, m["k"])
+    var s = "ab"
+    s += s
+    s = s + s + "."
+    print(s)
+    
+}
+--- out
+n0123 ["a", "b+++"] vwvw
+abababab.
+=== test_a_changed_string_hashes_again
+--- src
+
+fn main() {
+
+    var s = "ab"
+    if true {
+        var m: {str: int} = {}
+        m[s] = 1
+        print(m.has("ab"))
+    }
+    s += "c"
+    var m2: {str: int} = {}
+    m2[s] = 5
+    print(m2.has("abc"), m2.has("ab"), m2["abc"])
+    
+}
+--- out
+true
+true false 5
+=== test_both_forms_compile_to_appends
+--- file a.nls
+
+fn main() {
+var s = ""
+for i in 0..3 { s += "a" + str(i) }
+var u = ""
+for i in 0..3 { u = u + "b" }
+print(s, u)
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let c = c_of("a.nls")
+    print("at least 3 appends:", count(c, "nls_str_append(") >= 3)
+    print("concat in main:", after(c, "int main(").contains("nls_str_concat("))
+}
+--- out
+at least 3 appends: true
+concat in main: false

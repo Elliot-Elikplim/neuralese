@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neuralese"
+dynamic = ["version"]
+description = "A compiled, statically typed programming language with a native code compiler"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+authors = [{ name = "Elliot Elikplim" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+    "Operating System :: POSIX :: Linux",
+]
+
+[project.optional-dependencies]
+kernels = ["numpy>=1.26"]
+dev = ["cryptography>=42", "ml_dtypes>=0.5", "numpy>=1.26", "pytest>=8", "pytest-rerunfailures>=14", "pytest-xdist>=3.5", "ruff>=0.6"]
+
+[project.scripts]
+neuralese = "neuralese.cli:main"
+
+[project.urls]
+Repository = "https://github.com/Elliot-Elikplim/neuralese"
+Issues = "https://github.com/Elliot-Elikplim/neuralese/issues"
+
+[tool.hatch.version]
+path = "src/neuralese/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/neuralese"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"lib/std" = "neuralese/lib/std"
+"compiler" = "neuralese/selfhost"
+"bootstrap" = "neuralese/bootstrap"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# E501: the formatter wraps code; long string literals of generated C are left whole.
+ignore = ["E501", "E731", "E741", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["neuralese", "support"]
+
+[tool.ruff.lint.per-file-ignores]
+# The timing lambdas are called inside the loop iteration that defines them.
+"bench/kernels/bench.py" = ["B023"]

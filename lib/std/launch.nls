@@ -1,0 +1,132 @@
+# std.launch: start one process per rank on this machine, in place of torchrun (docs/decisions/0013-collectives.md).
+#   import std.launch
+#   let code = launch.run(4, ["./train", "--steps", "100"])
+#
+# Each process gets NLS_RANK (0..n-1), NLS_WORLD (n), NLS_LOCAL_RANK (the same as NLS_RANK; on a GPU machine rank r
+# uses cuda:r) and NLS_DIST_ID (one name for this launch, so that two launches on one machine stay apart), which is
+# what std.dist.init() reads. Standard output and standard error are this program's.
+#
+# When a rank ends with a nonzero code, the others are sent SIGTERM and, 2 seconds later, SIGKILL; run returns the
+# first nonzero code (or 0). Shared-memory files a killed rank leaves in /dev/shm are removed at the end.
+# `nlsc launch N FILE [ARGS...]` and `neuralese launch -n N FILE [ARGS...]` build FILE and call run.
+#
+# On several machines, run_nodes starts this machine's n ranks of a group of nodes * n: on node k (0 to nodes - 1)
+# they are ranks k * n to k * n + n - 1, with NLS_LOCAL_RANK 0 to n - 1, and NLS_DIST_ADDR (rank 0's host:port, the
+# same on every node) makes std.dist talk over TCP. Start it on every node; node 0's first rank listens at addr.
+# `nlsc launch N --nodes M --node K --addr HOST:PORT FILE [ARGS...]` calls it.
+
+import std.os
+import std.fs
+import std.io
+
+fn say(msg: str) {
+    match io.stderr().write_line("launch: " + msg) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+# The name std.dist uses for its shared-memory files: letters, digits and - only.
+pub fn new_id() -> str {
+    return "r" + str(os.pid()) + "-" + str(os.time_ms())
+}
+
+fn sweep(id: str) {
+    if !fs.is_dir("/dev/shm") { return }
+    match fs.list("/dev/shm") {
+        Err(_) => {}
+        Ok(names) => {
+            let mine = "nls-dist-" + id
+            for name in names {
+                if name == mine || name.starts_with(mine + "-") {
+                    let _ = fs.remove("/dev/shm/" + name)
+                }
+            }
+        }
+    }
+}
+
+# Run argv as n ranks and wait for all of them; returns 0, or the exit code of the first rank that failed.
+pub fn run(n: int, argv: [str]) -> int {
+    return run_nodes(n, 1, 0, "", argv)
+}
+
+# This machine's n ranks of a group on `nodes` machines (see above); addr "" keeps a group of one machine on shared
+# memory.
+pub fn run_nodes(n: int, nodes: int, node: int, addr: str, argv: [str]) -> int {
+    if n < 1 || n > 1024 {
+        say("the number of ranks must be from 1 to 1024, not " + str(n))
+        return 2
+    }
+    if nodes < 1 || node < 0 || node >= nodes {
+        say("--node must be from 0 to " + str(nodes - 1) + ", not " + str(node))
+        return 2
+    }
+    if nodes > 1 && addr == "" {
+        say("a group on " + str(nodes) + " machines needs --addr, rank 0's host:port")
+        return 2
+    }
+    if argv.len() == 0 {
+        say("no program to run")
+        return 2
+    }
+    let id = new_id()
+    var pids: [int] = []
+    var alive = 0
+    var failed = 0
+    var kill_at = -1
+    for r in 0..n {
+        var env = ["NLS_RANK=" + str(node * n + r), "NLS_WORLD=" + str(nodes * n), "NLS_LOCAL_RANK=" + str(r)]
+        if addr == "" { env.push("NLS_DIST_ID=" + id) } else { env.push("NLS_DIST_ADDR=" + addr) }
+        match os.spawn(argv, env) {
+            Ok(pid) => {
+                pids.push(pid)
+                alive = alive + 1
+            }
+            Err(e) => {
+                say("cannot start rank " + str(r) + ": " + e)
+                failed = 1
+                break
+            }
+        }
+    }
+    if failed != 0 {
+        for pid in pids { let _ = os.kill(pid, 15) }
+        kill_at = os.time_ms() + 2000
+    }
+    while alive > 0 {
+        if kill_at >= 0 && os.time_ms() >= kill_at {
+            for pid in pids {
+                if pid > 0 { let _ = os.kill(pid, 9) }
+            }
+            kill_at = -1
+        }
+        match os.wait_any(100) {
+            None => {}
+            Some(x) => {
+                var rank = -1
+                for i in 0..pids.len() {
+                    if pids[i] == x.pid { rank = i }
+                }
+                if rank >= 0 {
+                    pids[rank] = 0
+                    alive = alive - 1
+                    if x.code != 0 && failed == 0 {
+                        failed = x.code
+                        if alive > 0 {
+                            say("rank " + str(node * n + rank) + " ended with code " + str(x.code) + "; stopping the other ranks")
+                            for pid in pids {
+                                if pid > 0 { let _ = os.kill(pid, 15) }
+                            }
+                            kill_at = os.time_ms() + 2000
+                        } else {
+                            say("rank " + str(node * n + rank) + " ended with code " + str(x.code))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sweep(id)
+    return failed
+}

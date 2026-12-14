@@ -1,0 +1,1272 @@
+# The C back end of the tensor kernel language: an NLZ version 0 program (klang.nls) to one C file with no
+# dependencies beyond libm, exporting `int nls_main(const float *in0, ..., float *out0, ...)`, the same with the
+# arguments as two arrays (`int nls_main_v(float *const *in, float *const *out)`, which std.kernels calls) and
+# `const char *nls_meta(void)`, the inputs' and outputs' names and shapes as JSON (the meta that compile returns).
+#
+# Passes:
+#   1. inline every word and give every write its own buffer (SSA), so nothing is overwritten while it may be read;
+#   2. infer every shape statically from the input shapes (NumPy broadcasting rules, the same as the NLZ reference),
+#      and work out each `grad` into base operations as it is met (kgrad.nls);
+#   3. fuse chains of elementwise operations into one loop: `exp(x - m) / s` is one pass over memory, not three, and
+#      the intermediate tensors are never stored;
+#   4. emit C: static buffers, plain loops; matrix products of 2*M*N*K >= 2^21 go to nls_sgemm (runtime/nls_gemm.c).
+#
+# Return codes of nls_main: 0 ok, -1 negative loop count, -2 gather index out of range, -3 out of memory, -4 a
+# collective failed, -5 an all_to_all axis that does not divide by the number of ranks.
+
+import std.json
+import std.strings
+import std.fs
+import std.path
+import source
+import cgen
+import kgrad
+
+fn gemm_min_flops() -> int { return 2097152 }
+
+fn repr(s: str) -> str { return source.py_repr(s) }
+
+# A buffer: kind is buf, input or loopi (a loop's counter); name is the source name, for comments.
+pub struct V { shape: [int], kind: str, name: str }
+
+# An argument: a buffer by id (v1, v2, ... in C) or a number.
+pub enum A {
+    AV(int)
+    AN(float)
+}
+
+# A statement. An operation's axis is resolved (sum, maxr, scan, gather) and its perm too (transpose).
+pub enum St {
+    SOp(int, str, [A], int, bool, [int])        # dst, op, args, axis, keep, perm
+    SCopy(int, int)                             # dst, src
+    SLoop(A, int, [int], [int], [St])           # count, counter, carried buffers, their final values, body
+}
+
+fn is_unary(op: str) -> bool {
+    if op == "bf16" || op == "grad_bf16" || op == "grad_fp8_e5m2" { return true }
+    return op == "neg" || op == "exp" || op == "log" || op == "tanh" || op == "sin" || op == "cos" || op == "relu" || op == "sqrt" || op == "recip"
+}
+
+fn is_binary(op: str) -> bool {
+    return op == "add" || op == "sub" || op == "mul" || op == "div" || op == "max" || op == "min" || op == "gt"
+}
+
+fn is_elementwise(op: str) -> bool { return is_unary(op) || is_binary(op) || op == "where" }
+
+# Collectives across the ranks of a group (docs/decisions/0013-collectives.md): the same shape out as in.
+# Per-tensor scaled FP8 rounding (one scale for the whole tensor, so not elementwise).
+fn is_fp8(op: str) -> bool { return op == "fp8_e4m3" || op == "fp8_e5m2" }
+
+fn is_collective(op: str) -> bool { return op == "all_to_all" || op == "all_reduce_sum" || op == "sum_values" }
+
+# -- shapes -----------------------------------------------------------------------------------------------------
+
+pub fn prod(xs: [int]) -> int {
+    var p = 1
+    for x in xs { p = p * x }
+    return p
+}
+
+pub fn same(a: [int], b: [int]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn part(xs: [int], a: int, z: int) -> [int] {
+    var out: [int] = []
+    for i in a..z { out.push(xs[i]) }
+    return out
+}
+
+fn ints(xs: [int]) -> [str] {
+    var out: [str] = []
+    for x in xs { out.push(str(x)) }
+    return out
+}
+
+# A shape as Python writes a list, [3, 4], and as a tuple, (3, 4) or (4,).
+fn show_list(xs: [int]) -> str { return "[" + strings.join(ints(xs), ", ") + "]" }
+
+pub fn show_tuple(xs: [int]) -> str {
+    if xs.len() == 1 { return "(" + str(xs[0]) + ",)" }
+    return "(" + strings.join(ints(xs), ", ") + ")"
+}
+
+fn broadcast(shapes: [[int]]) -> Result<[int], str> {
+    var n = 0
+    for s in shapes { if s.len() > n { n = s.len() } }
+    var out: [int] = []
+    for i in 0..n {
+        var dim = 1
+        for s in shapes {
+            let k = s.len() - n + i
+            if k >= 0 && s[k] != 1 {
+                if dim != 1 && dim != s[k] {
+                    var shown: [str] = []
+                    for t in shapes { shown.push(show_tuple(t)) }
+                    return Err("shapes " + strings.join(shown, ", ") + " do not broadcast")
+                }
+                dim = s[k]
+            }
+        }
+        out.push(dim)
+    }
+    return Ok(out)
+}
+
+fn axis_of(axis: int, nd: int) -> Result<int, str> {
+    var a = axis
+    if axis < 0 { a = axis + nd }
+    if a < 0 || a >= nd { return Err("axis " + str(axis) + " out of range for " + str(nd) + " axes") }
+    return Ok(a)
+}
+
+# -- reading the program's JSON ---------------------------------------------------------------------------------
+
+fn num_of(v: json.Json) -> Option<float> {
+    match v {
+        Int(n) => return Some(float(n))
+        Float(f) => return Some(f)
+        _ => return None
+    }
+}
+
+pub fn int_attr(attrs: {str: json.Json}, key: str, dflt: int) -> int {
+    if !attrs.has(key) { return dflt }
+    match num_of(attrs[key]) {
+        Some(f) => return int(f)
+        None => return dflt
+    }
+}
+
+pub fn bool_attr(attrs: {str: json.Json}, key: str) -> bool {
+    if !attrs.has(key) { return false }
+    match attrs[key] {
+        Bool(b) => return b
+        Int(n) => return n != 0
+        _ => return false
+    }
+}
+
+pub fn ints_of(v: json.Json) -> [int] {
+    var out: [int] = []
+    match v {
+        Arr(xs) => {
+            for x in xs {
+                match num_of(x) {
+                    Some(f) => out.push(int(f))
+                    None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+pub fn strs_of(v: json.Json) -> [str] {
+    var out: [str] = []
+    match v {
+        Arr(xs) => {
+            for x in xs {
+                match x {
+                    Str(t) => out.push(t)
+                    _ => {}
+                }
+            }
+        }
+        Str(t) => out.push(t)
+        _ => {}
+    }
+    return out
+}
+
+pub fn list_of(v: json.Json) -> [json.Json] {
+    match v {
+        Arr(xs) => return xs
+        _ => return []
+    }
+}
+
+pub fn map_of(v: json.Json) -> {str: json.Json} {
+    match v {
+        Obj(m) => return m
+        _ => {
+            var empty: {str: json.Json} = {}
+            return empty
+        }
+    }
+}
+
+pub fn get(m: {str: json.Json}, key: str) -> json.Json {
+    if m.has(key) { return m[key] }
+    return json.Json.Null
+}
+
+# -- passes 1 and 2: inline, SSA, shapes ------------------------------------------------------------------------
+
+pub struct Builder { words: {str: json.Json}, vars: [V] }
+
+impl Builder {
+    pub fn new_var(var self, shape: [int], kind: str, name: str) -> int {
+        self.vars.push(V { shape: shape, kind: kind, name: name })
+        return self.vars.len()
+    }
+
+    pub fn shape(self, a: A) -> [int] {
+        match a {
+            AV(id) => return self.vars[id - 1].shape
+            AN(_) => return []
+        }
+    }
+
+    fn size(self, a: A) -> int { return prod(self.shape(a)) }
+
+    fn arg(self, a: json.Json, env: {str: int}) -> Result<A, str> {
+        match a {
+            Int(n) => return Ok(A.AN(float(n)))
+            Float(f) => return Ok(A.AN(f))
+            Str(x) => {
+                if !env.has(x) { return Err("unknown name " + repr(x)) }
+                return Ok(A.AV(env[x]))
+            }
+            _ => return Err("unknown name " + json.stringify(a))
+        }
+    }
+
+    pub fn body(var self, body: [json.Json], env: {str: int}, out: [St], depth: int) -> Result<bool, str> {
+        if depth > 64 { return Err("words nested deeper than 64") }
+        for ins in body {
+            let xs = list_of(ins)
+            if xs.len() < 2 { return Err("an instruction needs a destination and an operation") }
+            let op = strs_of(xs[1])
+            if op.len() != 1 { return Err("an instruction's operation is a name") }
+            var end = xs.len()
+            var attrs: {str: json.Json} = {}
+            match xs[end - 1] {
+                Obj(m) => {
+                    if end > 2 {
+                        attrs = m
+                        end -= 1
+                    }
+                }
+                _ => {}
+            }
+            var args: [json.Json] = []
+            for i in 2..end { args.push(xs[i]) }
+            if op[0] == "call" {
+                let _ = self.call(xs[0], args, env, out, depth)?
+            } else if op[0] == "grad" {
+                let _ = kgrad.grad(self, xs[0], args, env, out)?
+            } else if op[0] == "loop" {
+                let _ = self.loop(args, attrs, env, out, depth)?
+            } else {
+                var vals: [A] = []
+                for a in args { vals.push(self.arg(a, env)?) }
+                let d = strs_of(xs[0])
+                var dst = ""
+                if d.len() > 0 { dst = d[0] }
+                let v = self.op(dst, op[0], vals, attrs, out)?
+                env[dst] = v
+            }
+        }
+        return Ok(true)
+    }
+
+    fn call(var self, dst: json.Json, args: [json.Json], env: {str: int}, out: [St], depth: int) -> Result<bool, str> {
+        if args.len() == 0 { return Err("call needs a word") }
+        let wn = strs_of(args[0])
+        if wn.len() != 1 || !self.words.has(wn[0]) { return Err("unknown word " + json.stringify(args[0])) }
+        let w = map_of(self.words[wn[0]])
+        let params = strs_of(get(w, "params"))
+        var local: {str: int} = {}
+        var k = 0
+        while k < params.len() && k + 1 < args.len() {
+            let v = self.arg(args[k + 1], env)?
+            match v {
+                AN(_) => {   # a number passed to a word is a scalar tensor
+                    var none: {str: json.Json} = {}
+                    local[params[k]] = self.op(params[k], "const", [v], none, out)?
+                }
+                AV(id) => { local[params[k]] = id }
+            }
+            k += 1
+        }
+        let _ = self.body(list_of(get(w, "body")), local, out, depth + 1)?
+        let rets = strs_of(get(w, "returns"))
+        let dsts = strs_of(dst)
+        var j = 0
+        while j < dsts.len() && j < rets.len() {
+            if !local.has(rets[j]) { return Err("word " + repr(wn[0]) + " never writes " + repr(rets[j])) }
+            env[dsts[j]] = local[rets[j]]
+            j += 1
+        }
+        return Ok(true)
+    }
+
+    fn loop(var self, args: [json.Json], attrs: {str: json.Json}, env: {str: int}, out: [St],
+            depth: int) -> Result<bool, str> {
+        if args.len() != 1 { return Err("loop takes a count") }
+        let count = self.arg(args[0], env)?
+        match count {
+            AV(_) => { if self.size(count) != 1 { return Err("loop count must be a single number") } }
+            AN(_) => {}
+        }
+        let names = strs_of(get(attrs, "carry"))
+        var inner: {str: int} = {}
+        for k in env.keys() { inner[k] = env[k] }
+        var cvs: [int] = []
+        for c in names {
+            if !env.has(c) {
+                return Err("carried name " + repr(c) + " must be written before the loop (native backend)")
+            }
+            let cv = self.new_var(self.vars[env[c] - 1].shape, "buf", c)   # the carried value's own buffer
+            out.push(St.SCopy(cv, env[c]))
+            inner[c] = cv
+            cvs.push(cv)
+        }
+        let ivar = self.new_var([], "loopi", "i")
+        inner["i"] = ivar
+        var body: [St] = []
+        let _ = self.body(list_of(get(attrs, "body")), inner, body, depth)?
+        var fins: [int] = []
+        for k in 0..names.len() {
+            let c = names[k]
+            var fin = inner[c]
+            let cs = self.vars[cvs[k] - 1].shape
+            let fsh = self.vars[fin - 1].shape
+            if !same(fsh, cs) {
+                return Err("carried name " + repr(c) + " changes shape in the loop: " + show_tuple(cs) + " -> " +
+                           show_tuple(fsh))
+            }
+            var other = false
+            for x in cvs { if x == fin && fin != cvs[k] { other = true } }
+            if other {
+                let tmp = self.new_var(fsh, "buf", c)   # read another carry before any is written
+                body.push(St.SCopy(tmp, fin))
+                fin = tmp
+            }
+            fins.push(fin)
+        }
+        out.push(St.SLoop(count, ivar, cvs, fins, body))
+        for k in 0..names.len() { env[names[k]] = cvs[k] }
+        return Ok(true)
+    }
+
+    pub fn op(var self, dst: str, op: str, args: [A], attrs: {str: json.Json}, out: [St]) -> Result<int, str> {
+        var shp: [[int]] = []
+        for a in args { shp.push(self.shape(a)) }
+        var need = 1
+        if is_binary(op) || op == "fill" || op == "matmul" || op == "scan" || op == "gather" { need = 2 }
+        if op == "where" { need = 3 }
+        if args.len() != need { return Err(op + " takes " + str(need) + " arguments, got " + str(args.len())) }
+        var shape: [int] = []
+        var axis = 0
+        var keep = false
+        var perm: [int] = []
+        if op == "const" {
+            shape = ints_of(get(attrs, "shape"))
+        } else if op == "fill" {
+            match args[0] {
+                AV(_) => { if self.size(args[0]) != 1 { return Err("fill value must be a single number") } }
+                AN(_) => {}
+            }
+            shape = shp[1]
+        } else if is_unary(op) {
+            shape = shp[0]
+        } else if is_binary(op) || op == "where" {
+            shape = broadcast(shp)?
+        } else if op == "sum" || op == "maxr" {
+            let nd = shp[0].len()
+            axis = axis_of(int_attr(attrs, "axis", -1), nd)?
+            keep = bool_attr(attrs, "keep")
+            for i in 0..nd {
+                if i != axis {
+                    shape.push(shp[0][i])
+                } else if keep {
+                    shape.push(1)
+                }
+            }
+        } else if op == "matmul" {
+            let a = shp[0]
+            let b = shp[1]
+            if a.len() < 2 || b.len() < 2 { return Err("matmul needs at least 2 axes on each side") }
+            if a[a.len() - 1] != b[b.len() - 2] {
+                return Err("matmul shapes " + show_tuple(a) + " and " + show_tuple(b) + " do not fit")
+            }
+            shape = broadcast([part(a, 0, a.len() - 2), part(b, 0, b.len() - 2)])?
+            shape.push(a[a.len() - 2])
+            shape.push(b[b.len() - 1])
+        } else if op == "transpose" {
+            let nd = shp[0].len()
+            var p = ints_of(get(attrs, "perm"))
+            if p.len() == 0 {
+                for i in 0..nd - 2 { p.push(i) }
+                p.push(nd - 1)
+                p.push(nd - 2)
+            }
+            for x in p {
+                let ax = axis_of(x, nd)?
+                perm.push(ax)
+                shape.push(shp[0][ax])
+            }
+        } else if op == "reshape" {
+            if !attrs.has("shape") { return Err("reshape needs a shape") }
+            let want = ints_of(attrs["shape"])
+            let size = prod(shp[0])
+            var k = 1
+            var at = -1
+            for i in 0..want.len() {
+                if want[i] == -1 {
+                    if at < 0 { at = i }
+                } else {
+                    k = k * want[i]
+                }
+            }
+            for i in 0..want.len() {
+                if i == at {
+                    if k != 0 { shape.push(size / k) } else { shape.push(0) }
+                } else {
+                    shape.push(want[i])
+                }
+            }
+            if prod(shape) != size {
+                return Err("cannot reshape " + show_tuple(shp[0]) + " to " + show_list(want))
+            }
+        } else if op == "scan" {
+            shape = broadcast(shp)?
+            axis = axis_of(int_attr(attrs, "axis", 0), shape.len())?
+        } else if op == "gather" {
+            let x = shp[0]
+            axis = axis_of(int_attr(attrs, "axis", 0), x.len())?
+            shape = part(x, 0, axis)
+            for d in shp[1] { shape.push(d) }
+            for d in part(x, axis + 1, x.len()) { shape.push(d) }
+        } else if is_fp8(op) {
+            match args[0] {
+                AN(_) => return Err(op + " needs a tensor, not a number")
+                AV(_) => {}
+            }
+            shape = shp[0]
+        } else if is_collective(op) {
+            match args[0] {
+                AN(_) => return Err(op + " needs a tensor, not a number")
+                AV(_) => {}
+            }
+            shape = shp[0]
+            if op == "all_to_all" {
+                if shape.len() == 0 { return Err("all_to_all splits an axis into one block per rank; a single number has none") }
+                axis = axis_of(int_attr(attrs, "axis", 0), shape.len())?
+            }
+        } else if op == "shape" {
+            let nd = shp[0].len()
+            let ax = axis_of(int_attr(attrs, "axis", 0), nd)?
+            var none: {str: json.Json} = {}
+            return self.op(dst, "const", [A.AN(float(shp[0][ax]))], none, out)
+        } else {
+            return Err("unknown operation " + repr(op))
+        }
+        let v = self.new_var(shape, "buf", dst)
+        out.push(St.SOp(v, op, args, axis, keep, perm))
+        return Ok(v)
+    }
+}
+
+# -- pass 3: fusion ---------------------------------------------------------------------------------------------
+
+# Which buffers are computed inline inside their single consumer (elementwise, same block, same shape).
+struct Fusion { uses: {int: int}, site: {int: int}, site_block: {int: int}, def_block: {int: int}, defs: {int: St},
+                blocks: int }
+
+impl Fusion {
+    # site is the consumer's destination when it is an operation, -1 when it is a copy or a loop.
+    fn use(var self, a: A, site: int, block: int) {
+        match a {
+            AV(id) => {
+                self.uses[id] = self.uses.get(id, 0) + 1
+                self.site[id] = site
+                self.site_block[id] = block
+            }
+            AN(_) => {}
+        }
+    }
+
+    fn walk(var self, block: [St]) -> int {
+        self.blocks += 1
+        let me = self.blocks
+        for s in block {
+            match s {
+                SOp(d, _, args, _, _, _) => {
+                    self.def_block[d] = me
+                    self.defs[d] = s
+                    for a in args { self.use(a, d, me) }
+                }
+                SCopy(_, src) => self.use(A.AV(src), -1, me)
+                SLoop(count, _, _, fins, body) => {
+                    self.use(count, -1, me)
+                    let inner = self.walk(body)
+                    for f in fins { self.use(A.AV(f), -1, inner) }
+                }
+            }
+        }
+        return me
+    }
+}
+
+fn op_name(s: St) -> str {
+    match s {
+        SOp(_, op, _, _, _, _) => return op
+        _ => return ""
+    }
+}
+
+fn fusion(stmts: [St], outputs: [int], vars: [V]) -> {int: bool} {
+    var f = Fusion { uses: {}, site: {}, site_block: {}, def_block: {}, defs: {}, blocks: 0 }
+    f.walk(stmts)
+    for v in outputs { f.uses[v] = f.uses.get(v, 0) + 1 }
+    var fused: {int: bool} = {}
+    for vid in f.defs.keys() {
+        if !is_elementwise(op_name(f.defs[vid])) || f.uses.get(vid, 0) != 1 || !f.site.has(vid) { continue }
+        let site = f.site[vid]   # used exactly once, and not only as an output
+        if site < 0 || f.site_block[vid] != f.def_block[vid] { continue }
+        if is_elementwise(op_name(f.defs[site])) && same(vars[site - 1].shape, vars[vid - 1].shape) {
+            fused[vid] = true
+        }
+    }
+    return fused
+}
+
+# -- pass 4: C --------------------------------------------------------------------------------------------------
+
+# A float as a C float literal, written as Python's repr writes it: 2.0f, 1e-05f.
+fn flt(x: float) -> str {
+    if x != x { return "NAN" }
+    if x - x != 0.0 {
+        if x > 0.0 { return "INFINITY" }
+        return "(-INFINITY)"
+    }
+    let s = str(x)
+    if s.contains(".") || s.contains("e") { return s + "f" }
+    return s + ".0f"
+}
+
+fn strides(shape: [int]) -> [int] {
+    var st: [int] = []
+    for d0 in shape { st.push(0) }
+    var acc = 1
+    var i = shape.len() - 1
+    while i >= 0 {
+        st[i] = acc
+        acc = acc * shape[i]
+        i -= 1
+    }
+    return st
+}
+
+# The flat index into a tensor of shape broadcast to out, given loop index names for out.
+fn bindex(shape: [int], out: [int], idx: [str]) -> str {
+    let st = strides(shape)
+    let off = out.len() - shape.len()
+    var terms: [str] = []
+    for k in 0..shape.len() {
+        if shape[k] != 1 {
+            if st[k] != 1 { terms.push(idx[off + k] + "*" + str(st[k])) } else { terms.push(idx[off + k]) }
+        }
+    }
+    if terms.len() == 0 { return "0" }
+    return strings.join(terms, " + ")
+}
+
+fn ew(op: str, xs: [str]) -> str {
+    match op {
+        "neg" => return "(-" + xs[0] + ")"
+        "exp" => return "expf(" + xs[0] + ")"
+        "log" => return "logf(" + xs[0] + ")"
+        "tanh" => return "tanhf(" + xs[0] + ")"
+        "sin" => return "sinf(" + xs[0] + ")"
+        "cos" => return "cosf(" + xs[0] + ")"
+        "relu" => return "nls_max(" + xs[0] + ", 0.0f)"
+        "sqrt" => return "sqrtf(" + xs[0] + ")"
+        "recip" => return "(1.0f / " + xs[0] + ")"
+        "bf16" => return "nls_bf16(" + xs[0] + ")"
+        "grad_bf16" => return xs[0]
+        "grad_fp8_e5m2" => return xs[0]
+        "add" => return "(" + xs[0] + " + " + xs[1] + ")"
+        "sub" => return "(" + xs[0] + " - " + xs[1] + ")"
+        "mul" => return "(" + xs[0] + " * " + xs[1] + ")"
+        "div" => return "(" + xs[0] + " / " + xs[1] + ")"
+        "max" => return "nls_max(" + xs[0] + ", " + xs[1] + ")"
+        "min" => return "nls_min(" + xs[0] + ", " + xs[1] + ")"
+        "gt" => return "((" + xs[0] + " > " + xs[1] + ") ? 1.0f : 0.0f)"
+        _ => return "((" + xs[0] + " != 0.0f) ? " + xs[1] + " : " + xs[2] + ")"
+    }
+}
+
+# How a leaf of an elementwise expression is indexed: flat (one loop over every element) or broadcast.
+struct Ix { flat: bool, t: str, size: int, shape: [int], idx: [str] }
+
+struct Emitter { fused: {int: bool}, defs: {int: St}, vars: [V], lines: [str], ind: int, n: int, gemm: bool,
+                 coll: bool }
+
+fn vn(id: int) -> str { return "v" + str(id) }
+
+impl Emitter {
+    fn w(var self, s: str) {
+        var pad = ""
+        for k in 0..self.ind { pad = pad + "    " }
+        self.lines.push(pad + s)
+    }
+
+    fn tmp(var self, p: str) -> str {
+        self.n += 1
+        return p + str(self.n)
+    }
+
+    fn shape(self, id: int) -> [int] { return self.vars[id - 1].shape }
+    fn size(self, id: int) -> int { return prod(self.vars[id - 1].shape) }
+
+    fn leaves(self, a: A, acc: [int]) {
+        match a {
+            AV(id) => {
+                if self.fused.has(id) {
+                    match self.defs[id] {
+                        SOp(_, _, args, _, _, _) => { for x in args { self.leaves(x, acc) } }
+                        _ => {}
+                    }
+                } else {
+                    acc.push(id)
+                }
+            }
+            AN(_) => {}
+        }
+    }
+
+    fn expr(self, a: A, ix: Ix) -> str {
+        match a {
+            AN(f) => return flt(f)
+            AV(id) => {
+                if self.fused.has(id) {
+                    match self.defs[id] {
+                        SOp(_, op, args, _, _, _) => {
+                            var xs: [str] = []
+                            for x in args { xs.push(self.expr(x, ix)) }
+                            return ew(op, xs)
+                        }
+                        _ => {}
+                    }
+                }
+                if ix.flat {
+                    if self.size(id) == ix.size && self.size(id) != 1 { return vn(id) + "[" + ix.t + "]" }
+                    return vn(id) + "[0]"
+                }
+                return vn(id) + "[" + bindex(self.shape(id), ix.shape, ix.idx) + "]"
+            }
+        }
+    }
+
+    fn loops(var self, shape: [int]) -> [str] {
+        var idx: [str] = []
+        for d in shape {
+            let i = self.tmp("i")
+            self.w("for (long " + i + " = 0; " + i + " < " + str(d) + "; " + i + "++) {")
+            self.ind += 1
+            idx.push(i)
+        }
+        return idx
+    }
+
+    fn close(var self, k: int) {
+        for d0 in 0..k {
+            self.ind -= 1
+            self.w("}")
+        }
+    }
+
+    fn elementwise(var self, o: int, op: str, args: [A]) {
+        var leaves: [int] = []
+        for a in args { self.leaves(a, leaves) }
+        var flat = true
+        for v in leaves { if !same(self.shape(v), self.shape(o)) && self.size(v) != 1 { flat = false } }
+        if flat {   # one flat loop the C compiler can vectorise
+            let t = self.tmp("i")
+            self.w("for (long " + t + " = 0; " + t + " < " + str(self.size(o)) + "; " + t + "++)")
+            self.ind += 1
+            let ix = Ix { flat: true, t: t, size: self.size(o), shape: self.shape(o), idx: [] }
+            var xs: [str] = []
+            for a in args { xs.push(self.expr(a, ix)) }
+            self.w(vn(o) + "[" + t + "] = " + ew(op, xs) + ";")
+            self.ind -= 1
+            return
+        }
+        let idx = self.loops(self.shape(o))
+        let ix = Ix { flat: false, t: "", size: 0, shape: self.shape(o), idx: idx }
+        var xs: [str] = []
+        for a in args { xs.push(self.expr(a, ix)) }
+        self.w(vn(o) + "[" + bindex(self.shape(o), self.shape(o), idx) + "] = " + ew(op, xs) + ";")
+        self.close(idx.len())
+    }
+
+    # A buffer holding a broadcast to shape (a's own when it already has that shape).
+    fn dense(var self, a: int, shape: [int]) -> str {
+        if same(self.shape(a), shape) { return vn(a) }
+        let t = self.tmp("bc")
+        let n = prod(shape)
+        if n <= 4096 {
+            self.w("float " + t + "[" + str(n) + "];")
+        } else {
+            self.w("static float " + t + "[" + str(n) + "];")
+        }
+        let idx = self.loops(shape)
+        self.w(t + "[" + bindex(shape, shape, idx) + "] = " + vn(a) + "[" + bindex(self.shape(a), shape, idx) + "];")
+        self.close(idx.len())
+        return t
+    }
+
+    fn stmt(var self, s: St) -> Result<bool, str> {
+        match s {
+            SCopy(d, src) => {
+                self.w("memcpy(" + vn(d) + ", " + vn(src) + ", sizeof(float) * " + str(self.size(d)) + ");  /* " +
+                       self.vars[d - 1].name + " */")
+            }
+            SLoop(count, ivar, cvs, fins, body) => {
+                let n = self.tmp("n")
+                var cnt = ""
+                match count {
+                    AV(id) => { cnt = "(long)" + vn(id) + "[0]" }
+                    AN(f) => { cnt = str(int(f)) }
+                }
+                self.w("long " + n + " = " + cnt + ";")
+                self.w("if (" + n + " < 0) return -1;")
+                let it = self.tmp("r")
+                self.w("for (long " + it + " = 0; " + it + " < " + n + "; " + it + "++) {")
+                self.ind += 1
+                self.w(vn(ivar) + "[0] = (float)" + it + ";")
+                for x in body { let _ = self.stmt(x)? }
+                for k in 0..cvs.len() {
+                    if fins[k] != cvs[k] {
+                        self.w("memcpy(" + vn(cvs[k]) + ", " + vn(fins[k]) + ", sizeof(float) * " + str(self.size(cvs[k])) +
+                               ");  /* carry " + self.vars[cvs[k] - 1].name + " */")
+                    }
+                }
+                self.ind -= 1
+                self.w("}")
+            }
+            SOp(o, op, a, axis, _, perm) => {
+                if self.fused.has(o) { return Ok(true) }
+                self.w("/* " + self.vars[o - 1].name + " = " + op + " " + show_list(self.shape(o)) + " */")
+                let _ = self.op(o, op, a, axis, perm)?
+            }
+        }
+        return Ok(true)
+    }
+
+    fn op(var self, o: int, op: str, a: [A], axis: int, perm: [int]) -> Result<bool, str> {
+        if is_elementwise(op) {
+            self.elementwise(o, op, a)
+            return Ok(true)
+        }
+        if op == "const" || op == "fill" {
+            var val = ""
+            match a[0] {
+                AN(f) => { val = flt(f) }
+                AV(id) => { val = vn(id) + "[0]" }
+            }
+            let t = self.tmp("i")
+            self.w("for (long " + t + " = 0; " + t + " < " + str(self.size(o)) + "; " + t + "++) " + vn(o) + "[" + t +
+                   "] = " + val + ";")
+            return Ok(true)
+        }
+        if op == "reshape" {
+            self.w("memcpy(" + vn(o) + ", " + vid(a[0]) + ", sizeof(float) * " + str(self.size(o)) + ");")
+            return Ok(true)
+        }
+        if op == "sum" || op == "maxr" {
+            let xs = self.shape(vid_int(a[0]))
+            let outer = prod(part(xs, 0, axis))
+            let n = xs[axis]
+            let inner = prod(part(xs, axis + 1, xs.len()))
+            let p = self.tmp("i")
+            let q = self.tmp("i")
+            let k = self.tmp("k")
+            self.w("for (long " + p + " = 0; " + p + " < " + str(outer) + "; " + p + "++) for (long " + q + " = 0; " +
+                   q + " < " + str(inner) + "; " + q + "++) {")
+            self.ind += 1
+            if op == "sum" { self.w("float acc = 0.0f;") } else { self.w("float acc = -INFINITY;") }
+            var upd = "acc = nls_max(acc, v); }"
+            if op == "sum" { upd = "acc += v; }" }
+            self.w("for (long " + k + " = 0; " + k + " < " + str(n) + "; " + k + "++) { float v = " + vid(a[0]) + "[(" +
+                   p + "*" + str(n) + " + " + k + ")*" + str(inner) + " + " + q + "]; " + upd)
+            self.w(vn(o) + "[" + p + "*" + str(inner) + " + " + q + "] = acc;")
+            self.ind -= 1
+            self.w("}")
+            return Ok(true)
+        }
+        if op == "matmul" {
+            let sa = self.shape(vid_int(a[0]))
+            let sb = self.shape(vid_int(a[1]))
+            let m = sa[sa.len() - 2]
+            let k = sa[sa.len() - 1]
+            let n = sb[sb.len() - 1]
+            let so = self.shape(o)
+            let bshape = part(so, 0, so.len() - 2)
+            let idx = self.loops(bshape)
+            var ao = "0"
+            var bo = "0"
+            var oo = "0"
+            if bshape.len() > 0 {
+                ao = bindex(part(sa, 0, sa.len() - 2), bshape, idx)
+                bo = bindex(part(sb, 0, sb.len() - 2), bshape, idx)
+                oo = bindex(bshape, bshape, idx)
+            }
+            let pa = self.tmp("pa")
+            let pb = self.tmp("pb")
+            let po = self.tmp("po")
+            self.w("const float *" + pa + " = " + vid(a[0]) + " + (" + ao + ")*" + str(m * k) + "; const float *" + pb +
+                   " = " + vid(a[1]) + " + (" + bo + ")*" + str(k * n) + "; float *" + po + " = " + vn(o) + " + (" + oo +
+                   ")*" + str(m * n) + ";")
+            if 2 * m * n * k >= gemm_min_flops() {   # packed, threaded, register-blocked
+                self.gemm = true
+                self.w("if (nls_sgemm(" + str(m) + ", " + str(n) + ", " + str(k) + ", " + pa + ", " + pb + ", " + po +
+                       ")) return -3;")
+            } else {   # small: no packing or threads to pay for
+                self.w("for (long i = 0; i < " + str(m * n) + "; i++) " + po + "[i] = 0.0f;")
+                self.w("for (long i = 0; i < " + str(m) + "; i++) for (long k = 0; k < " + str(k) + "; k++) {")
+                self.ind += 1
+                self.w("float av = " + pa + "[i*" + str(k) + " + k];")
+                self.w("for (long j = 0; j < " + str(n) + "; j++) " + po + "[i*" + str(n) + " + j] += av * " + pb +
+                       "[k*" + str(n) + " + j];")
+                self.ind -= 1
+                self.w("}")
+            }
+            self.close(idx.len())
+            return Ok(true)
+        }
+        if op == "transpose" {
+            let idx = self.loops(self.shape(o))
+            let xs = strides(self.shape(vid_int(a[0])))
+            var terms: [str] = []
+            for j in 0..perm.len() { terms.push(idx[j] + "*" + str(xs[perm[j]])) }
+            var src = "0"
+            if terms.len() > 0 { src = strings.join(terms, " + ") }
+            self.w(vn(o) + "[" + bindex(self.shape(o), self.shape(o), idx) + "] = " + vid(a[0]) + "[" + src + "];")
+            self.close(idx.len())
+            return Ok(true)
+        }
+        if op == "scan" {
+            let so = self.shape(o)
+            var av = ""
+            var bv = ""
+            match a[0] {
+                AV(id) => { av = self.dense(id, so) + "[j]" }
+                AN(f) => { av = flt(f) }
+            }
+            match a[1] {
+                AV(id) => { bv = self.dense(id, so) + "[j]" }
+                AN(f) => { bv = flt(f) }
+            }
+            let outer = prod(part(so, 0, axis))
+            let tt = so[axis]
+            let inner = prod(part(so, axis + 1, so.len()))
+            let p = self.tmp("i")
+            let q = self.tmp("i")
+            let t = self.tmp("t")
+            self.w("for (long " + p + " = 0; " + p + " < " + str(outer) + "; " + p + "++) for (long " + q + " = 0; " +
+                   q + " < " + str(inner) + "; " + q + "++) {")
+            self.ind += 1
+            self.w("float h = 0.0f;")
+            self.w("for (long " + t + " = 0; " + t + " < " + str(tt) + "; " + t + "++) {")
+            self.ind += 1
+            self.w("long j = (" + p + "*" + str(tt) + " + " + t + ")*" + str(inner) + " + " + q + ";")
+            self.w("h = " + av + " * h + " + bv + "; " + vn(o) + "[j] = h;")
+            self.ind -= 1
+            self.w("}")
+            self.ind -= 1
+            self.w("}")
+            return Ok(true)
+        }
+        if op == "gather" {
+            let xs = self.shape(vid_int(a[0]))
+            let outer = prod(part(xs, 0, axis))
+            let n = xs[axis]
+            let inner = prod(part(xs, axis + 1, xs.len()))
+            let jj = prod(self.shape(vid_int(a[1])))
+            let p = self.tmp("i")
+            let j = self.tmp("j")
+            self.w("for (long " + p + " = 0; " + p + " < " + str(outer) + "; " + p + "++) for (long " + j + " = 0; " +
+                   j + " < " + str(jj) + "; " + j + "++) {")
+            self.ind += 1
+            self.w("long r = (long)" + vid(a[1]) + "[" + j + "]; if (r < 0) r += " + str(n) + "; if (r < 0 || r >= " +
+                   str(n) + ") return -2;")
+            self.w("memcpy(" + vn(o) + " + (" + p + "*" + str(jj) + " + " + j + ")*" + str(inner) + ", " + vid(a[0]) +
+                   " + (" + p + "*" + str(n) + " + r)*" + str(inner) + ", sizeof(float) * " + str(inner) + ");")
+            self.ind -= 1
+            self.w("}")
+            return Ok(true)
+        }
+        if is_fp8(op) {
+            # Tensorwise FP8 quantization: scale = max(amax, 1e-12) / max, round x / scale to the
+            # format, then multiply the scale back in.
+            var fmt = "3, -6, 448.0f"
+            if op == "fp8_e5m2" { fmt = "2, -14, 57344.0f" }
+            let size = str(self.size(o))
+            self.w("{")
+            self.ind += 1
+            self.w("float amax = 0.0f;")
+            self.w("for (long i = 0; i < " + size + "; i++) amax = nls_max(amax, fabsf(" + vid(a[0]) + "[i]));")
+            self.w("nls_fp8(" + vid(a[0]) + ", " + vn(o) + ", " + size + ", amax, " + fmt + ");")
+            self.ind -= 1
+            self.w("}")
+            return Ok(true)
+        }
+        if op == "all_reduce_sum" || op == "sum_values" {
+            self.coll = true
+            self.w("if (nls_coll_ar(" + vid(a[0]) + ", " + vn(o) + ", " + str(self.size(o)) + ")) return -4;")
+            return Ok(true)
+        }
+        if op == "all_to_all" {
+            self.coll = true
+            let xs = self.shape(o)
+            let total = self.size(o)
+            let pre = prod(part(xs, 0, axis))
+            let len = xs[axis]
+            let post = prod(part(xs, axis + 1, xs.len()))
+            self.w("if (" + str(len) + " % nls_coll_n) return -5;")
+            if pre == 1 {   # the blocks are already whole and in rank order
+                self.w("if (nls_coll_a2a(" + vid(a[0]) + ", " + vn(o) + ", " + str(total) + ")) return -4;")
+                return Ok(true)
+            }
+            # Rank j's block is every [p, j*blk : (j+1)*blk, :] slice: gather them into one run per rank, send, and
+            # put what arrives back in the same places.
+            let snd = self.tmp("snd")
+            let rcv = self.tmp("rcv")
+            self.w("{")
+            self.ind += 1
+            self.w("long blk = " + str(len) + " / nls_coll_n;")
+            self.w("float *" + snd + " = (float *)malloc(sizeof(float) * " + str(total) + "), *" + rcv +
+                   " = (float *)malloc(sizeof(float) * " + str(total) + ");")
+            self.w("if (!" + snd + " || !" + rcv + ") { free(" + snd + "); free(" + rcv + "); return -3; }")
+            let at = "((j*" + str(pre) + " + p)*blk + b)*" + str(post)
+            let x = "(p*" + str(len) + " + j*blk + b)*" + str(post)
+            self.w("for (long j = 0; j < nls_coll_n; j++) for (long p = 0; p < " + str(pre) +
+                   "; p++) for (long b = 0; b < blk; b++)")
+            self.w("    memcpy(" + snd + " + " + at + ", " + vid(a[0]) + " + " + x + ", sizeof(float) * " + str(post) +
+                   ");")
+            self.w("int bad = nls_coll_a2a(" + snd + ", " + rcv + ", " + str(total) + ");")
+            self.w("for (long j = 0; j < nls_coll_n; j++) for (long p = 0; p < " + str(pre) +
+                   "; p++) for (long b = 0; b < blk; b++)")
+            self.w("    memcpy(" + vn(o) + " + " + x + ", " + rcv + " + " + at + ", sizeof(float) * " + str(post) +
+                   ");")
+            self.w("free(" + snd + "); free(" + rcv + ");")
+            self.w("if (bad) return -4;")
+            self.ind -= 1
+            self.w("}")
+            return Ok(true)
+        }
+        return Err("no C for " + op)
+    }
+}
+
+fn vid_int(a: A) -> int {
+    match a {
+        AV(id) => return id
+        AN(_) => return 0
+    }
+}
+
+fn vid(a: A) -> str { return vn(vid_int(a)) }
+
+fn prelude() -> str {
+    return ("/* Generated by the Neuralese compiler (compiler/kc.nls). Do not edit. */\n" +
+            "#include <math.h>\n#include <string.h>\n\n" +
+            "static inline float nls_max(float a, float b) { return (a > b || a != a) ? a : b; }\n" +
+            "static inline float nls_min(float a, float b) { return (a < b || a != a) ? a : b; }\n")
+}
+
+# Rounding for bf16 and FP8 (docs/reference/kernels.md, Low precision), only in programs that use it.
+fn lowp_prelude() -> str {
+    return ("/* Round to bfloat16, to nearest even, as torch does. */\n" +
+            "static inline float nls_bf16(float v) {\n" +
+            "    unsigned int u; memcpy(&u, &v, sizeof u);\n" +
+            "    if ((u & 0x7f800000u) == 0x7f800000u) return v;\n" +
+            "    u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u; memcpy(&v, &u, sizeof v); return v;\n" +
+            "}\n" +
+            "/* Round to mbits mantissa bits, exponents from emin (subnormals below), nearest even. */\n" +
+            "static inline float nls_round_fp(float v, int mbits, int emin) {\n" +
+            "    if (v == 0.0f || !isfinite(v)) return v;\n" +
+            "    int e; frexpf(v, &e); e -= 1; if (e < emin) e = emin;\n" +
+            "    float q = ldexpf(1.0f, e - mbits); return rintf(v / q) * q;\n" +
+            "}\n" +
+            "/* Per-tensor FP8 round trip: one scale, values clamped to the format's largest. */\n" +
+            "static void nls_fp8(const float *x, float *y, long n, float amax, int mbits, int emin, float mx) {\n" +
+            "    float s = nls_max(amax, 1e-12f) / mx;\n" +
+            "    for (long i = 0; i < n; i++) {\n" +
+            "        float t = x[i] / s; t = t > mx ? mx : (t < -mx ? -mx : t);\n" +
+            "        y[i] = nls_round_fp(t, mbits, emin) * s;\n" +
+            "    }\n" +
+            "}\n")
+}
+
+# Collectives call functions the host gives with nls_set_collectives (std.kernels gives std.dist's, and so does the
+# test suite's Python runner through nls_kc_dist.c). Until it does, the program is a group of one: all_to_all and
+# all_reduce_sum copy.
+fn collectives_prelude() -> str {
+    return ("#include <stdlib.h>\n" +
+            "typedef int (*nls_coll_fn)(const float *in, float *out, long count);\n" +
+            "static long nls_coll_n = 1;\n" +
+            "static nls_coll_fn nls_coll_a2a_fn, nls_coll_ar_fn;\n" +
+            "/* The group this program's collectives run in: its size, all_to_all (count floats in n equal blocks; out\n" +
+            "   block j is what rank j sent this rank) and all_reduce sum. Returns 0, or -1 for a bad size. */\n" +
+            "int nls_set_collectives(long n, nls_coll_fn a2a, nls_coll_fn ar) {\n" +
+            "    if (n < 1 || (n > 1 && (!a2a || !ar))) return -1;\n" +
+            "    nls_coll_n = n; nls_coll_a2a_fn = a2a; nls_coll_ar_fn = ar;\n" +
+            "    return 0;\n" +
+            "}\n" +
+            "static int nls_coll_a2a(const float *in, float *out, long count) {\n" +
+            "    if (nls_coll_n == 1) { memcpy(out, in, sizeof(float) * (size_t)count); return 0; }\n" +
+            "    return nls_coll_a2a_fn(in, out, count);\n" +
+            "}\n" +
+            "static int nls_coll_ar(const float *in, float *out, long count) {\n" +
+            "    if (nls_coll_n == 1) { memcpy(out, in, sizeof(float) * (size_t)count); return 0; }\n" +
+            "    return nls_coll_ar_fn(in, out, count);\n" +
+            "}\n")
+}
+
+# A compiled program: the C, the inputs and outputs as [name, shape] pairs, and counts (ops, fused, buffers).
+pub struct Compiled { source: str, meta: json.Json }
+
+# s as a C string literal.
+fn c_string(s: str) -> str {
+    var out = "\""
+    for c in s.chars() {
+        if c == "\"" || c == "\\" { out = out + "\\" + c } else if c == "\n" { out = out + "\\n" } else { out = out + c }
+    }
+    return out + "\""
+}
+
+fn named_shapes(names: [str], ids: [int], vars: [V]) -> json.Json {
+    var out: [json.Json] = []
+    for k in 0..ids.len() {
+        var dims: [json.Json] = []
+        for d in vars[ids[k] - 1].shape { dims.push(json.Json.Int(d)) }
+        out.push(json.Json.Arr([json.Json.Str(names[k]), json.Json.Arr(dims)]))
+    }
+    return json.Json.Arr(out)
+}
+
+fn collect(block: [St], defs: {int: St}, all: [int]) {
+    for s in block {
+        match s {
+            SOp(d, _, _, _, _, _) => {
+                defs[d] = s
+                all.push(d)
+            }
+            SCopy(d, _) => all.push(d)
+            SLoop(_, ivar, _, _, body) => {
+                all.push(ivar)
+                collect(body, defs, all)
+            }
+        }
+    }
+}
+
+# The C for an NLZ version 0 program; input_shapes (in the program or added by the caller) give every input's shape.
+pub fn compile(prog: json.Json, fuse: bool) -> Result<Compiled, str> {
+    let p = map_of(prog)
+    let shapes = map_of(get(p, "input_shapes"))
+    var b = Builder { words: map_of(get(p, "words")), vars: [] }
+    var env: {str: int} = {}
+    var ins: [int] = []
+    let in_names = strs_of(get(p, "inputs"))
+    for name in in_names {
+        if !shapes.has(name) {
+            return Err("input " + repr(name) + " needs a shape for the native backend (write " + name + ": [..])")
+        }
+        env[name] = b.new_var(ints_of(shapes[name]), "input", name)
+        ins.push(env[name])
+    }
+    var stmts: [St] = []
+    let _ = b.body(list_of(get(p, "body")), env, stmts, 0)?
+    let out_names = strs_of(get(p, "outputs"))
+    var outs: [int] = []
+    for name in out_names {
+        if !env.has(name) { return Err("output " + repr(name) + " is never written") }
+        outs.push(env[name])
+    }
+    var defs: {int: St} = {}
+    var all: [int] = []
+    collect(stmts, defs, all)
+    var fused: {int: bool} = {}
+    if fuse { fused = fusion(stmts, outs, b.vars) }
+
+    var em = Emitter { fused: fused, defs: defs, vars: b.vars, lines: [], ind: 1, n: 0, gemm: false, coll: false }
+    for s in stmts { let _ = em.stmt(s)? }
+    for k in 0..outs.len() {
+        em.w("memcpy(out" + str(k) + ", " + vn(outs[k]) + ", sizeof(float) * " + str(em.size(outs[k])) + ");  /* " +
+             out_names[k] + " */")
+    }
+
+    var seen: {int: bool} = {}
+    var decl: [str] = []
+    for v in all {
+        if fused.has(v) || seen.has(v) { continue }
+        seen[v] = true
+        var n = prod(b.vars[v - 1].shape)
+        if n < 1 { n = 1 }
+        decl.push("static float " + vn(v) + "[" + str(n) + "];  /* " + b.vars[v - 1].name + " " +
+                  show_list(b.vars[v - 1].shape) + " */")
+    }
+    var sig: [str] = []
+    for k in 0..ins.len() { sig.push("const float *in" + str(k)) }
+    for k in 0..outs.len() { sig.push("float *out" + str(k)) }
+    var gemm = ""
+    if em.gemm {
+        match fs.read(path.join(cgen.runtime_dir(), "nls_gemm.c")) {
+            Ok(t) => { gemm = t }
+            Err(e) => return Err("cannot read nls_gemm.c: " + e)
+        }
+    }
+    var shown_in: [str] = []
+    for v in ins { shown_in.push(b.vars[v - 1].name + " " + show_list(b.vars[v - 1].shape)) }
+    var shown_out: [str] = []
+    for k in 0..outs.len() { shown_out.push(out_names[k] + " " + show_list(b.vars[outs[k] - 1].shape)) }
+    var parts: [str] = [prelude(), gemm]
+    if em.coll { parts.push(collectives_prelude()) }
+    var lowp = false
+    for l in em.lines { if l.contains("nls_bf16(") || l.contains("nls_fp8(") { lowp = true } }
+    if lowp { parts.push(lowp_prelude()) }
+    for d in decl { parts.push(d) }
+    parts.push("")
+    parts.push("/* inputs: " + strings.join(shown_in, ", ") + "\n   outputs: " + strings.join(shown_out, ", ") + " */")
+    parts.push("int nls_main(" + strings.join(sig, ", ") + ") {")
+    for k in 0..ins.len() {
+        let v = ins[k]
+        parts.push("    const float *" + vn(v) + " = in" + str(k) + ";  /* " + b.vars[v - 1].name + " " +
+                   show_list(b.vars[v - 1].shape) + " */")
+    }
+    for l in em.lines { parts.push(l) }
+    parts.push("    return 0;")
+    parts.push("}")
+    parts.push("")
+
+    var stats: {str: json.Json} = {}
+    stats["ops"] = json.Json.Int(defs.len())
+    stats["fused"] = json.Json.Int(fused.len())
+    stats["buffers"] = json.Json.Int(seen.len())
+    var meta: {str: json.Json} = {}
+    meta["inputs"] = named_shapes(in_names, ins, b.vars)
+    meta["outputs"] = named_shapes(out_names, outs, b.vars)
+    meta["stats"] = json.Json.Obj(stats)
+    let m = json.Json.Obj(meta)
+    # The same program for a host that opens the library (std.kernels): the arguments as two arrays, and the
+    # inputs' and outputs' names and shapes.
+    var args: [str] = []
+    for k in 0..ins.len() { args.push("in[" + str(k) + "]") }
+    for k in 0..outs.len() { args.push("out[" + str(k) + "]") }
+    parts.push("int nls_main_v(float *const *in, float *const *out) {")
+    parts.push("    (void)in; (void)out;")
+    parts.push("    return nls_main(" + strings.join(args, ", ") + ");")
+    parts.push("}")
+    parts.push("const char *nls_meta(void) { return " + c_string(json.stringify(m)) + "; }")
+    parts.push("")
+    return Ok(Compiled { source: strings.join(parts, "\n"), meta: m })
+}
+
+# -- the same program for a runtime that walks it (std.kplan) -----------------------------------------------------
+
+fn jints(xs: [int]) -> json.Json {
+    var out: [json.Json] = []
+    for x in xs { out.push(json.Json.Int(x)) }
+    return json.Json.Arr(out)
+}
+
+# An argument: a buffer's number (1 and up), or {"n": value} for a number.
+fn plan_arg(a: A) -> json.Json {
+    match a {
+        AV(id) => return json.Json.Int(id)
+        AN(f) => {
+            var m: {str: json.Json} = {}
+            m["n"] = json.Json.Float(f)
+            return json.Json.Obj(m)
+        }
+    }
+}
+
+fn plan_body(block: [St]) -> json.Json {
+    var out: [json.Json] = []
+    for s in block {
+        var m: {str: json.Json} = {}
+        match s {
+            SOp(d, op, args, axis, keep, perm) => {
+                m["op"] = json.Json.Str(op)
+                m["d"] = json.Json.Int(d)
+                var xs: [json.Json] = []
+                for a in args { xs.push(plan_arg(a)) }
+                m["a"] = json.Json.Arr(xs)
+                m["axis"] = json.Json.Int(axis)
+                m["perm"] = jints(perm)
+            }
+            SCopy(d, src) => {
+                m["op"] = json.Json.Str("copy")
+                m["d"] = json.Json.Int(d)
+                m["a"] = json.Json.Arr([json.Json.Int(src)])
+            }
+            SLoop(count, ivar, carried, finals, body) => {
+                m["op"] = json.Json.Str("loop")
+                m["count"] = plan_arg(count)
+                m["i"] = json.Json.Int(ivar)
+                m["carry"] = jints(carried)
+                m["fin"] = jints(finals)
+                m["body"] = plan_body(body)
+            }
+        }
+        out.push(json.Json.Obj(m))
+    }
+    return json.Json.Arr(out)
+}
+
+# The program after passes 1 and 2, as JSON, for std.kplan, which runs it on the GPU (or on the CPU with the GPU's
+# rules): {"version": 1, "inputs": [[name, shape, buffer]], "outputs": the same, "buffers": [shape for buffer 1, 2,
+# ...], "body": [statement]}. A statement is {"op", "d" (the buffer it writes), "a" (arguments), "axis", "perm"},
+# {"op": "copy", "d", "a": [source]}, or {"op": "loop", "count", "i" (the counter's buffer), "carry", "fin", "body"}:
+# each round runs the body, then copies fin[k] into carry[k] in order, as the C does.
+pub fn plan(prog: json.Json) -> Result<json.Json, str> {
+    let p = map_of(prog)
+    let shapes = map_of(get(p, "input_shapes"))
+    var b = Builder { words: map_of(get(p, "words")), vars: [] }
+    var env: {str: int} = {}
+    var ins: [int] = []
+    let in_names = strs_of(get(p, "inputs"))
+    for name in in_names {
+        if !shapes.has(name) {
+            return Err("input " + repr(name) + " needs a shape for the native backend (write " + name + ": [..])")
+        }
+        env[name] = b.new_var(ints_of(shapes[name]), "input", name)
+        ins.push(env[name])
+    }
+    var stmts: [St] = []
+    let _ = b.body(list_of(get(p, "body")), env, stmts, 0)?
+    let out_names = strs_of(get(p, "outputs"))
+    var outs: [int] = []
+    for name in out_names {
+        if !env.has(name) { return Err("output " + repr(name) + " is never written") }
+        outs.push(env[name])
+    }
+    var m: {str: json.Json} = {}
+    m["version"] = json.Json.Int(1)
+    var ij: [json.Json] = []
+    for k in 0..ins.len() {
+        ij.push(json.Json.Arr([json.Json.Str(in_names[k]), jints(b.vars[ins[k] - 1].shape), json.Json.Int(ins[k])]))
+    }
+    m["inputs"] = json.Json.Arr(ij)
+    var oj: [json.Json] = []
+    for k in 0..outs.len() {
+        oj.push(json.Json.Arr([json.Json.Str(out_names[k]), jints(b.vars[outs[k] - 1].shape), json.Json.Int(outs[k])]))
+    }
+    m["outputs"] = json.Json.Arr(oj)
+    var bufs: [json.Json] = []
+    for v in b.vars { bufs.push(jints(v.shape)) }
+    m["buffers"] = json.Json.Arr(bufs)
+    m["body"] = plan_body(stmts)
+    return Ok(json.Json.Obj(m))
+}

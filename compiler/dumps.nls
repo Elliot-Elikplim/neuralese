@@ -1,0 +1,1390 @@
+# Text dumps of each pass, in the formats tests/selfhost/dump.py prints for the Python compiler, so the two can be
+# compared line by line. See docs/decisions/0007-self-hosted-compiler.md.
+
+import std.strings
+import source
+import lexer
+import parser
+import ast
+import resolve
+import types
+import tast
+import check
+import cgen
+import jsgen
+import ptx
+import css
+
+# A string with tabs, newlines, carriage returns, backslashes and other control characters written as escapes, so
+# one token is one line.
+pub fn esc(s: str) -> str {
+    let b = bytes(s)
+    var plain = true
+    for c in b {
+        if c < 32 || c == 92 || c == 127 { plain = false }
+    }
+    if plain { return s }
+    var out = bytes.with_capacity(b.len() + 8)
+    let digits = "0123456789abcdef"
+    for c in b {
+        if c == 92 {
+            out.extend_str("\\\\")
+        } else if c == 9 {
+            out.extend_str("\\t")
+        } else if c == 10 {
+            out.extend_str("\\n")
+        } else if c == 13 {
+            out.extend_str("\\r")
+        } else if c < 32 || c == 127 {
+            out.extend_str("\\x")
+            out.extend_str(digits.slice(c / 16, c / 16 + 1))
+            out.extend_str(digits.slice(c % 16, c % 16 + 1))
+        } else {
+            out.push(c)
+        }
+    }
+    return out.to_str().unwrap()
+}
+
+fn show_val(v: lexer.Val) -> str {
+    match v {
+        NoVal => return "-"
+        IntV(s) => return "i:" + s
+        FloatV(f) => return "f:" + str(f)
+        StrV(s) => return "s:" + esc(s)
+        BytesV(b) => return "b:" + b.hex()
+    }
+}
+
+pub fn tokens(text: str) -> str {
+    match lexer.lex(text, 0) {
+        Ok(toks) => {
+            var lines: [str] = []
+            for t in toks {
+                lines.push(t.kind + "\t" + str(t.line) + "\t" + str(t.col) + "\t" + esc(t.text) + "\t" + show_val(t.val))
+            }
+            return strings.join(lines, "\n")
+        }
+        Err(d) => {
+            let files = ["<main>"]
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
+fn error_line(d: source.Diag) -> str {
+    let files = ["<main>"]
+    return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+}
+
+# The syntax tree as one S-expression: (Class line field ...) with the fields in the order of the Python dataclass,
+# lists as [...], pairs and triples as <...>, a type parameter's traits as {name [traits] ...}, strings quoted and
+# a missing part as nil.
+pub fn tree(text: str) -> str {
+    match parser.parse(text, 0) {
+        Ok(prog) => {
+            var o: [str] = []
+            program(o, prog)
+            return strings.join(o, "")
+        }
+        Err(d) => return error_line(d)
+    }
+}
+
+# The program after module loading and name resolution (resolve.nls), written as tree writes a syntax tree. file
+# is the path the program was compiled at ("" for none).
+pub fn resolved(text: str, file: str) -> str {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            var o: [str] = []
+            program(o, prog)
+            return strings.join(o, "")
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
+pub fn q(s: str) -> str { return "\"" + esc(s).replace("\"", "\\\"") + "\"" }
+
+fn flag(b: bool) -> str {
+    if b { return "true" }
+    return "false"
+}
+
+fn opt_str(s: str) -> str {
+    if s == "" { return "nil" }
+    return q(s)
+}
+
+fn head(o: [str], name: str, line: int) {
+    o.push("(")
+    o.push(name)
+    o.push(" ")
+    o.push(str(line))
+}
+
+fn strs(o: [str], xs: [str]) {
+    o.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { o.push(" ") }
+        o.push(q(xs[i]))
+    }
+    o.push("]")
+}
+
+fn bounds(o: [str], bs: [ast.Bound]) {
+    o.push("{")
+    for i in 0..bs.len() {
+        if i > 0 { o.push(" ") }
+        o.push(q(bs[i].param))
+        o.push(" ")
+        strs(o, bs[i].traits)
+    }
+    o.push("}")
+}
+
+fn ty(o: [str], t: ast.Type) {
+    match t {
+        TName(n, args, l) => {
+            head(o, "TName", l)
+            o.push(" " + q(n) + " ")
+            types(o, args)
+        }
+        TList(e, l) => {
+            head(o, "TList", l)
+            o.push(" ")
+            ty(o, e[0])
+        }
+        TFn(ps, ret, l) => {
+            head(o, "TFn", l)
+            o.push(" ")
+            types(o, ps)
+            o.push(" ")
+            opt_ty(o, ret)
+        }
+        TMap(kv, l) => {
+            head(o, "TMap", l)
+            o.push(" ")
+            ty(o, kv[0])
+            o.push(" ")
+            ty(o, kv[1])
+        }
+    }
+    o.push(")")
+}
+
+fn types(o: [str], ts: [ast.Type]) {
+    o.push("[")
+    for i in 0..ts.len() {
+        if i > 0 { o.push(" ") }
+        ty(o, ts[i])
+    }
+    o.push("]")
+}
+
+fn opt_ty(o: [str], ts: [ast.Type]) {
+    if ts.len() == 0 {
+        o.push("nil")
+    } else {
+        ty(o, ts[0])
+    }
+}
+
+fn lit(o: [str], v: ast.LitVal) {
+    match v {
+        LInt(s) => o.push(s + " \"int\"")
+        LFloat(f) => o.push(str(f) + " \"float\"")
+        LStr(s) => o.push(q(s) + " \"str\"")
+        LBytes(b) => o.push("b:" + b.hex() + " \"bytes\"")
+        LBool(b) => o.push(flag(b) + " \"bool\"")
+    }
+}
+
+fn params(o: [str], ps: [ast.Param]) {
+    o.push("[")
+    for i in 0..ps.len() {
+        if i > 0 { o.push(" ") }
+        o.push("<" + q(ps[i].name) + " ")
+        opt_ty(o, ps[i].ty)
+        o.push(">")
+    }
+    o.push("]")
+}
+
+fn expr(o: [str], e: ast.Expr) {
+    match e {
+        Lit(v, l) => {
+            head(o, "Lit", l)
+            o.push(" ")
+            lit(o, v)
+        }
+        Name(id, l) => {
+            head(o, "Name", l)
+            o.push(" " + q(id))
+        }
+        Unary(op, a, l) => {
+            head(o, "Unary", l)
+            o.push(" " + q(op) + " ")
+            expr(o, a[0])
+        }
+        Binary(op, ab, l) => {
+            head(o, "Binary", l)
+            o.push(" " + q(op) + " ")
+            expr(o, ab[0])
+            o.push(" ")
+            expr(o, ab[1])
+        }
+        Call(f, args, l) => {
+            head(o, "Call", l)
+            o.push(" " + q(f) + " ")
+            exprs(o, args)
+        }
+        Method(obj, name, args, l) => {
+            head(o, "Method", l)
+            o.push(" ")
+            expr(o, obj[0])
+            o.push(" " + q(name) + " ")
+            exprs(o, args)
+        }
+        Field(obj, name, l) => {
+            head(o, "Field", l)
+            o.push(" ")
+            expr(o, obj[0])
+            o.push(" " + q(name))
+        }
+        Index(oi, l) => {
+            head(o, "Index", l)
+            o.push(" ")
+            expr(o, oi[0])
+            o.push(" ")
+            expr(o, oi[1])
+        }
+        Lambda(lam, l) => {
+            head(o, "Lambda", l)
+            o.push(" ")
+            params(o, lam.params)
+            o.push(" ")
+            opt_ty(o, lam.ret)
+            o.push(" ")
+            stmts(o, lam.body)
+            o.push(" " + flag(lam.short))
+        }
+        Invoke(f, args, l) => {
+            head(o, "Invoke", l)
+            o.push(" ")
+            expr(o, f[0])
+            o.push(" ")
+            exprs(o, args)
+        }
+        Try(a, l) => {
+            head(o, "Try", l)
+            o.push(" ")
+            expr(o, a[0])
+        }
+        ListLit(items, l) => {
+            head(o, "ListLit", l)
+            o.push(" ")
+            exprs(o, items)
+        }
+        MapLit(ks, vs, l) => {
+            head(o, "MapLit", l)
+            o.push(" [")
+            for i in 0..ks.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<")
+                expr(o, ks[i])
+                o.push(" ")
+                expr(o, vs[i])
+                o.push(">")
+            }
+            o.push("]")
+        }
+        StructLit(name, names, vs, l) => {
+            head(o, "StructLit", l)
+            o.push(" " + q(name) + " [")
+            for i in 0..names.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<" + q(names[i]) + " ")
+                expr(o, vs[i])
+                o.push(">")
+            }
+            o.push("]")
+        }
+    }
+    o.push(")")
+}
+
+fn exprs(o: [str], es: [ast.Expr]) {
+    o.push("[")
+    for i in 0..es.len() {
+        if i > 0 { o.push(" ") }
+        expr(o, es[i])
+    }
+    o.push("]")
+}
+
+fn pattern(o: [str], p: ast.Pattern) {
+    match p {
+        PVariant(name, binds, l) => {
+            head(o, "PVariant", l)
+            o.push(" " + q(name) + " ")
+            strs(o, binds)
+        }
+        PLit(e, l) => {
+            head(o, "PLit", l)
+            o.push(" ")
+            expr(o, e)
+        }
+        PWild(l) => head(o, "PWild", l)
+    }
+    o.push(")")
+}
+
+fn stmt(o: [str], s: ast.Stmt) {
+    match s {
+        Let(name, mutable, t, value, l) => {
+            head(o, "Let", l)
+            o.push(" " + q(name) + " " + flag(mutable) + " ")
+            opt_ty(o, t)
+            o.push(" ")
+            expr(o, value)
+        }
+        Assign(target, op, value, l) => {
+            head(o, "Assign", l)
+            o.push(" ")
+            expr(o, target)
+            o.push(" " + q(op) + " ")
+            expr(o, value)
+        }
+        If(cond, then_body, other, l) => {
+            head(o, "If", l)
+            o.push(" ")
+            expr(o, cond)
+            o.push(" ")
+            stmts(o, then_body)
+            o.push(" ")
+            stmts(o, other)
+        }
+        While(cond, body, l) => {
+            head(o, "While", l)
+            o.push(" ")
+            expr(o, cond)
+            o.push(" ")
+            stmts(o, body)
+        }
+        ForRange(v, lo, hi, body, l) => {
+            head(o, "ForRange", l)
+            o.push(" " + q(v) + " ")
+            expr(o, lo)
+            o.push(" ")
+            expr(o, hi)
+            o.push(" ")
+            stmts(o, body)
+        }
+        ForEach(v, seq, body, l) => {
+            head(o, "ForEach", l)
+            o.push(" " + q(v) + " ")
+            expr(o, seq)
+            o.push(" ")
+            stmts(o, body)
+        }
+        Return(value, l) => {
+            head(o, "Return", l)
+            o.push(" ")
+            if value.len() == 0 {
+                o.push("nil")
+            } else {
+                expr(o, value[0])
+            }
+        }
+        Break(l) => head(o, "Break", l)
+        Continue(l) => head(o, "Continue", l)
+        ExprStmt(e, l) => {
+            head(o, "ExprStmt", l)
+            o.push(" ")
+            expr(o, e)
+        }
+        Match(subject, arms, l) => {
+            head(o, "Match", l)
+            o.push(" ")
+            expr(o, subject)
+            o.push(" [")
+            for i in 0..arms.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<")
+                pattern(o, arms[i].pat)
+                o.push(" ")
+                stmts(o, arms[i].body)
+                o.push(">")
+            }
+            o.push("]")
+        }
+    }
+    o.push(")")
+}
+
+fn stmts(o: [str], ss: [ast.Stmt]) {
+    o.push("[")
+    for i in 0..ss.len() {
+        if i > 0 { o.push(" ") }
+        stmt(o, ss[i])
+    }
+    o.push("]")
+}
+
+fn func(o: [str], f: ast.Func) {
+    head(o, "Func", f.line)
+    o.push(" " + q(f.name) + " [")
+    for i in 0..f.params.len() {
+        if i > 0 { o.push(" ") }
+        o.push("<" + q(f.params[i].name) + " ")
+        ty(o, f.params[i].ty[0])
+        o.push(">")
+    }
+    o.push("] ")
+    opt_ty(o, f.ret)
+    o.push(" ")
+    if f.has_body {
+        stmts(o, f.body)
+    } else {
+        o.push("nil")
+    }
+    o.push(" " + opt_str(f.self_mode) + " " + opt_str(f.owner) + " ")
+    strs(o, f.tparams)
+    o.push(" ")
+    strs(o, f.owner_params)
+    o.push(" " + flag(f.public) + " " + flag(f.is_extern) + " ")
+    bounds(o, f.bounds)
+    o.push(" ")
+    bounds(o, f.owner_bounds)
+    o.push(" " + opt_str(f.trait_name))
+    if f.module.len() > 0 { o.push(" " + q(f.module[0])) }
+    if f.kernel { o.push(" kernel") }
+    o.push(")")
+}
+
+fn funcs(o: [str], fs: [ast.Func]) {
+    o.push("[")
+    for i in 0..fs.len() {
+        if i > 0 { o.push(" ") }
+        func(o, fs[i])
+    }
+    o.push("]")
+}
+
+# [(Attr line "name" [<key kind value> ...]) ...], a missing key printed as nil.
+fn attrs(o: [str], xs: [ast.Attr]) {
+    o.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { o.push(" ") }
+        head(o, "Attr", xs[i].line)
+        o.push(" " + q(xs[i].name) + " [")
+        let args = xs[i].args
+        for j in 0..args.len() {
+            if j > 0 { o.push(" ") }
+            var key = "nil"
+            if args[j].key.len() > 0 { key = q(args[j].key[0]) }
+            o.push("<" + key + " " + q(args[j].kind) + " ")
+            match args[j].val {
+                AText(v) => o.push(q(v))
+                AInt(d) => o.push(d)
+                AFloat(f) => o.push(str(f))
+                ABool(b) => o.push(flag(b))
+            }
+            o.push(">")
+        }
+        o.push("])")
+    }
+    o.push("]")
+}
+
+# {"name" [attrs] ...}: Python's field_attrs and variant_attrs.
+fn named_attrs(o: [str], xs: [ast.NamedAttrs]) {
+    o.push("{")
+    for i in 0..xs.len() {
+        if i > 0 { o.push(" ") }
+        o.push(q(xs[i].name) + " ")
+        attrs(o, xs[i].attrs)
+    }
+    o.push("}")
+}
+
+fn program(o: [str], p: ast.Program) {
+    o.push("(Program 1 [")
+    for i in 0..p.structs.len() {
+        let s = p.structs[i]
+        if i > 0 { o.push(" ") }
+        head(o, "Struct", s.line)
+        o.push(" " + q(s.name) + " [")
+        for j in 0..s.fields.len() {
+            if j > 0 { o.push(" ") }
+            o.push("<" + q(s.fields[j].name) + " ")
+            ty(o, s.fields[j].ty)
+            o.push(" " + str(s.fields[j].line) + ">")
+        }
+        o.push("] ")
+        strs(o, s.tparams)
+        o.push(" " + flag(s.public) + " ")
+        bounds(o, s.bounds)
+        o.push(" ")
+        attrs(o, s.attrs)
+        o.push(" ")
+        named_attrs(o, s.field_attrs)
+        o.push(")")
+    }
+    o.push("] ")
+    funcs(o, p.funcs)
+    o.push(" [")
+    for i in 0..p.enums.len() {
+        let e = p.enums[i]
+        if i > 0 { o.push(" ") }
+        head(o, "Enum", e.line)
+        o.push(" " + q(e.name) + " [")
+        for j in 0..e.variants.len() {
+            if j > 0 { o.push(" ") }
+            o.push("<" + q(e.variants[j].name) + " ")
+            types(o, e.variants[j].types)
+            o.push(" " + str(e.variants[j].line) + ">")
+        }
+        o.push("] ")
+        strs(o, e.tparams)
+        o.push(" " + flag(e.public) + " ")
+        bounds(o, e.bounds)
+        o.push(" ")
+        attrs(o, e.attrs)
+        o.push(" ")
+        named_attrs(o, e.variant_attrs)
+        o.push(")")
+    }
+    o.push("] ")
+    funcs(o, p.methods)
+    o.push(" [")
+    for i in 0..p.imports.len() {
+        let im = p.imports[i]
+        if i > 0 { o.push(" ") }
+        o.push("<" + q(im.path) + " " + q(im.alias) + " " + str(im.line) + ">")
+    }
+    o.push("] [")
+    for i in 0..p.traits.len() {
+        let t = p.traits[i]
+        if i > 0 { o.push(" ") }
+        head(o, "Trait", t.line)
+        o.push(" " + q(t.name) + " ")
+        funcs(o, t.methods)
+        o.push(" " + flag(t.public) + " ")
+        strs(o, t.supers)
+        o.push(")")
+    }
+    o.push("] [")
+    for i in 0..p.trait_impls.len() {
+        let t = p.trait_impls[i]
+        if i > 0 { o.push(" ") }
+        head(o, "TraitImpl", t.line)
+        o.push(" " + q(t.trait_name) + " " + q(t.owner) + " ")
+        strs(o, t.owner_params)
+        o.push(" ")
+        bounds(o, t.owner_bounds)
+        o.push(" ")
+        funcs(o, t.methods)
+        o.push(")")
+    }
+    o.push("] [")
+    for i in 0..p.components.len() {
+        if i > 0 { o.push(" ") }
+        component(o, p.components[i])
+    }
+    o.push("])")
+}
+
+# (Component line "name" [<"prop" type default line> ...] [states] [lets] [funcs] [handlers] [view] pub)
+fn component(o: [str], c: ast.Component) {
+    head(o, "Component", c.line)
+    o.push(" " + q(c.name) + " [")
+    for i in 0..c.params.len() {
+        let pm = c.params[i]
+        if i > 0 { o.push(" ") }
+        o.push("<" + q(pm.name) + " ")
+        ty(o, pm.ty)
+        o.push(" ")
+        opt_expr(o, pm.default)
+        o.push(" " + str(pm.line) + ">")
+    }
+    o.push("] [")
+    for i in 0..c.states.len() {
+        let st = c.states[i]
+        if i > 0 { o.push(" ") }
+        head(o, "State", st.line)
+        o.push(" " + q(st.name) + " ")
+        opt_ty(o, st.ty)
+        o.push(" ")
+        expr(o, st.value)
+        o.push(")")
+    }
+    o.push("] ")
+    stmts(o, c.lets)
+    o.push(" ")
+    funcs(o, c.funcs)
+    o.push(" [")
+    for i in 0..c.handlers.len() {
+        let h = c.handlers[i]
+        if i > 0 { o.push(" ") }
+        head(o, "Handler", h.line)
+        o.push(" " + q(h.event) + " ")
+        if h.target.len() == 0 { o.push("nil") } else { o.push(q(h.target[0])) }
+        o.push(" ")
+        stmts(o, h.body)
+        o.push(")")
+    }
+    o.push("] ")
+    markups(o, c.view)
+    o.push(" " + flag(c.public))
+    if c.module.len() > 0 { o.push(" " + q(c.module[0])) }
+    o.push(")")
+}
+
+fn opt_expr(o: [str], es: [ast.Expr]) {
+    if es.len() == 0 {
+        o.push("nil")
+    } else {
+        expr(o, es[0])
+    }
+}
+
+fn markups(o: [str], ms: [ast.Markup]) {
+    o.push("[")
+    for i in 0..ms.len() {
+        if i > 0 { o.push(" ") }
+        markup(o, ms[i])
+    }
+    o.push("]")
+}
+
+fn markup(o: [str], m: ast.Markup) {
+    match m {
+        Element(tag, attrs, children, l) => {
+            head(o, "Element", l)
+            o.push(" " + q(tag) + " [")
+            for i in 0..attrs.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<" + q(attrs[i].name) + " ")
+                expr(o, attrs[i].value)
+                o.push(" " + str(attrs[i].line) + ">")
+            }
+            o.push("] ")
+            markups(o, children)
+        }
+        Text(v, l) => {
+            head(o, "Text", l)
+            o.push(" " + q(v))
+        }
+        Embed(e, l) => {
+            head(o, "Embed", l)
+            o.push(" ")
+            expr(o, e)
+        }
+        MIf(cond, then, other, l) => {
+            head(o, "MIf", l)
+            o.push(" ")
+            expr(o, cond)
+            o.push(" ")
+            markups(o, then)
+            o.push(" ")
+            markups(o, other)
+        }
+        MFor(v, seq, hi, body, l) => {
+            head(o, "MFor", l)
+            o.push(" " + q(v) + " ")
+            expr(o, seq)
+            o.push(" ")
+            opt_expr(o, hi)
+            o.push(" ")
+            markups(o, body)
+        }
+    }
+    o.push(")")
+}
+
+# The program after type checking, in the format of dump.py's checked stage: the types the C output needs, whether
+# threads are used, the extern functions, and every function with each expression's type.
+pub fn checked(text: str, file: str) -> str {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            if files.len() == 0 { files.push("<main>") }
+            match check.check(prog, files) {
+                Ok(c) => return checked_text(c)
+                Err(d) => return "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+            }
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
+# The C program for text, or the error as the neuralese command prints it ("FILE: line N: ..." for the main file).
+pub fn compile(text: str, file: str) -> Result<str, str> {
+    let out = c(text, file)
+    if !out.starts_with("error\t") { return Ok(out) }
+    var msg = out
+    for _ in 0..3 {
+        match msg.find("\t") {
+            Some(i) => { msg = msg.slice(i + 1, msg.len()) }
+            None => {}
+        }
+    }
+    if msg.starts_with("line ") { return Err(file + ": " + msg) }
+    return Err(msg)
+}
+
+# "ok" when the program loads and type checks, components included (what `neuralese check` asks); errors as in
+# checked().
+pub fn check_text(text: str, file: str) -> str {
+    var files: [str] = []
+    match load_checked(text, file, files) {
+        Ok(_) => return "ok"
+        Err(e) => return e
+    }
+}
+
+# The C program for FILE, as the Python compiler's to_c gives it; errors as in checked(). A program with a component
+# runs in the browser, so it gets to_c's error instead.
+pub fn c(text: str, file: str) -> str {
+    var files: [str] = []
+    match load_checked(text, file, files) {
+        Ok(ck) => {
+            if ck.components.len() > 0 {  # front-end code (decision 0006) runs in the browser
+                let k = ck.components[0]
+                let d = source.diag("component " + k.name + " runs in the browser and has no native version; build " +
+                                    "it for the web with `neuralese build --web` (docs/reference/web.md)", k.line, 0)
+                return "error\t" + str(k.line % source.stride()) + "\t0\t" + source.render(d, files)
+            }
+            for x in ck.externs {
+                if ck.js_externs.has(x.name) {
+                    let d = source.diag("extern fn " + x.name + " is a JavaScript function for web programs (neuralese " +
+                                        "build --web)", x.line, 0)
+                    return "error\t" + str(x.line % source.stride()) + "\t0\t" + source.render(d, files)
+                }
+                if x.name.starts_with("nls_web_gpu_") {
+                    let d = source.diag("std.webgpu is for web programs (neuralese build --web); native GPU code " +
+                                        "uses std.gpu", x.line, 0)
+                    return "error\t" + str(x.line % source.stride()) + "\t0\t" + source.render(d, files)
+                }
+                if x.name.starts_with("nls_web_gl_") {
+                    let d = source.diag("std.webgl is for web programs (neuralese build --web)", x.line, 0)
+                    return "error\t" + str(x.line % source.stride()) + "\t0\t" + source.render(d, files)
+                }
+                if x.name.starts_with("nls_web_") {
+                    let d = source.diag("std.web is for web programs (neuralese build --web); a native program uses " +
+                                        "std.http", x.line, 0)
+                    return "error\t" + str(x.line % source.stride()) + "\t0\t" + source.render(d, files)
+                }
+            }
+            return cgen.generate(ck, files, cgen.runtime_dir())
+        }
+        Err(e) => return e
+    }
+}
+
+# The JavaScript program for FILE, as the Python compiler's to_js gives it (compiler/jsgen.nls); errors as in
+# checked(), and "unsupported\tLINE\tMESSAGE\tTEXT" for a program the JavaScript target cannot run with the native
+# meaning (TEXT is the error as shown, with its file and line).
+pub fn js(text: str, file: str) -> str {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            if files.len() == 0 { files.push("<main>") }
+            match check.check(prog, files) {
+                Ok(ck) => return js_out(jsgen.generate(ck, files, cgen.runtime_dir()), files)
+                Err(d) => return "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+            }
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
+# The web program for FILE (one JavaScript module that imports React), as the Python compiler's to_web gives it, with
+# the component App as the page; output as js() gives it.
+pub fn web(text: str, file: str) -> str {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            if files.len() == 0 { files.push("<main>") }
+            match check.check(prog, files) {
+                Ok(ck) => return js_out(jsgen.web(ck, files, cgen.runtime_dir(), "App"), files)
+                Err(d) => return "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+            }
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
+# What a web build needs: the module `nlsc web` prints (or its error or unsupported line), and the page's stylesheet
+# with its notes (css.nls), "" when nothing is styled.
+# theme is the program's theme as a Tailwind @theme block (css.tailwind_theme), "" without a theme block.
+# page is the text of the program's site block and page_line its line, "" and 0 without one (webbuild.nls).
+# routes are the program's pages (page "/path" => Component), none for a program with one page, App.
+pub struct WebPage { js: str, css: str, notes: [str], theme: str, page: str, page_line: int, routes: [ast.Route] }
+
+pub fn web_page(text: str, file: str) -> WebPage {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            if files.len() == 0 { files.push("<main>") }
+            match check.check(prog, files) {
+                Ok(ck) => {
+                    let js = js_out(jsgen.web(ck, files, cgen.runtime_dir(), "App"), files)
+                    if js.starts_with("unsupported\t") { return WebPage { js: js, css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] } }
+                    var tw = ""
+                    match css.tailwind_theme(ck.themes) {
+                        Ok(t) => { tw = t }
+                        Err(_) => {}  # the same error comes from web_css below
+                    }
+                    match jsgen.web_css(ck, "App") {
+                        Ok(s) => {
+                            if ck.sites.len() > 1 {
+                                let d = source.diag("a program has one site block, and another is on line " +
+                                                    str(ck.sites[0].line), ck.sites[1].line, 0)
+                                let e = "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+                                return WebPage { js: e, css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] }
+                            }
+                            var pt = ""
+                            var pl = 0
+                            if ck.sites.len() == 1 {
+                                pt = ck.sites[0].text
+                                pl = ck.sites[0].line
+                            }
+                            return WebPage { js: js, css: s.css, notes: s.notes, theme: tw, page: pt, page_line: pl, routes: ck.routes }
+                        }
+                        Err(d) => {
+                            let e = "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+                            return WebPage { js: e, css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] }
+                        }
+                    }
+                }
+                Err(d) => {
+                    let e = "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+                    return WebPage { js: e, css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] }
+                }
+            }
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            let e = "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+            return WebPage { js: e, css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] }
+        }
+    }
+    return WebPage { js: "", css: "", notes: [], theme: "", page: "", page_line: 0, routes: [] }
+}
+
+fn js_out(out: jsgen.JsOut, files: [str]) -> str {
+    if out.unsupported {
+        var text = out.msg
+        if out.line != 0 { text = source.where_at(out.line, files) + ": " + out.msg }
+        return "unsupported\t" + str(out.line) + "\t" + out.msg + "\t" + text
+    }
+    return out.text
+}
+
+# Load and check text. A program that uses the GPU gets std.gpu as well when it did not import it, because the
+# runtime launches the kernels written there (matmul without cuBLAS). Errors in the form c() returns.
+fn load_checked(text: str, file: str, files: [str]) -> Result<tast.Checked, str> {
+    var extra: [str] = []
+    for _ in 0..2 {
+        match resolve.load_with(text, file, resolve.std_dir(), files, extra) {
+            Ok(prog) => {
+                if files.len() == 0 { files.push("<main>") }
+                match check.check(prog, files) {
+                    Ok(ck) => {
+                        var has = false
+                        for f in files { if f == "std/gpu.nls" { has = true } }
+                        if !ck.uses_gpu || has { return Ok(ck) }
+                        extra = ["std.gpu"]
+                    }
+                    Err(d) => return Err("error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files))
+                }
+            }
+            Err(d) => {
+                if files.len() == 0 { files.push("<main>") }
+                return Err("error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files))
+            }
+        }
+    }
+    return Err("error\t0\t0\tstd.gpu was added and the program still does not load it")
+}
+
+# The PTX module for the kernels in text (docs/decisions/0012-gpu.md); errors as in checked().
+pub fn ptx_text(text: str, file: str) -> str {
+    var files: [str] = []
+    match load_checked(text, file, files) {
+        Ok(ck) => return ptx.module(cgen.kernels(ck, files, cgen.runtime_dir()), ck.devices).text
+        Err(e) => return e
+    }
+}
+
+fn tys(ts: [types.Ty]) -> str {
+    var parts: [str] = []
+    for t in ts { parts.push(types.key(t)) }
+    return strings.join(parts, " ")
+}
+
+fn checked_text(c: tast.Checked) -> str {
+    var out: [str] = []
+    for s in c.structs {
+        var parts: [str] = []
+        for i in 0..s.fields.len() { parts.push("<" + q(s.fields[i]) + " " + types.key(s.types[i]) + ">") }
+        out.push("struct " + q(s.name) + " [" + strings.join(parts, " ") + "]")
+    }
+    for e in c.enums {
+        var parts: [str] = []
+        for i in 0..e.variants.len() { parts.push("<" + q(e.variants[i]) + " [" + tys(e.payloads[i]) + "]>") }
+        out.push("enum " + q(e.name) + " [" + strings.join(parts, " ") + "]")
+    }
+    for i in c.inst { out.push("inst " + q(i.name) + " " + q(i.base) + " [" + tys(i.args) + "]") }
+    var lists: [str] = []
+    for t in c.list_types { lists.push("list " + types.key(t)) }
+    sort_strs(lists)
+    for l in lists { out.push(l) }
+    var maps: [str] = []
+    for t in c.map_types { maps.push("map " + types.key(t)) }
+    sort_strs(maps)
+    for m in maps { out.push(m) }
+    out.push("threads " + flag(c.uses_threads))
+    out.push("tasks " + flag(c.uses_tasks))
+    out.push("tensors " + flag(c.uses_tensors))
+    for f in c.externs {
+        var o: [str] = []
+        cfunc(o, f, false)
+        out.push("extern " + strings.join(o, ""))
+    }
+    for f in c.funcs {
+        var o: [str] = []
+        cfunc(o, f, true)
+        out.push("func " + strings.join(o, ""))
+    }
+    for k in c.components {
+        var o: [str] = []
+        ccomponent(o, k)
+        out.push("component " + strings.join(o, ""))
+    }
+    return strings.join(out, "\n")
+}
+
+# A checked component: props (type and default), state, lets, functions, handlers and the view.
+fn ccomponent(o: [str], c: tast.TComponent) {
+    o.push("(Component " + str(c.line) + " " + q(c.name) + " " + q(c.module) + " [")
+    for i in 0..c.props.len() {
+        if i > 0 { o.push(" ") }
+        let p = c.props[i]
+        o.push("<" + q(p.name) + " " + types.key(p.ty) + " ")
+        if p.default.len() > 0 { cx(o, p.default[0]) } else { o.push("nil") }
+        o.push(">")
+    }
+    o.push("] [")
+    for i in 0..c.states.len() {
+        if i > 0 { o.push(" ") }
+        let st = c.states[i]
+        o.push("<" + q(st.name) + " " + types.key(st.ty) + " ")
+        cx(o, st.value)
+        o.push(">")
+    }
+    o.push("] ")
+    cstmts(o, c.lets)
+    o.push(" [")
+    for i in 0..c.funcs.len() {
+        if i > 0 { o.push(" ") }
+        cfunc(o, c.funcs[i], true)
+    }
+    o.push("] [")
+    for i in 0..c.handlers.len() {
+        if i > 0 { o.push(" ") }
+        let h = c.handlers[i]
+        o.push("(On " + str(h.line) + " " + q(h.event) + " ")
+        if h.target.len() > 0 { o.push(q(h.target[0])) } else { o.push("nil") }
+        o.push(" ")
+        cstmts(o, h.body)
+        o.push(")")
+    }
+    o.push("] ")
+    cmarkups(o, c.view)
+    o.push(")")
+}
+
+fn cmarkups(o: [str], ms: [tast.TMarkup]) {
+    o.push("[")
+    for i in 0..ms.len() {
+        if i > 0 { o.push(" ") }
+        cmarkup(o, ms[i])
+    }
+    o.push("]")
+}
+
+fn cmarkup(o: [str], m: tast.TMarkup) {
+    match m {
+        TText(s, l) => o.push("(Text " + str(l) + " " + q(s) + ")")
+        TEmbed(x, l) => {
+            o.push("(Embed " + str(l) + " ")
+            cx(o, x)
+            o.push(")")
+        }
+        TMIf(cond, th, el, l) => {
+            o.push("(MIf " + str(l) + " ")
+            cx(o, cond)
+            o.push(" ")
+            cmarkups(o, th)
+            o.push(" ")
+            cmarkups(o, el)
+            o.push(")")
+        }
+        TMFor(v, seq, body, l) => {
+            o.push("(MFor " + str(l) + " " + q(v) + " ")
+            cxs(o, seq)
+            o.push(" ")
+            cmarkups(o, body)
+            o.push(")")
+        }
+        TElement(tag, comp, attrs, kids, l) => {
+            o.push("(Element " + str(l) + " " + q(tag) + " " + flag(comp) + " [")
+            for i in 0..attrs.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<" + q(attrs[i].name) + " ")
+                cx(o, attrs[i].value)
+                o.push(">")
+            }
+            o.push("] ")
+            cmarkups(o, kids)
+            o.push(")")
+        }
+    }
+}
+
+# Sort in place by byte order, as Python's sorted does for these ASCII lines.
+fn sort_strs(xs: [str]) {
+    for i in 1..xs.len() {
+        let v = xs[i]
+        var j = i - 1
+        while j >= 0 && str_less(v, xs[j]) {
+            xs[j + 1] = xs[j]
+            j = j - 1
+        }
+        xs[j + 1] = v
+    }
+}
+
+fn str_less(a: str, b: str) -> bool {
+    let x = bytes(a)
+    let y = bytes(b)
+    var n = x.len()
+    if y.len() < n { n = y.len() }
+    for i in 0..n {
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    return x.len() < y.len()
+}
+
+fn cfunc(o: [str], f: tast.TFunc, body: bool) {
+    o.push("(Func " + str(f.line) + " " + q(f.name) + " " + q(f.owner) + " " + q(f.self_mode) + " ")
+    if f.self_type.len() > 0 {
+        o.push(types.key(f.self_type[0]))
+    } else {
+        o.push("nil")
+    }
+    o.push(" [")
+    for i in 0..f.params.len() {
+        if i > 0 { o.push(" ") }
+        o.push("<" + q(f.params[i]) + " " + types.key(f.param_types[i]) + ">")
+    }
+    o.push("] " + types.key(f.ret_type) + " " + q(f.module))
+    if body {
+        o.push(" ")
+        cstmts(o, f.body)
+    }
+    o.push(")")
+}
+
+fn lit_value(v: ast.LitVal) -> str {
+    match v {
+        LInt(s) => return s
+        LFloat(f) => return str(f)
+        LStr(s) => return q(s)
+        LBytes(b) => return "b:" + b.hex()
+        LBool(b) => return flag(b)
+    }
+}
+
+fn cxs(o: [str], xs: [tast.X]) {
+    o.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { o.push(" ") }
+        cx(o, xs[i])
+    }
+    o.push("]")
+}
+
+# What a tensor method or Tensor.name(...) call does, as tests/selfhost/dump.py prints it; nil for other calls.
+fn tensor_info(m: tast.MethodX) -> str {
+    if m.tensor_op.len() > 0 {
+        let p = m.tensor_op[0]
+        return q("op " + p.c + " " + p.ret + " " + flag(p.float_only) + " [" + strings.join(p.params, " ") + "] [" +
+                 strings.join(p.lead, " ") + "] [" + strings.join(p.extra, " ") + "]")
+    }
+    if m.tensor_static != "" {
+        var out = "static " + m.tensor_static
+        if m.tensor_from.len() > 0 { out = out + " from " + str(m.tensor_from[0]) + " " + str(m.tensor_from[1]) }
+        return q(out)
+    }
+    return "nil"
+}
+
+fn chead(o: [str], kind: str, l: int, t: types.Ty) {
+    o.push("(" + kind + " " + str(l) + " " + types.key(t))
+}
+
+fn cx(o: [str], e: tast.X) {
+    match e {
+        XLit(v, t, l) => {
+            chead(o, "Lit", l, t)
+            o.push(" " + lit_value(v) + ")")
+        }
+        XName(n, t, l) => {
+            chead(o, "Name", l, t)
+            o.push(" " + q(n) + ")")
+        }
+        XFuncRef(n, t, l) => {
+            chead(o, "FuncRef", l, t)
+            o.push(" " + q(n) + ")")
+        }
+        XEnumLit(en, v, args, t, l) => {
+            chead(o, "EnumLit", l, t)
+            o.push(" " + q(en) + " " + q(v) + " ")
+            cxs(o, args)
+            o.push(")")
+        }
+        XUnary(op, a, t, l) => {
+            chead(o, "Unary", l, t)
+            o.push(" " + q(op) + " ")
+            cx(o, a[0])
+            o.push(")")
+        }
+        XBinary(op, ab, t, l) => {
+            chead(o, "Binary", l, t)
+            o.push(" " + q(op) + " ")
+            cx(o, ab[0])
+            o.push(" ")
+            cx(o, ab[1])
+            o.push(")")
+        }
+        XCall(f, user, ext, args, t, l) => {
+            chead(o, "Call", l, t)
+            o.push(" " + q(f) + " " + flag(user) + " " + flag(ext) + " ")
+            cxs(o, args)
+            o.push(")")
+        }
+        XMethod(m, t, l) => {
+            chead(o, "Method", l, t)
+            o.push(" " + q(m.name) + " " + flag(m.is_static) + " ")
+            if m.is_static {
+                o.push(q(m.type_name))
+            } else {
+                cx(o, m.obj[0])
+            }
+            o.push(" ")
+            cxs(o, m.args)
+            o.push(" ")
+            if m.func.len() > 0 {
+                let f = m.func[0]
+                o.push("(F " + q(f.owner) + " " + q(f.name) + " " + q(f.self_mode) + " [" + tys(f.param_types) + "] " +
+                       types.key(f.ret_type) + ")")
+            } else {
+                o.push("nil")
+            }
+            o.push(" " + opt_str(m.builtin) + " " + flag(m.bytes_static) + " " + tensor_info(m) + ")")
+        }
+        XField(obj, n, t, l) => {
+            chead(o, "Field", l, t)
+            o.push(" ")
+            cx(o, obj[0])
+            o.push(" " + q(n) + ")")
+        }
+        XIndex(oi, t, l) => {
+            chead(o, "Index", l, t)
+            o.push(" ")
+            cx(o, oi[0])
+            o.push(" ")
+            cx(o, oi[1])
+            o.push(")")
+        }
+        XLambda(lx, t, l) => {
+            chead(o, "Lambda", l, t)
+            o.push(" ")
+            strs(o, lx.params)
+            o.push(" [")
+            for i in 0..lx.captures.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<" + q(lx.captures[i].name) + " " + types.key(lx.captures[i].ty) + ">")
+            }
+            o.push("] ")
+            cstmts(o, lx.body)
+            o.push(")")
+        }
+        XInvoke(f, args, t, l) => {
+            chead(o, "Invoke", l, t)
+            o.push(" ")
+            cx(o, f[0])
+            o.push(" ")
+            cxs(o, args)
+            o.push(")")
+        }
+        XTry(a, t, ret, l) => {
+            chead(o, "Try", l, t)
+            o.push(" ")
+            cx(o, a[0])
+            o.push(" " + types.key(ret) + ")")
+        }
+        XList(items, t, l) => {
+            chead(o, "List", l, t)
+            o.push(" ")
+            cxs(o, items)
+            o.push(")")
+        }
+        XMap(ks, vs, t, l) => {
+            chead(o, "Map", l, t)
+            o.push(" [")
+            for i in 0..ks.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<")
+                cx(o, ks[i])
+                o.push(" ")
+                cx(o, vs[i])
+                o.push(">")
+            }
+            o.push("])")
+        }
+        XStructLit(n, fs, vs, _, t, l) => {
+            chead(o, "StructLit", l, t)
+            o.push(" " + q(n) + " [")
+            for i in 0..fs.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<" + q(fs[i]) + " ")
+                cx(o, vs[i])
+                o.push(">")
+            }
+            o.push("])")
+        }
+        XComp(n, kind, t, l) => {
+            chead(o, "Name", l, t)
+            o.push(" " + q(n) + " " + q(kind) + ")")
+        }
+    }
+}
+
+fn cstmts(o: [str], body: [tast.S]) {
+    o.push("[")
+    for i in 0..body.len() {
+        if i > 0 { o.push(" ") }
+        cstmt(o, body[i])
+    }
+    o.push("]")
+}
+
+fn cstmt(o: [str], s: tast.S) {
+    match s {
+        SLet(n, m, t, v, l) => {
+            o.push("(Let " + str(l) + " " + q(n) + " " + flag(m) + " " + types.key(t) + " ")
+            cx(o, v)
+            o.push(")")
+        }
+        SAssign(target, op, v, l) => {
+            o.push("(Assign " + str(l) + " " + q(op) + " ")
+            cx(o, target)
+            o.push(" ")
+            cx(o, v)
+            o.push(")")
+        }
+        SIf(c, a, b, l) => {
+            o.push("(If " + str(l) + " ")
+            cx(o, c)
+            o.push(" ")
+            cstmts(o, a)
+            o.push(" ")
+            cstmts(o, b)
+            o.push(")")
+        }
+        SWhile(c, b, l) => {
+            o.push("(While " + str(l) + " ")
+            cx(o, c)
+            o.push(" ")
+            cstmts(o, b)
+            o.push(")")
+        }
+        SForRange(v, lo, hi, b, l) => {
+            o.push("(ForRange " + str(l) + " " + q(v) + " ")
+            cx(o, lo)
+            o.push(" ")
+            cx(o, hi)
+            o.push(" ")
+            cstmts(o, b)
+            o.push(")")
+        }
+        SForEach(v, seq, b, l) => {
+            o.push("(ForEach " + str(l) + " " + q(v) + " ")
+            cx(o, seq)
+            o.push(" ")
+            cstmts(o, b)
+            o.push(")")
+        }
+        SReturn(v, l) => {
+            o.push("(Return " + str(l) + " ")
+            if v.len() > 0 {
+                cx(o, v[0])
+            } else {
+                o.push("nil")
+            }
+            o.push(")")
+        }
+        SBreak(l) => o.push("(Break " + str(l) + ")")
+        SContinue(l) => o.push("(Continue " + str(l) + ")")
+        SExpr(e, l) => {
+            o.push("(Expr " + str(l) + " ")
+            cx(o, e)
+            o.push(")")
+        }
+        SMatch(subj, arms, l) => {
+            o.push("(Match " + str(l) + " ")
+            cx(o, subj)
+            o.push(" [")
+            for i in 0..arms.len() {
+                if i > 0 { o.push(" ") }
+                o.push("<")
+                match arms[i].pat {
+                    TPVariant(n, binds, pl) => {
+                        o.push("(PVariant " + str(pl) + " " + q(n) + " ")
+                        strs(o, binds)
+                        o.push(")")
+                    }
+                    TPLit(x, pl) => {
+                        o.push("(PLit " + str(pl) + " ")
+                        cx(o, x)
+                        o.push(")")
+                    }
+                    TPWild(pl) => o.push("(PWild " + str(pl) + ")")
+                }
+                o.push(" ")
+                cstmts(o, arms[i].body)
+                o.push(">")
+            }
+            o.push("])")
+        }
+    }
+}

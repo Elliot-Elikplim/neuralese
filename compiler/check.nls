@@ -1,0 +1,3946 @@
+# The type checker, ported from src/neuralese/compiler/typecheck.py.
+#
+# check() takes the merged program from resolve and gives the typed tree (tast.nls): every expression with its type,
+# generic functions, methods and types instantiated for each set of type arguments used, and the list and map types
+# the C output needs. The order of the work, the messages and the side effects follow the Python checker step by
+# step, so both give the same output and the same first error. A failed trial (the checker tries an argument before
+# it knows the types it needs) keeps what it did on the way, as the Python checker does.
+
+import std.strings
+import std.lists
+import ast
+import parser
+import source
+import types
+import tast
+import tensors
+import kir
+import kcheck
+import css
+
+# The prelude: always present.
+fn prelude() -> str {
+    return "\nenum Option<T> { Some(T)  None }\nenum Result<T, E> { Ok(T)  Err(E) }\ntrait Eq { fn eq(self, other: Self) -> bool }\ntrait Ord: Eq { fn cmp(self, other: Self) -> int }\ntrait Num { }\ntrait Hash { }\n"
+}
+
+fn is_prim_name(n: str) -> bool { return n == "int" || n == "float" || n == "bool" || n == "str" || n == "bytes" }
+
+# The primitive types that implement a built-in trait natively.
+fn native(trait_name: str) -> [str] {
+    if trait_name == "Eq" { return ["int", "float", "bool", "str", "bytes"] }
+    if trait_name == "Ord" { return ["int", "float", "str", "bytes"] }
+    if trait_name == "Num" { return ["int", "float"] }
+    if trait_name == "Hash" { return ["int", "str", "bool"] }
+    return []
+}
+
+fn in_list(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+fn native_has(trait_name: str, owner: str) -> bool { return in_list(native(trait_name), owner) }
+
+fn native_ty(trait_name: str, t: types.Ty) -> bool {
+    let n = types.prim_name(t)
+    return n != "" && native_has(trait_name, n)
+}
+
+# "float and int": the types of a native-only trait, sorted.
+fn native_text(trait_name: str) -> str { return strings.join(lists.sorted(native(trait_name)), " and ") }
+
+# Thread, Channel, Mutex, Atomic -> their kind.
+fn handle_kind_of(name: str) -> str {
+    if name == "Thread" { return "thread" }
+    if name == "Channel" { return "chan" }
+    if name == "Mutex" { return "mutex" }
+    if name == "Atomic" { return "atomic" }
+    if name == "Task" { return "task" }
+    return ""
+}
+
+fn is_bitwise(op: str) -> bool {
+    return op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>"
+}
+
+fn is_shift(op: str) -> bool { return op == "<<" || op == ">>" || op == ">>>" }
+
+fn is_math1(n: str) -> bool {
+    return n == "sqrt" || n == "exp" || n == "log" || n == "log1p" || n == "sin" || n == "cos" || n == "tan" || n == "floor" || n == "ceil"
+}
+
+fn is_builtin(n: str) -> bool {
+    if is_math1(n) { return true }
+    return in_list(["print", "channel", "mutex", "atomic", "len", "str", "bytes", "int", "float", "pow", "abs", "min",
+                    "max", "input", "exit", "panic", "ord", "chr", "spawn", "task"], n)
+}
+
+fn is_str_method(n: str) -> bool {
+    return in_list(["len", "contains", "starts_with", "ends_with", "find", "slice", "split", "chars", "bytes", "trim",
+                    "upper", "lower", "replace"], n)
+}
+
+# A built-in method of bytes: its parameter types and its result ("?T" is Option<T>, "[int]" a list of ints).
+struct Sig { params: [str], ret: str }
+
+fn bytes_methods() -> [str] {
+    return ["len", "push", "pop", "clear", "slice", "extend", "extend_str", "copy", "find", "find_byte", "starts_with",
+            "ends_with", "hex", "to_str", "to_list", "fill", "resize", "copy_from", "remove_front", "ct_eq", "uint_be",
+            "uint_le", "put_uint_be", "put_uint_le", "push_uint_be", "push_uint_le"]
+}
+
+fn bytes_sig(n: str) -> Sig {
+    if n == "len" { return Sig { params: [], ret: "int" } }
+    if n == "push" { return Sig { params: ["int"], ret: "void" } }
+    if n == "pop" { return Sig { params: [], ret: "int" } }
+    if n == "clear" { return Sig { params: [], ret: "void" } }
+    if n == "slice" { return Sig { params: ["int", "int"], ret: "bytes" } }
+    if n == "extend" { return Sig { params: ["bytes"], ret: "void" } }
+    if n == "extend_str" { return Sig { params: ["str"], ret: "void" } }
+    if n == "copy" { return Sig { params: [], ret: "bytes" } }
+    if n == "find" { return Sig { params: ["bytes"], ret: "?int" } }
+    if n == "find_byte" { return Sig { params: ["int"], ret: "?int" } }
+    if n == "starts_with" || n == "ends_with" || n == "ct_eq" { return Sig { params: ["bytes"], ret: "bool" } }
+    if n == "hex" { return Sig { params: [], ret: "str" } }
+    if n == "to_str" { return Sig { params: [], ret: "?str" } }
+    if n == "to_list" { return Sig { params: [], ret: "[int]" } }
+    if n == "fill" || n == "resize" || n == "remove_front" { return Sig { params: ["int"], ret: "void" } }
+    if n == "copy_from" { return Sig { params: ["int", "bytes"], ret: "void" } }
+    if n == "uint_be" || n == "uint_le" { return Sig { params: ["int", "int"], ret: "int" } }
+    if n == "put_uint_be" || n == "put_uint_le" { return Sig { params: ["int", "int", "int"], ret: "void" } }
+    if n == "push_uint_be" || n == "push_uint_le" { return Sig { params: ["int", "int"], ret: "void" } }
+    if n == "zeros" || n == "with_capacity" { return Sig { params: ["int"], ret: "bytes" } }
+    return Sig { params: ["str"], ret: "?bytes" }  # from_hex
+}
+
+fn is_bytes_static(n: str) -> bool { return n == "zeros" || n == "with_capacity" || n == "from_hex" }
+
+fn sig_type(s: str) -> types.Ty {
+    if s == "[int]" { return types.list_of(types.prim("int")) }
+    return types.prim(s)
+}
+
+fn plural(n: int) -> str {
+    if n != 1 { return "s" }
+    return ""
+}
+
+fn pick(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}
+
+fn fail(line: int, msg: str) -> source.Diag { return source.diag(msg, line, 0) }
+
+fn repr(s: str) -> str { return source.py_repr(s) }
+
+# The part of a dotted name after its last dot.
+fn last_part(name: str) -> str {
+    let parts = name.split(".")
+    return parts[parts.len() - 1]
+}
+
+fn bounds_for(bs: [ast.Bound], p: str) -> [str] {
+    for b in bs { if b.param == p { return b.traits } }
+    return []
+}
+
+fn cat(a: [str], b: [str]) -> [str] {
+    var out: [str] = []
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    return out
+}
+
+fn copy_map<V>(m: {str: V}) -> {str: V} {
+    var out: {str: V} = {}
+    for k in m { out[k] = m[k] }
+    return out
+}
+
+fn bind_map(names: [str], ts: [types.Ty]) -> {str: types.Ty} {
+    var out: {str: types.Ty} = {}
+    var i = 0
+    while i < names.len() && i < ts.len() {
+        out[names[i]] = ts[i]
+        i += 1
+    }
+    return out
+}
+
+fn type_line(t: ast.Type) -> int {
+    match t {
+        TName(_, _, l) => return l
+        TList(_, l) => return l
+        TFn(_, _, l) => return l
+        TMap(_, l) => return l
+    }
+}
+
+fn stmt_line(s: ast.Stmt) -> int {
+    match s {
+        Let(_, _, _, _, l) => return l
+        Assign(_, _, _, l) => return l
+        If(_, _, _, l) => return l
+        While(_, _, l) => return l
+        ForRange(_, _, _, _, l) => return l
+        ForEach(_, _, _, l) => return l
+        Return(_, l) => return l
+        Break(l) => return l
+        Continue(l) => return l
+        ExprStmt(_, l) => return l
+        Match(_, _, l) => return l
+    }
+}
+
+fn pat_line(p: ast.Pattern) -> int {
+    match p {
+        PVariant(_, _, l) => return l
+        PLit(_, l) => return l
+        PWild(l) => return l
+    }
+}
+
+fn lit_type(v: ast.LitVal) -> types.Ty {
+    match v {
+        LInt(_) => return types.prim("int")
+        LFloat(_) => return types.prim("float")
+        LStr(_) => return types.prim("str")
+        LBytes(_) => return types.prim("bytes")
+        LBool(_) => return types.prim("bool")
+    }
+}
+
+# A key for the set of literals a match has seen, and the literal as Python's repr shows it.
+fn lit_key(v: ast.LitVal) -> str {
+    match v {
+        LInt(s) => return "i" + s
+        LFloat(f) => return "f" + str(f)
+        LStr(s) => return "s" + s
+        LBytes(b) => return "x" + b.hex()
+        LBool(b) => return "b" + pick(b, "True", "False")
+    }
+}
+
+fn lit_repr(v: ast.LitVal) -> str {
+    match v {
+        LInt(s) => return s
+        LFloat(f) => return str(f)
+        LStr(s) => return repr(s)
+        LBytes(b) => return "b'" + b.hex() + "'"
+        LBool(b) => return pick(b, "True", "False")
+    }
+}
+
+fn is_name(e: ast.Expr) -> bool {
+    match e {
+        Name(_, _) => return true
+        _ => return false
+    }
+}
+
+fn name_id(e: ast.Expr) -> str {
+    match e {
+        Name(n, _) => return n
+        _ => return ""
+    }
+}
+
+fn is_empty_list(e: ast.Expr) -> bool {
+    match e {
+        ListLit(items, _) => return items.len() == 0
+        _ => return false
+    }
+}
+
+# Does a checked expression call something (so its value may be dropped)?
+# t.await written as a statement: waits for the task or thread and drops its result.
+fn awaits(x: tast.X) -> bool {
+    match x {
+        XField(obj, name, _, _) => return name == "await" && types.is_handle(tast.ty_of(obj[0]))
+        _ => return false
+    }
+}
+
+fn is_call_x(x: tast.X) -> bool {
+    match x {
+        XCall(_, _, _, _, _, _) => return true
+        XMethod(_, _, _) => return true
+        XInvoke(_, _, _, _) => return true
+        _ => return false
+    }
+}
+
+fn is_place_x(x: tast.X) -> bool {
+    match x {
+        XName(_, _, _) => return true
+        XField(_, _, _, _) => return true
+        XIndex(_, _, _) => return true
+        _ => return false
+    }
+}
+
+fn nil_or(r: [types.Ty]) -> types.Ty {
+    if r.len() == 0 { return types.prim("nil") }
+    return r[0]
+}
+
+# A variable: its type and whether it may be assigned.
+struct Var { ty: types.Ty, mutable: bool }
+
+# A closure being checked: the index of its first scope and the variables it captures, in the order first used.
+struct Lam { first: int, caps: {str: types.Ty} }
+
+# A generic instance: "Pair<int, str>" is Pair with [int, str].
+struct Inst { base: str, args: [types.Ty] }
+
+# A function or method as the checker holds it: the declaration (copied and changed for a generic instance or a
+# trait default), the type parameter bindings it is checked with, and its signature once resolved.
+pub struct FnRec {
+    f: ast.Func
+    tenv: {str: types.Ty}
+    param_types: [types.Ty]
+    ret_type: types.Ty
+    self_type: [types.Ty]
+    used_at: int
+    depth: int                  # how deep a generic instance is: one more than the function that asked for it
+}
+
+# How deep generic instances may nest (typecheck.INSTANCE_DEPTH).
+fn instance_depth() -> int { return 32 }
+
+fn new_rec(f: ast.Func) -> FnRec {
+    var tenv: {str: types.Ty} = {}
+    return FnRec { f: f, tenv: tenv, param_types: [], ret_type: types.prim("void"), self_type: [], used_at: 0, depth: 0 }
+}
+
+fn mod_of(r: FnRec) -> str {
+    if r.f.module.len() == 0 { return "" }
+    return r.f.module[0]
+}
+
+fn label(r: FnRec) -> str {
+    if r.f.owner != "" { return r.f.owner + "." + r.f.name }
+    return r.f.name
+}
+
+fn target_of(r: FnRec) -> tast.Target {
+    return tast.Target { owner: r.f.owner, name: r.f.name, self_mode: r.f.self_mode, param_types: r.param_types,
+                         ret_type: r.ret_type }
+}
+
+fn mkey(owner: str, name: str) -> str { return owner + "\t" + name }
+
+# What a trial records: the bindings found and each argument as checked ([] where it needed the bindings first).
+struct Inferred { bind: {str: types.Ty}, checked: [[tast.X]] }
+
+# The parts of the checker state a generic body checked with open type parameters must not change.
+struct Snap {
+    structs: {str: {str: types.Ty}}
+    enums: {str: {str: [types.Ty]}}
+    funcs: {str: FnRec}
+    methods: {str: FnRec}
+    inst: {str: Inst}
+    pending: [FnRec]
+    list_types: {str: types.Ty}
+    map_types: {str: types.Ty}
+}
+
+# A method call as the checker works on it: the name, the arguments as written, whether it is called on a type (and
+# the name written for it) and the object once checked.
+struct MCtx { name: str, args: [ast.Expr], line: int, is_static: bool, type_name: str, obj: [tast.X] }
+
+fn method_x(c: MCtx, func: [tast.Target], args: [tast.X], builtin: str, bytes_static: bool, ty: types.Ty) -> tast.X {
+    let m = tast.MethodX { name: c.name, is_static: c.is_static, type_name: c.type_name, obj: c.obj, args: args,
+                           func: func, builtin: builtin, bytes_static: bytes_static, tensor_op: [], tensor_static: "",
+                           tensor_from: [] }
+    return tast.X.XMethod(m, ty, c.line)
+}
+
+struct Placed { ty: types.Ty, x: tast.X }
+
+pub struct Checker {
+    files: [str]
+    prog: ast.Program
+    structs: {str: {str: types.Ty}}
+    enums: {str: {str: [types.Ty]}}         # name -> {variant: payload types}, in declaration order
+    methods: {str: FnRec}                   # mkey(owner, name) -> method
+    funcs: {str: FnRec}
+    list_types: {str: types.Ty}
+    map_types: {str: types.Ty}
+    scopes: [{str: Var}]
+    cur: FnRec                              # the function being checked (a closure while its body is)
+    loops: int
+    gstructs: {str: ast.StructDecl}         # generics: checked once for each set of type arguments used
+    genums: {str: ast.EnumDecl}
+    gfuncs: {str: ast.Func}
+    gmethods: {str: {str: ast.Func}}        # generic owner -> {name: method}
+    inst: {str: Inst}
+    tenv: {str: types.Ty}                   # type parameter -> type, inside an instance
+    pending: [FnRec]                        # instances whose bodies still need checking
+    all_funcs: [FnRec]
+    externs: [FnRec]
+    js_externs: {str: str}                  # extern fn ... from "module": the module and export path by name
+    where: int                              # line of the method call being checked
+    lambdas: [Lam]
+    traits: {str: ast.TraitDecl}
+    trait_methods: {str: {str: ast.Func}}
+    impls: {str: ast.TraitImpl}             # mkey(trait, type or generic base) -> impl
+    uses_threads: bool
+    uses_tasks: bool
+    uses_tensors: bool                      # the C output needs runtime/nls_tensor.h
+    tensor_line: int                        # the first line that uses a tensor (the JavaScript target names it)
+    discards: int
+    kernels: {str: kir.KFunc}               # @kernel functions (kcheck.nls), by name
+    devsigs: {str: kir.KSig}                # @device functions' signatures, by name (decision 0014)
+    devices: [kir.KFunc]                    # @device functions, each after the ones it calls
+    uses_gpu: bool                          # the C output needs runtime/nls_gpu.h
+    components: {str: ast.Component}        # components (decision 0006), by program-wide name
+    prop_types: {str: {str: types.Ty}}      # component -> {prop: type}, in the order written
+    comp_names: {str: str}                  # inside a component: name -> "prop", "state", "let" or "fn"
+    tcomps: [tast.TComponent]               # the checked components, in source order
+}
+
+pub fn new_checker(prog: ast.Program, files: [str]) -> Checker {
+    let blank = ast.Func {
+        name: "", params: [], ret: [], body: [], has_body: true, self_mode: "", owner: "", tparams: [],
+        owner_params: [], public: false, is_extern: false, bounds: [], owner_bounds: [], trait_name: "", line: 0,
+        module: [], kernel: false, device: false, js_from: "" }
+    var structs: {str: {str: types.Ty}} = {}
+    var enums: {str: {str: [types.Ty]}} = {}
+    var methods: {str: FnRec} = {}
+    var funcs: {str: FnRec} = {}
+    var list_types: {str: types.Ty} = {}
+    var map_types: {str: types.Ty} = {}
+    var gstructs: {str: ast.StructDecl} = {}
+    var genums: {str: ast.EnumDecl} = {}
+    var gfuncs: {str: ast.Func} = {}
+    var gmethods: {str: {str: ast.Func}} = {}
+    var inst: {str: Inst} = {}
+    var tenv: {str: types.Ty} = {}
+    var traits: {str: ast.TraitDecl} = {}
+    var trait_methods: {str: {str: ast.Func}} = {}
+    var impls: {str: ast.TraitImpl} = {}
+    var kernels: {str: kir.KFunc} = {}
+    var devsigs: {str: kir.KSig} = {}
+    var devices: [kir.KFunc] = []
+    var js_externs: {str: str} = {}
+    var components: {str: ast.Component} = {}
+    var prop_types: {str: {str: types.Ty}} = {}
+    var comp_names: {str: str} = {}
+    return Checker {
+        files: files, prog: prog, structs: structs, enums: enums, methods: methods, funcs: funcs,
+        list_types: list_types, map_types: map_types, scopes: [], cur: new_rec(blank), loops: 0, gstructs: gstructs,
+        genums: genums, gfuncs: gfuncs, gmethods: gmethods, inst: inst, tenv: tenv, pending: [], all_funcs: [],
+        externs: [], js_externs: js_externs, where: 0, lambdas: [], traits: traits, trait_methods: trait_methods, impls: impls,
+        uses_threads: false, uses_tasks: false, uses_tensors: false, tensor_line: 0, discards: 0, kernels: kernels,
+        devsigs: devsigs, devices: devices, uses_gpu: false, components: components, prop_types: prop_types,
+        comp_names: comp_names, tcomps: [] }
+}
+
+impl Checker {
+    # types ----------------------------------------------------------------------------------------------------------
+    fn resolve(var self, t: ast.Type) -> Result<types.Ty, source.Diag> {
+        match t {
+            TName(name, args, line) => {
+                if name == "Atomic" && !self.tenv.has(name) {
+                    if args.len() > 0 { return Err(fail(line, "Atomic takes no type arguments: it holds one int")) }
+                    self.uses_threads = true
+                    return Ok(types.Ty.Handle("atomic", []))
+                }
+                let hk = handle_kind_of(name)
+                if hk != "" && !self.tenv.has(name) {
+                    if args.len() != 1 { return Err(fail(line, name + " takes one type argument: " + name + "<T>")) }
+                    self.uses_threads = true
+                    if name == "Task" { self.uses_tasks = true }
+                    var void = false
+                    match args[0] {
+                        TName(an, aargs, _) => {
+                            void = an == "void" && aargs.len() == 0 && (name == "Thread" || name == "Task")
+                        }
+                        _ => {}
+                    }
+                    if void { return Ok(types.Ty.Handle(hk, [types.prim("void")])) }
+                    let inner = self.resolve(args[0])?
+                    if (name == "Channel" || name == "Mutex") && self.has_task(inner, {}) {
+                        return Err(fail(line, "a " + name + " cannot hold a Task: a task stays on the thread that started it"))
+                    }
+                    return Ok(types.Ty.Handle(hk, [inner]))
+                }
+                if args.len() > 0 && name == "Tensor" && self.builtin_tensor() { return self.tensor_type(args, line) }
+                if args.len() > 0 {
+                    if !self.gstructs.has(name) && !self.genums.has(name) {
+                        if self.structs.has(name) || self.enums.has(name) {
+                            return Err(fail(line, name + " takes no type arguments"))
+                        }
+                        return Err(fail(line, "unknown type " + repr(name)))
+                    }
+                    var targs: [types.Ty] = []
+                    for a in args { targs.push(self.resolve(a)?) }
+                    return self.instantiate(name, targs, line)
+                }
+                if self.tenv.has(name) { return Ok(self.tenv[name]) }
+                if name == "Self" {
+                    return Err(fail(line, "Self names the type an impl or trait is for, and can only be used inside one"))
+                }
+                if is_prim_name(name) { return Ok(types.prim(name)) }
+                if name == "View" && !self.structs.has(name) && !self.enums.has(name) { return Ok(types.prim("View")) }
+                if self.structs.has(name) { return Ok(types.Ty.Struct(name)) }
+                if self.enums.has(name) { return Ok(types.Ty.Enum(name)) }
+                if self.gstructs.has(name) || self.genums.has(name) {
+                    return Err(fail(line, name + " needs type arguments: " + name + "<" +
+                                    strings.join(self.decl_tparams(name), ", ") + ">"))
+                }
+                if name == "Tensor" {
+                    return Err(fail(line, "Tensor needs an element type, like Tensor<f32>, Tensor<i64> or Tensor<f16>"))
+                }
+                if tensors.is_dtype(name) {
+                    return Err(fail(line, name + " is a tensor element type: write Tensor<" + name + ">"))
+                }
+                return Err(fail(line, "unknown type " + repr(name)))
+            }
+            TFn(ps, ret, _) => {
+                var pts: [types.Ty] = []
+                for p in ps { pts.push(self.resolve(p)?) }
+                var r = types.prim("void")
+                if ret.len() > 0 { r = self.resolve(ret[0])? }
+                return Ok(types.Ty.Fun(pts, [r]))
+            }
+            TList(e, _) => {
+                let et = self.resolve(e[0])?
+                return Ok(self.note(types.list_of(et)))
+            }
+            TMap(kv, line) => {
+                let k = self.resolve(kv[0])?
+                if !types.is_key_type(k) && !(types.is_param(k) && in_list(types.bounds_of(k), "Hash")) {
+                    var hint = ""
+                    if types.is_param(k) { hint = "; add the bound " + types.name_of(k) + ": Hash" }
+                    return Err(fail(line, "map keys must be int, str or bool, not " + types.show(k) + hint))
+                }
+                let v = self.resolve(kv[1])?
+                return Ok(self.note(types.map_of(k, v)))
+            }
+        }
+    }
+
+    fn decl_tparams(self, base: str) -> [str] {
+        if self.gstructs.has(base) { return self.gstructs[base].tparams }
+        return self.genums[base].tparams
+    }
+
+    fn decl_bounds(self, base: str) -> [ast.Bound] {
+        if self.gstructs.has(base) { return self.gstructs[base].bounds }
+        return self.genums[base].bounds
+    }
+
+    # generics -------------------------------------------------------------------------------------------------------
+    # The struct or enum type base<args>, made (fields resolved, checked for cycles) the first time it is used.
+    fn instantiate(var self, base: str, args: [types.Ty], line: int) -> Result<types.Ty, source.Diag> {
+        let is_struct = self.gstructs.has(base)
+        let tparams = self.decl_tparams(base)
+        let bounds = self.decl_bounds(base)
+        if args.len() != tparams.len() {
+            return Err(fail(line, base + " takes " + str(tparams.len()) + " type argument" + plural(tparams.len()) +
+                            ", got " + str(args.len())))
+        }
+        for i in 0..tparams.len() {
+            for b in bounds_for(bounds, tparams[i]) {
+                let _ = self.require(line, args[i], b, base + " needs for " + tparams[i])?
+            }
+        }
+        let name = base + "<" + types.show_all(args) + ">"
+        if self.structs.has(name) || self.enums.has(name) { return Ok(self.named(is_struct, name)) }
+        if name.len() > 400 {
+            return Err(fail(line, "the type " + base + " keeps growing as it is expanded (" + name.slice(0, 80) + "...)"))
+        }
+        self.inst[name] = Inst { base: base, args: args }
+        let saved = self.tenv
+        self.tenv = bind_map(tparams, args)
+        if is_struct {
+            var fields: {str: types.Ty} = {}
+            self.structs[name] = fields
+            for fd in self.gstructs[base].fields { fields[fd.name] = self.resolve(fd.ty)? }
+        } else {
+            var vs: {str: [types.Ty]} = {}
+            self.enums[name] = vs
+            for v in self.genums[base].variants {
+                var ts: [types.Ty] = []
+                for t in v.types { ts.push(self.resolve(t)?) }
+                vs[v.name] = ts
+            }
+        }
+        self.tenv = saved
+        let _ = self.no_cycle(name, [name], line)?
+        return Ok(self.named(is_struct, name))
+    }
+
+    fn named(self, is_struct: bool, name: str) -> types.Ty {
+        if is_struct { return types.Ty.Struct(name) }
+        return types.Ty.Enum(name)
+    }
+
+    # Tensor is the built-in type unless the program defines its own.
+    fn builtin_tensor(self) -> bool {
+        return !(self.structs.has("Tensor") || self.enums.has("Tensor") || self.gstructs.has("Tensor") ||
+                 self.genums.has("Tensor"))
+    }
+
+    # The type written Tensor<f32>.
+    fn tensor_type(var self, args: [ast.Type], line: int) -> Result<types.Ty, source.Diag> {
+        if args.len() != 1 {
+            return Err(fail(line, "Tensor takes one element type, like Tensor<f32>, got " + str(args.len())))
+        }
+        var name = ""
+        var bad = true
+        match args[0] {
+            TName(n, a, _) => {
+                name = n
+                bad = !tensors.is_dtype(n) || a.len() > 0
+            }
+            _ => {}
+        }
+        if bad {
+            var shown = name
+            if shown == "" { shown = "this type" }
+            return Err(fail(line, "a tensor holds " + tensors.dtype_list() + ", not " + shown))
+        }
+        self.tensors_used(line)
+        return Ok(types.Ty.Tensor(name))
+    }
+
+    # "Option" for Option<int>; "" for a type that is not a generic instance.
+    fn base_of(self, t: types.Ty) -> str {
+        if (types.is_struct(t) || types.is_enum(t)) && self.inst.has(types.name_of(t)) {
+            return self.inst[types.name_of(t)].base
+        }
+        return ""
+    }
+
+    fn inst_args(self, t: types.Ty) -> [types.Ty] { return self.inst[types.name_of(t)].args }
+
+    # traits ---------------------------------------------------------------------------------------------------------
+    # Whether a type mentions a type parameter (only inside a generic body checked on its own).
+    fn has_param(self, t: types.Ty) -> bool {
+        match t {
+            Param(_, _) => return true
+            List(e) => return self.has_param(e[0])
+            Map(kv) => return self.has_param(kv[0]) || self.has_param(kv[1])
+            Fun(ps, r) => {
+                for p in ps { if self.has_param(p) { return true } }
+                return r.len() > 0 && self.has_param(r[0])
+            }
+            Handle(_, a) => {
+                for x in a { if self.has_param(x) { return true } }
+                return false
+            }
+            Struct(n) => return self.inst_has_param(n)
+            Enum(n) => return self.inst_has_param(n)
+            Prim(_) => return false
+            Tensor(_) => return false
+        }
+    }
+
+    fn inst_has_param(self, n: str) -> bool {
+        if !self.inst.has(n) { return false }
+        for a in self.inst[n].args { if self.has_param(a) { return true } }
+        return false
+    }
+
+    # Whether type t implements a trait: natively, through an impl, or as a type parameter with that bound.
+    fn satisfies(self, t: types.Ty, trait_name: str) -> bool {
+        if types.is_param(t) { return in_list(types.bounds_of(t), trait_name) }
+        if native_ty(trait_name, t) { return true }
+        var owner = ""
+        if types.is_primitive(t) { owner = types.prim_name(t) }
+        if types.is_struct(t) || types.is_enum(t) { owner = types.name_of(t) }
+        if owner != "" && self.impls.has(mkey(trait_name, owner)) { return true }
+        let base = self.base_of(t)
+        if base == "" || !self.impls.has(mkey(trait_name, base)) { return false }
+        let ti = self.impls[mkey(trait_name, base)]
+        let gtp = self.decl_tparams(base)
+        let gb = self.decl_bounds(base)
+        let args = self.inst_args(t)
+        var i = 0
+        while i < ti.owner_params.len() && i < args.len() {
+            let p = ti.owner_params[i]
+            for b in cat(bounds_for(ti.owner_bounds, p), bounds_for(gb, gtp[i])) {
+                if !self.satisfies(args[i], b) { return false }
+            }
+            i += 1
+        }
+        return true
+    }
+
+    fn require(self, line: int, t: types.Ty, trait_name: str, why: str) -> Result<bool, source.Diag> {
+        if self.satisfies(t, trait_name) { return Ok(true) }
+        if types.is_param(t) {
+            let n = types.name_of(t)
+            return Err(fail(line, n + " is not known to implement " + trait_name + ", which " + why +
+                            "; add the bound " + n + ": " + trait_name))
+        }
+        let base = self.base_of(t)
+        if base != "" && self.impls.has(mkey(trait_name, base)) {
+            # impl Show for Box<T: Show> exists, but this Box's argument lacks a bound
+            let ti = self.impls[mkey(trait_name, base)]
+            let gtp = self.decl_tparams(base)
+            let gb = self.decl_bounds(base)
+            let args = self.inst_args(t)
+            var i = 0
+            while i < ti.owner_params.len() && i < args.len() {
+                let p = ti.owner_params[i]
+                for b in cat(bounds_for(ti.owner_bounds, p), bounds_for(gb, gtp[i])) {
+                    if !self.satisfies(args[i], b) {
+                        return Err(fail(line, types.show(t) + " does not implement " + trait_name + ", which " + why +
+                                        ": impl " + trait_name + " for " + base + "<" +
+                                        strings.join(ti.owner_params, ", ") + "> needs " + p + ": " + b + ", and " +
+                                        types.show(args[i]) + " does not implement " + b))
+                    }
+                }
+                i += 1
+            }
+        }
+        var hint = ""
+        if trait_name == "Num" || trait_name == "Hash" {
+            hint = " (only " + native_text(trait_name) + " implement " + trait_name + ")"
+        } else if self.trait_methods.has(trait_name) && (types.is_struct(t) || types.is_enum(t)) {
+            var sigs: [str] = []
+            let ms = self.trait_methods[trait_name]
+            for k in ms {
+                if !ms[k].has_body { sigs.push(self.sig_text(ms[k], types.show(t))) }
+            }
+            if sigs.len() > 0 {
+                hint = "; add impl " + trait_name + " for " + types.show(t) + " { " + strings.join(sigs, "  ") + " }"
+            } else {
+                hint = "; add impl " + trait_name + " for " + types.show(t) + " { }"
+            }
+        }
+        return Err(fail(line, types.show(t) + " does not implement " + trait_name + ", which " + why + hint))
+    }
+
+    # fn cmp(self, other: Point) -> int, as a trait method reads for a given type.
+    fn sig_text(self, m: ast.Func, self_name: str) -> str {
+        var ps: [str] = [pick(m.self_mode == "var", "var self", "self")]
+        for p in m.params { ps.push(p.name + ": " + self.self_written(p.ty[0], self_name)) }
+        var out = "fn " + m.name + "(" + strings.join(ps, ", ") + ")"
+        if m.ret.len() > 0 { out = out + " -> " + self.self_written(m.ret[0], self_name) }
+        return out
+    }
+
+    fn self_written(self, t: ast.Type, self_name: str) -> str {
+        match t {
+            TName(n, _, _) => { if n == "Self" { return self_name } }
+            _ => {}
+        }
+        return written_plain(t)
+    }
+
+    # Opaque types for type parameters, each carrying the traits it is bounded by: the bounds a generic struct puts
+    # on its own parameters (positional) and the bounds written with the parameters.
+    fn params_for(self, names: [str], positional: [[str]], named: [ast.Bound]) -> {str: types.Ty} {
+        var out: {str: types.Ty} = {}
+        for i in 0..names.len() {
+            var bs: [str] = []
+            if i < positional.len() { bs = cat(bs, positional[i]) }
+            bs = cat(bs, bounds_for(named, names[i]))
+            out[names[i]] = types.Ty.Param(names[i], self.closure(bs))
+        }
+        return out
+    }
+
+    # The traits named and every trait they require (Ord brings Eq), sorted.
+    fn closure(self, ts: [str]) -> [str] {
+        var seen: {str: bool} = {}
+        var todo: [str] = []
+        for t in ts { todo.push(t) }
+        while todo.len() > 0 {
+            let t = todo.pop()
+            if !seen.has(t) {
+                seen[t] = true
+                if self.traits.has(t) { for s in self.traits[t].supers { todo.push(s) } }
+            }
+        }
+        return lists.sorted(seen.keys())
+    }
+
+    fn check_trait_sig(var self, m: FnRec, self_t: types.Ty) -> Result<bool, source.Diag> {
+        let tm = self.trait_methods[m.f.trait_name][m.f.name]
+        let saved = self.tenv
+        var env = copy_map(m.tenv)
+        env["Self"] = self_t
+        self.tenv = env
+        var want_params: [types.Ty] = []
+        for p in tm.params { want_params.push(self.resolve(p.ty[0])?) }
+        var want_ret = types.prim("void")
+        if tm.ret.len() > 0 { want_ret = self.resolve(tm.ret[0])? }
+        self.tenv = saved
+        if m.f.self_mode != tm.self_mode {
+            return Err(fail(m.f.line, m.f.name + " must take " + pick(tm.self_mode == "var", "var self", "self") +
+                            ", as trait " + m.f.trait_name + " declares it"))
+        }
+        if !types.same_all(m.param_types, want_params) || !types.same(m.ret_type, want_ret) {
+            return Err(fail(m.f.line, m.f.name + " does not match trait " + m.f.trait_name + ": it must be " +
+                            self.sig_text(tm, types.show(self_t))))
+        }
+        return Ok(true)
+    }
+
+    fn snapshot(self) -> Snap {
+        var pending: [FnRec] = []
+        for f in self.pending { pending.push(f) }
+        return Snap {
+            structs: copy_map(self.structs), enums: copy_map(self.enums), funcs: copy_map(self.funcs),
+            methods: copy_map(self.methods), inst: copy_map(self.inst), pending: pending,
+            list_types: copy_map(self.list_types), map_types: copy_map(self.map_types) }
+    }
+
+    fn restore(var self, s: Snap) {
+        self.structs = s.structs
+        self.enums = s.enums
+        self.funcs = s.funcs
+        self.methods = s.methods
+        self.inst = s.inst
+        self.pending = s.pending
+        self.list_types = s.list_types
+        self.map_types = s.map_types
+    }
+
+    # Check a generic function, method or trait default once, with its type parameters left open, so its body may
+    # use only what its bounds allow. Nothing it instantiates is kept.
+    fn check_generic(var self, f: ast.Func, tenv: {str: types.Ty}, self_t: [types.Ty]) -> Result<bool, source.Diag> {
+        let snap = self.snapshot()
+        var g = new_rec(f)
+        g.tenv = tenv
+        g.f.tparams = []
+        g = self.sig(g)?
+        if self_t.len() > 0 {
+            g.self_type = self_t
+            if g.f.trait_name != "" { let _ = self.check_trait_sig(g, self_t[0])? }
+        }
+        let _ = self.func(g)?
+        self.restore(snap)
+        return Ok(true)
+    }
+
+    # Match a written type that mentions type parameters against an actual type, filling bind.
+    fn unify(self, tmpl: ast.Type, actual: [types.Ty], params: [str], bind: {str: types.Ty}) {
+        if actual.len() == 0 { return }
+        let a = actual[0]
+        match tmpl {
+            TName(name, args, _) => {
+                if args.len() == 0 && in_list(params, name) {
+                    if !bind.has(name) || (types.is(bind[name], "int") && types.is(a, "float")) { bind[name] = a }
+                    return
+                }
+                let hk = handle_kind_of(name)
+                if hk != "" && types.is_handle(a) {
+                    match a {
+                        Handle(k, inner) => {
+                            if k == hk && args.len() == 1 && inner.len() == 1 { self.unify(args[0], inner, params, bind) }
+                        }
+                        _ => {}
+                    }
+                    return
+                }
+                if args.len() > 0 && self.base_of(a) == name {
+                    let aa = self.inst_args(a)
+                    var i = 0
+                    while i < args.len() && i < aa.len() {
+                        self.unify(args[i], [aa[i]], params, bind)
+                        i += 1
+                    }
+                }
+            }
+            TFn(ps, ret, _) => {
+                match a {
+                    Fun(aps, ar) => {
+                        if ps.len() == aps.len() {
+                            for i in 0..ps.len() { self.unify(ps[i], [aps[i]], params, bind) }
+                            if ret.len() > 0 && ar.len() > 0 { self.unify(ret[0], ar, params, bind) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TList(e, _) => {
+                match a {
+                    List(ae) => self.unify(e[0], ae, params, bind)
+                    _ => {}
+                }
+            }
+            TMap(kv, _) => {
+                match a {
+                    Map(akv) => {
+                        self.unify(kv[0], [akv[0]], params, bind)
+                        self.unify(kv[1], [akv[1]], params, bind)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    # Type arguments for a generic call or literal, from its arguments and the type the context expects. The
+    # arguments are tried first; a closure whose parameter types come from the other arguments is tried second.
+    fn infer(var self, line: int, what: str, params: [str], tmpls: [ast.Type], args: [ast.Expr], ret_tmpl: [ast.Type],
+             want: [types.Ty], example: str) -> Result<Inferred, source.Diag> {
+        var bind: {str: types.Ty} = {}
+        var checked: [[tast.X]] = []
+        var n = args.len()
+        if tmpls.len() < n { n = tmpls.len() }
+        for k in 0..n {
+            match self.expr(args[k], []) {
+                Ok(c) => {
+                    checked.push([c])
+                    self.unify(tmpls[k], [tast.ty_of(c)], params, bind)
+                }
+                Err(_) => checked.push([])
+            }
+        }
+        for k in 0..n {
+            if checked[k].len() == 0 {
+                match args[k] {
+                    Lambda(_, _) => {
+                        match tmpls[k] {
+                            TFn(tps, _, _) => {
+                                let saved = self.tenv
+                                var env = copy_map(self.tenv)
+                                for b in bind { env[b] = bind[b] }
+                                self.tenv = env
+                                var ok = true
+                                var ps: [types.Ty] = []
+                                for p in tps {
+                                    if ok {
+                                        match self.resolve(p) {
+                                            Ok(pt) => ps.push(pt)
+                                            Err(_) => { ok = false }
+                                        }
+                                    }
+                                }
+                                self.tenv = saved
+                                if ok {
+                                    match self.expr_inner(args[k], [types.Ty.Fun(ps, [])]) {
+                                        Ok(c) => {
+                                            checked[k] = [c]
+                                            self.unify(tmpls[k], [tast.ty_of(c)], params, bind)
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ret_tmpl.len() > 0 && want.len() > 0 { self.unify(ret_tmpl[0], want, params, bind) }
+        var missing: [str] = []
+        for p in params { if !bind.has(p) { missing.push(p) } }
+        if missing.len() > 0 {
+            var ex = example
+            if ex == "" && ret_tmpl.len() > 0 { ex = self.written(ret_tmpl[0]) }
+            var tail = "write the type where the value goes"
+            if ex != "" { tail = "write the type where the value goes, e.g. let x: " + ex + " = ..." }
+            return Err(fail(line, "cannot tell what " + strings.join(missing, ", ") + " " +
+                            pick(missing.len() == 1, "is", "are") + " in " + what + "; " + tail))
+        }
+        return Ok(Inferred { bind: bind, checked: checked })
+    }
+
+    # A type as written in the source, type parameters shown as int (for examples in messages).
+    fn written(self, t: ast.Type) -> str {
+        match t {
+            TFn(ps, ret, _) => {
+                var parts: [str] = []
+                for p in ps { parts.push(self.written(p)) }
+                var out = "fn(" + strings.join(parts, ", ") + ")"
+                if ret.len() > 0 { out = out + " -> " + self.written(ret[0]) }
+                return out
+            }
+            TList(e, _) => return "[" + self.written(e[0]) + "]"
+            TMap(kv, _) => return "{" + self.written(kv[0]) + ": " + self.written(kv[1]) + "}"
+            TName(n, args, _) => {
+                if args.len() > 0 {
+                    var parts: [str] = []
+                    for a in args { parts.push(self.written(a)) }
+                    return n + "<" + strings.join(parts, ", ") + ">"
+                }
+                if self.structs.has(n) || self.enums.has(n) || is_prim_name(n) { return n }
+                return "int"
+            }
+        }
+    }
+
+    # Record how deep the new instance f is, and stop when instances keep making deeper ones (typecheck.nest).
+    fn nest(self, f: FnRec, line: int) -> Result<FnRec, source.Diag> {
+        var g = f
+        g.depth = self.cur.depth + 1
+        if g.depth > instance_depth() {
+            let why = "a generic function that calls itself with a growing type (such as T, then [T]) needs a new instance at every level"
+            return Err(fail(line, "generic instances nest more than " + str(instance_depth()) + " deep here: " + why))
+        }
+        return Ok(g)
+    }
+
+    # A method of base<args>, made from the impl the first time it is called.
+    fn generic_method(var self, tname: str, mname: str) -> Result<[FnRec], source.Diag> {
+        if self.methods.has(mkey(tname, mname)) { return Ok([self.methods[mkey(tname, mname)]]) }
+        if !self.inst.has(tname) { return Ok([]) }
+        let ins = self.inst[tname]
+        if !self.gmethods.has(ins.base) || !self.gmethods[ins.base].has(mname) { return Ok([]) }
+        let tmpl = self.gmethods[ins.base][mname]
+        var f = new_rec(tmpl)
+        f.self_type = [self.named(self.structs.has(tname), tname)]
+        f.f.owner = tname
+        var env = bind_map(tmpl.owner_params, ins.args)
+        env["Self"] = f.self_type[0]
+        f.tenv = env
+        f.used_at = self.where
+        f = self.nest(f, self.where)?
+        f = self.sig(f)?
+        self.methods[mkey(tname, mname)] = f
+        self.pending.push(f)
+        return Ok([f])
+    }
+
+    fn generic_func(var self, fname: str, args: [ast.Expr], line: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        let tmpl = self.gfuncs[fname]
+        if args.len() != tmpl.params.len() {
+            return Err(fail(line, fname + " takes " + str(tmpl.params.len()) + " arguments, got " + str(args.len())))
+        }
+        var ptmpls: [ast.Type] = []
+        for p in tmpl.params { ptmpls.push(p.ty[0]) }
+        let inf = self.infer(line, "this call to " + fname, tmpl.tparams, ptmpls, args, tmpl.ret, want, "")?
+        var targs: [types.Ty] = []
+        for p in tmpl.tparams { targs.push(inf.bind[p]) }
+        for i in 0..tmpl.tparams.len() {
+            for b in bounds_for(tmpl.bounds, tmpl.tparams[i]) {
+                let _ = self.require(line, targs[i], b, fname + " needs for " + tmpl.tparams[i])?
+            }
+        }
+        var open = false
+        for a in targs { if self.has_param(a) { open = true } }
+        if open {  # inside a generic body: the types are enough, no instance
+            let saved = self.tenv
+            self.tenv = bind_map(tmpl.tparams, targs)
+            var pts: [types.Ty] = []
+            for p in tmpl.params { pts.push(self.resolve(p.ty[0])?) }
+            var ret = types.prim("void")
+            if tmpl.ret.len() > 0 { ret = self.resolve(tmpl.ret[0])? }
+            self.tenv = saved
+            let xs = self.finish_args(args, inf.checked, pts)?
+            return Ok(tast.X.XCall(fname, true, false, xs, ret, line))
+        }
+        let name = fname + "<" + types.show_all(targs) + ">"
+        if !self.funcs.has(name) {
+            var f = new_rec(tmpl)
+            f.f.name = name
+            f.tenv = bind_map(tmpl.tparams, targs)
+            f.f.tparams = []
+            f.used_at = line
+            f = self.nest(f, line)?
+            f = self.sig(f)?
+            self.funcs[name] = f
+            self.pending.push(f)
+        }
+        let f = self.funcs[name]
+        let xs = self.finish_args(args, inf.checked, f.param_types)?
+        return Ok(tast.X.XCall(name, true, false, xs, f.ret_type, line))
+    }
+
+    # The arguments of a generic call: those the trial checked are converted to the parameter types, the others
+    # checked now that the types are known.
+    fn finish_args(var self, args: [ast.Expr], checked: [[tast.X]], pts: [types.Ty]) -> Result<[tast.X], source.Diag> {
+        var out: [tast.X] = []
+        var i = 0
+        while i < args.len() && i < checked.len() && i < pts.len() {
+            if checked[i].len() > 0 {
+                out.push(self.coerce(checked[i][0], pts[i])?)
+            } else {
+                out.push(self.expr(args[i], [pts[i]])?)
+            }
+            i += 1
+        }
+        return Ok(out)
+    }
+
+    fn sig(var self, f: FnRec) -> Result<FnRec, source.Diag> {
+        var g = f
+        let saved = self.tenv
+        self.tenv = f.tenv
+        var pts: [types.Ty] = []
+        for p in f.f.params { pts.push(self.resolve(p.ty[0])?) }
+        g.param_types = pts
+        g.ret_type = types.prim("void")
+        if f.f.ret.len() > 0 { g.ret_type = self.resolve(f.f.ret[0])? }
+        self.tenv = saved
+        return Ok(g)
+    }
+
+    fn note(self, t: types.Ty) -> types.Ty {
+        match t {
+            List(e) => {
+                self.list_types[types.key(t)] = t
+                let _ = self.note(e[0])
+            }
+            Map(kv) => {
+                self.map_types[types.key(t)] = t
+                let _ = self.note(kv[1])
+            }
+            _ => {}
+        }
+        return t
+    }
+
+    # A name as an expression: an XComp when it is a component's own prop, state, let or fn (found in the
+    # component's scope, not shadowed), else an XName.
+    fn name_x(self, n: str, t: types.Ty, l: int) -> tast.X {
+        if self.comp_names.has(n) {
+            var i = self.scopes.len() - 1
+            while i > 0 && !self.scopes[i].has(n) { i -= 1 }
+            if i == 0 { return tast.X.XComp(n, self.comp_names[n], t, l) }
+        }
+        return tast.X.XName(n, t, l)
+    }
+
+    fn find_var(self, name: str) -> [Var] {
+        var i = self.scopes.len() - 1
+        while i >= 0 {
+            if self.scopes[i].has(name) { return [self.scopes[i][name]] }
+            i -= 1
+        }
+        return []
+    }
+
+    # program --------------------------------------------------------------------------------------------------------
+    fn run(var self) -> Result<[tast.TFunc], source.Diag> {
+        var pre = ast.Program { structs: [], funcs: [], enums: [], methods: [], imports: [], traits: [], trait_impls: [], components: [], themes: [], routes: [], sites: [] }
+        match parser.parse(prelude(), 0) {
+            Ok(p) => { pre = p }
+            Err(_) => {}
+        }
+        for s in self.prog.structs { let _ = self.builtin_name(s.name, s.line)? }
+        for s in self.prog.enums { let _ = self.builtin_name(s.name, s.line)? }
+        var all_enums: [ast.EnumDecl] = []
+        for e in pre.enums { all_enums.push(e) }
+        for e in self.prog.enums { all_enums.push(e) }
+        self.prog.enums = all_enums
+        var seen: {str: bool} = {}
+        for s in self.prog.structs {
+            let _ = self.declare_type(s.name, s.tparams, s.line, seen)?
+            if s.tparams.len() > 0 {
+                self.gstructs[s.name] = s
+            } else {
+                var fields: {str: types.Ty} = {}
+                self.structs[s.name] = fields
+            }
+        }
+        for s in self.prog.enums {
+            let _ = self.declare_type(s.name, s.tparams, s.line, seen)?
+            if s.tparams.len() > 0 {
+                self.genums[s.name] = s
+            } else {
+                var vs: {str: [types.Ty]} = {}
+                self.enums[s.name] = vs
+            }
+        }
+        var plain_structs: [ast.StructDecl] = []
+        for s in self.prog.structs { if s.tparams.len() == 0 { plain_structs.push(s) } }
+        self.prog.structs = plain_structs
+        var plain_enums: [ast.EnumDecl] = []
+        for s in self.prog.enums { if s.tparams.len() == 0 { plain_enums.push(s) } }
+        self.prog.enums = plain_enums
+        for en in self.prog.enums {
+            let vs = self.enums[en.name]
+            for v in en.variants {
+                if vs.has(v.name) {
+                    return Err(fail(v.line, "enum " + en.name + " has two variants named " + repr(v.name)))
+                }
+                var ts: [types.Ty] = []
+                for t in v.types { ts.push(self.resolve(t)?) }
+                vs[v.name] = ts
+            }
+        }
+        for s in self.prog.structs {
+            let fs = self.structs[s.name]
+            for fd in s.fields {
+                if fs.has(fd.name) {
+                    return Err(fail(fd.line, "struct " + s.name + " has two fields named " + repr(fd.name)))
+                }
+                fs[fd.name] = self.resolve(fd.ty)?
+            }
+        }
+        for s in self.prog.structs { let _ = self.no_cycle(s.name, [s.name], s.line)? }  # a value cannot hold itself
+        for s in self.prog.enums { let _ = self.no_cycle(s.name, [s.name], s.line)? }
+        for f in self.prog.funcs {
+            if self.funcs.has(f.name) || self.gfuncs.has(f.name) || self.kernels.has(f.name) || self.devsigs.has(f.name) {
+                return Err(fail(f.line, "function " + repr(f.name) + " is defined twice"))
+            }
+            if is_builtin(f.name) || f.name == "Some" || f.name == "Ok" || f.name == "Err" {
+                return Err(fail(f.line, repr(f.name) + " is a built-in function"))
+            }
+            if f.kernel {
+                if self.kernels.has(f.name) { return Err(fail(f.line, "function " + repr(f.name) + " is defined twice")) }
+                self.uses_gpu = true  # checked below, once every @device function's signature is known
+            } else if f.device {
+                self.devsigs[f.name] = kcheck.signature(f, kir.cname("nlsd_", f.name), f.name)?
+            } else if f.tparams.len() > 0 {
+                if f.name == "main" { return Err(fail(f.line, "main cannot be generic")) }
+                self.gfuncs[f.name] = f
+            } else {
+                let r = self.sig(new_rec(f))?
+                self.funcs[f.name] = r
+                if f.is_extern && f.js_from != "" {
+                    for i in 0..r.param_types.len() {
+                        let t = r.param_types[i]
+                        var ok = self.js_value_ok(t, 0)
+                        if types.is_fn(t) {
+                            let ps = types.fn_params(t)
+                            let rt = types.fn_ret(t)
+                            let one = ps.len() == 1 && types.is_primitive(ps[0]) && !types.is(ps[0], "bytes")
+                            ok = rt.len() > 0 && types.is(rt[0], "void") && (ps.len() == 0 || one)
+                        }
+                        if !ok {
+                            return Err(fail(f.line, "a JavaScript function takes str, int, float, bool, lists, maps with " +
+                                            "str keys and structs of these, or a function taking nothing or one str, int, " +
+                                            "float or bool and returning nothing; not " + types.an(t)))
+                        }
+                    }
+                    let rn = types.prim_name(r.ret_type)
+                    if !(rn == "void" || rn == "str" || rn == "int" || rn == "float" || rn == "bool") {
+                        return Err(fail(f.line, "a JavaScript function returns nothing, str, int, float or bool, not " +
+                                        types.an(r.ret_type)))
+                    }
+                    self.js_externs[f.name] = f.js_from
+                } else if f.is_extern {
+                    var ts: [types.Ty] = []
+                    for t in r.param_types { ts.push(t) }
+                    ts.push(r.ret_type)
+                    for t in ts {
+                        if types.is_tensor(t) && f.name.starts_with("nls_") {  # the runtime's own (std.data batches)
+                            self.uses_tensors = true
+                        } else if types.is_map(t) && f.name.starts_with("nls_") {  # the runtime's accessors (0019)
+                        } else if types.is_fn(t) && f.name.starts_with("nls_web_") {  # std.web: the browser calls back
+                        } else if !c_type(t) {
+                            return Err(fail(f.line, "extern functions take and return int, float, bool, str and lists of those, not " +
+                                            types.show(t)))
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.device_code()?
+        var plain_funcs: [ast.Func] = []
+        for f in self.prog.funcs { if f.tparams.len() == 0 && !f.kernel && !f.device { plain_funcs.push(f) } }
+        self.prog.funcs = plain_funcs
+        var all_traits: [ast.TraitDecl] = []
+        for t in pre.traits { all_traits.push(t) }
+        for t in self.prog.traits { all_traits.push(t) }
+        let _ = self.register_traits(all_traits)?
+        var methods: [ast.Func] = []
+        for m in self.prog.methods { methods.push(m) }
+        for ti in self.prog.trait_impls {
+            for m in self.trait_impl(ti)? { methods.push(m) }
+        }
+        self.prog.methods = methods
+        for ti in self.prog.trait_impls {  # trait Ord: Eq means impl Ord for P needs impl Eq for P too
+            for s in self.traits[ti.trait_name].supers {
+                if !self.impls.has(mkey(s, ti.owner)) && !native_has(s, ti.owner) {
+                    return Err(fail(ti.line, ti.trait_name + " requires " + s + ", so " + ti.owner + " needs impl " + s +
+                                    " for " + ti.owner + " as well"))
+                }
+            }
+        }
+        var concrete: [FnRec] = []
+        for m in self.prog.methods {
+            if self.gstructs.has(m.owner) || self.genums.has(m.owner) {
+                let gtp = self.decl_tparams(m.owner)
+                if m.owner_params.len() != gtp.len() {
+                    return Err(fail(m.line, "write impl " + m.owner + "<" + strings.join(gtp, ", ") + ">: " + m.owner +
+                                    " takes " + str(gtp.len()) + " type argument" + plural(gtp.len())))
+                }
+                if !self.gmethods.has(m.owner) {
+                    var fresh: {str: ast.Func} = {}
+                    self.gmethods[m.owner] = fresh
+                }
+                let ms = self.gmethods[m.owner]
+                if ms.has(m.name) { return Err(fail(m.line, m.owner + " has two methods named " + repr(m.name))) }
+                if self.gstructs.has(m.owner) {
+                    for fd in self.gstructs[m.owner].fields {
+                        if fd.name == m.name {
+                            return Err(fail(m.line, m.owner + " has a field and a method named " + repr(m.name)))
+                        }
+                    }
+                }
+                ms[m.name] = m
+            } else {
+                if m.owner_params.len() > 0 { return Err(fail(m.line, m.owner + " has no type parameters")) }
+                if is_prim_name(m.owner) {
+                    if m.trait_name == "" {
+                        return Err(fail(m.line, "methods cannot be added to " + m.owner +
+                                        " directly; declare a trait and write impl Trait for " + m.owner))
+                    }
+                    if (m.owner == "str" && is_str_method(m.name)) || (m.owner == "bytes" && in_list(bytes_methods(), m.name)) {
+                        return Err(fail(m.line, m.owner + " already has a method named " + repr(m.name)))
+                    }
+                    if m.name == "eq" || m.name == "cmp" {
+                        return Err(fail(m.line, m.owner + " already has a method named " + repr(m.name)))
+                    }
+                } else if !self.structs.has(m.owner) && !self.enums.has(m.owner) {
+                    return Err(fail(m.line, "impl for unknown type " + repr(m.owner)))
+                }
+                if self.methods.has(mkey(m.owner, m.name)) {
+                    return Err(fail(m.line, m.owner + " has two methods named " + repr(m.name)))
+                }
+                if self.structs.has(m.owner) && self.structs[m.owner].has(m.name) {
+                    return Err(fail(m.line, m.owner + " has a field and a method named " + repr(m.name)))
+                }
+                var r = new_rec(m)
+                if is_prim_name(m.owner) {
+                    r.self_type = [types.prim(m.owner)]
+                } else {
+                    r.self_type = [self.named(self.structs.has(m.owner), m.owner)]
+                }
+                var env: {str: types.Ty} = {}
+                env["Self"] = r.self_type[0]
+                r.tenv = env
+                self.methods[mkey(m.owner, m.name)] = r
+                r = self.sig(r)?
+                self.methods[mkey(m.owner, m.name)] = r
+                if m.trait_name != "" { let _ = self.check_trait_sig(r, r.self_type[0])? }
+                concrete.push(r)
+            }
+        }
+        for c in self.prog.components {
+            if self.components.has(c.name) { return Err(fail(c.line, "component " + repr(c.name) + " is defined twice")) }
+            let is_type = self.structs.has(c.name) || self.enums.has(c.name) || self.gstructs.has(c.name) || self.genums.has(c.name)
+            if self.funcs.has(c.name) || self.gfuncs.has(c.name) || is_type {
+                return Err(fail(c.line, repr(c.name) + " is the name of a component and of a " +
+                                pick(is_type, "type", "function")))
+            }
+            self.components[c.name] = c
+        }
+        if !self.funcs.has("main") && self.prog.components.len() == 0 {
+            return Err(fail(1, "a program needs fn main()"))
+        }
+        if self.funcs.has("main") {
+            let mf = self.funcs["main"]
+            if mf.f.params.len() > 0 || !(types.is(mf.ret_type, "void") || types.is(mf.ret_type, "int")) {
+                return Err(fail(mf.f.line, "main takes no parameters and returns nothing or an int (the exit code)"))
+            }
+        }
+        var plain_methods: [ast.Func] = []
+        for r in concrete { plain_methods.push(r.f) }
+        self.prog.methods = plain_methods
+        for f in self.prog.funcs {
+            if f.is_extern { self.externs.push(self.funcs[f.name]) } else { self.all_funcs.push(self.funcs[f.name]) }
+        }
+        for r in concrete { self.all_funcs.push(self.methods[mkey(r.f.owner, r.f.name)]) }
+        let _ = self.check_templates()?
+        var out: [tast.TFunc] = []
+        let first = self.all_funcs.len()
+        for i in 0..first { out.push(self.func(self.all_funcs[i])?) }
+        for c in self.prog.components { let _ = self.component_props(c)? }  # every component's props first
+        for c in self.prog.components { self.tcomps.push(self.component(c)?) }
+        while self.pending.len() > 0 {  # instances can ask for more instances
+            let f = self.pending[0]
+            var rest: [FnRec] = []
+            for i in 1..self.pending.len() { rest.push(self.pending[i]) }
+            self.pending = rest
+            self.all_funcs.push(f)
+            match self.func(f) {
+                Ok(t) => out.push(t)
+                Err(d) => {
+                    return Err(fail(d.line, d.msg + " (in " + label(f) + ", needed at " +
+                                    source.where_at(f.used_at, self.files) + ")"))
+                }
+            }
+        }
+        return Ok(out)
+    }
+
+    fn builtin_name(self, name: str, line: int) -> Result<bool, source.Diag> {
+        if name == "Option" || name == "Result" {
+            return Err(fail(line, name + " is built in: enum Option<T> { Some(T)  None }, enum Result<T, E> { Ok(T)  Err(E) }"))
+        }
+        if handle_kind_of(name) != "" { return Err(fail(line, name + " is a built-in type")) }
+        return Ok(true)
+    }
+
+    fn declare_type(self, name: str, tparams: [str], line: int, seen: {str: bool}) -> Result<bool, source.Diag> {
+        if seen.has(name) { return Err(fail(line, "type " + repr(name) + " is defined twice")) }
+        if is_prim_name(name) { return Err(fail(line, repr(name) + " is a built-in type")) }
+        seen[name] = true
+        for tp in tparams {
+            if is_prim_name(tp) || tp == name { return Err(fail(line, "type parameter " + repr(tp) + " would hide a type")) }
+        }
+        return Ok(true)
+    }
+
+    fn register_traits(var self, ts: [ast.TraitDecl]) -> Result<bool, source.Diag> {
+        for t in ts {
+            if self.traits.has(t.name) { return Err(fail(t.line, "trait " + repr(t.name) + " is defined twice")) }
+            let taken = self.structs.has(t.name) || self.enums.has(t.name) || self.gstructs.has(t.name)
+            if is_prim_name(t.name) || taken || self.genums.has(t.name) {
+                return Err(fail(t.line, repr(t.name) + " is already a type"))
+            }
+            var ms: {str: ast.Func} = {}
+            for f in t.methods {
+                if ms.has(f.name) { return Err(fail(f.line, "trait " + t.name + " has two methods named " + repr(f.name))) }
+                ms[f.name] = f
+            }
+            self.traits[t.name] = t
+            self.trait_methods[t.name] = ms
+        }
+        for t in ts {
+            for s in t.supers {
+                if !self.traits.has(s) { return Err(fail(t.line, "unknown trait " + repr(s))) }
+                if in_list(self.closure([s]), t.name) {
+                    return Err(fail(t.line, "trait " + t.name + " requires itself through " + s))
+                }
+            }
+            for s in self.closure(t.supers) {
+                for n in self.trait_methods[t.name] {
+                    if self.trait_methods[s].has(n) {
+                        return Err(fail(t.line, "trait " + t.name + " and the trait it requires, " + s + ", both declare " +
+                                        repr(n)))
+                    }
+                }
+            }
+        }
+        return Ok(true)
+    }
+
+    # Check impl Trait for Type against the trait, and give its methods with the trait's defaults filled in.
+    fn trait_impl(var self, ti: ast.TraitImpl) -> Result<[ast.Func], source.Diag> {
+        if !self.traits.has(ti.trait_name) { return Err(fail(ti.line, "unknown trait " + repr(ti.trait_name))) }
+        if ti.trait_name == "Num" || ti.trait_name == "Hash" {
+            return Err(fail(ti.line, ti.trait_name + " cannot be implemented; only " + native_text(ti.trait_name) + " have it"))
+        }
+        let generic = self.gstructs.has(ti.owner) || self.genums.has(ti.owner)
+        if native_has(ti.trait_name, ti.owner) {
+            return Err(fail(ti.line, ti.owner + " already implements " + ti.trait_name))
+        }
+        if !generic && !is_prim_name(ti.owner) && !self.structs.has(ti.owner) && !self.enums.has(ti.owner) {
+            return Err(fail(ti.line, "impl for unknown type " + repr(ti.owner)))
+        }
+        if generic {
+            let gtp = self.decl_tparams(ti.owner)
+            if ti.owner_params.len() != gtp.len() {
+                return Err(fail(ti.line, "write impl " + ti.trait_name + " for " + ti.owner + "<" + strings.join(gtp, ", ") +
+                                ">: " + ti.owner + " takes " + str(gtp.len()) + " type argument" + plural(gtp.len())))
+            }
+        }
+        if !generic && ti.owner_params.len() > 0 { return Err(fail(ti.line, ti.owner + " has no type parameters")) }
+        if self.impls.has(mkey(ti.trait_name, ti.owner)) {
+            return Err(fail(ti.line, ti.owner + " implements " + ti.trait_name + " twice"))
+        }
+        self.impls[mkey(ti.trait_name, ti.owner)] = ti
+        let wanted = self.trait_methods[ti.trait_name]
+        var written: {str: bool} = {}
+        for m in ti.methods {
+            if !wanted.has(m.name) { return Err(fail(m.line, m.name + " is not a method of trait " + ti.trait_name)) }
+            if written.has(m.name) { return Err(fail(m.line, ti.owner + " has two methods named " + repr(m.name))) }
+            if m.tparams.len() > 0 {
+                return Err(fail(m.line, m.name + " cannot have type parameters of its own; trait " + ti.trait_name +
+                                " declares none"))
+            }
+            written[m.name] = true
+        }
+        var missing: [str] = []
+        for n in wanted {
+            if !wanted[n].has_body && !written.has(n) { missing.push(self.sig_text(wanted[n], ti.owner)) }
+        }
+        if missing.len() > 0 {
+            return Err(fail(ti.line, "impl " + ti.trait_name + " for " + ti.owner + " is missing " + strings.join(missing, ", ")))
+        }
+        var out: [ast.Func] = []
+        for m in ti.methods { out.push(m) }
+        for n in wanted {
+            if !written.has(n) {
+                var d = wanted[n]
+                d.owner = ti.owner
+                var ops: [str] = []
+                for p in ti.owner_params { ops.push(p) }
+                d.owner_params = ops
+                var obs: [ast.Bound] = []
+                for b in ti.owner_bounds { obs.push(b) }
+                d.owner_bounds = obs
+                d.trait_name = ti.trait_name
+                d.public = true
+                out.push(d)
+            }
+        }
+        return Ok(out)
+    }
+
+    # Check every generic function, generic method and trait default once, with its type parameters open.
+    fn check_templates(var self) -> Result<bool, source.Diag> {
+        for name in self.gfuncs {
+            let f = self.gfuncs[name]
+            let _ = self.check_generic(f, self.params_for(f.tparams, [], f.bounds), [])?
+        }
+        for base in self.gmethods {
+            let gtp = self.decl_tparams(base)
+            let gb = self.decl_bounds(base)
+            let ms = self.gmethods[base]
+            for mn in ms {
+                let m = ms[mn]
+                let snap = self.snapshot()  # the open instance below must not reach the C output
+                var own: [[str]] = []
+                for p in gtp { own.push(bounds_for(gb, p)) }
+                var env = self.params_for(m.owner_params, own, m.owner_bounds)
+                var targs: [types.Ty] = []
+                for p in m.owner_params { targs.push(env[p]) }
+                let self_t = self.instantiate(base, targs, m.line)?
+                env["Self"] = self_t
+                let _ = self.check_generic(m, env, [self_t])?
+                self.restore(snap)
+            }
+        }
+        for name in self.trait_methods {
+            let ms = self.trait_methods[name]
+            for mn in ms {
+                let f = ms[mn]
+                if f.has_body {
+                    let self_t = types.Ty.Param("Self", self.closure([name]))
+                    var env: {str: types.Ty} = {}
+                    env["Self"] = self_t
+                    let _ = self.check_generic(f, env, [self_t])?
+                }
+            }
+        }
+        return Ok(true)
+    }
+
+    fn children(self, name: str) -> [types.Ty] {
+        var out: [types.Ty] = []
+        if self.structs.has(name) {
+            let fs = self.structs[name]
+            for k in fs { out.push(fs[k]) }
+            return out
+        }
+        let vs = self.enums[name]
+        for k in vs { for t in vs[k] { out.push(t) } }
+        return out
+    }
+
+    # Whether a value of type t can hold a Task, which must not reach another thread.
+    fn has_task(self, t: types.Ty, seen: {str: bool}) -> bool {
+        match t {
+            Handle(k, a) => {
+                if k == "task" { return true }
+                if k == "atomic" { return false }
+                return self.has_task(a[0], seen)
+            }
+            Struct(n) => return self.task_in(n, seen)
+            Enum(n) => return self.task_in(n, seen)
+            List(a) => return self.has_task(a[0], seen)
+            Map(a) => return self.has_task(a[0], seen) || self.has_task(a[1], seen)
+            _ => return false
+        }
+    }
+
+    fn task_in(self, name: str, seen: {str: bool}) -> bool {
+        if seen.has(name) { return false }
+        if !self.structs.has(name) && !self.enums.has(name) { return false }
+        seen[name] = true
+        for c in self.children(name) { if self.has_task(c, seen) { return true } }
+        return false
+    }
+
+    fn no_cycle(self, name: str, path: [str], line: int) -> Result<bool, source.Diag> {
+        for ft in self.children(name) {
+            if types.is_struct(ft) || types.is_enum(ft) {
+                let n = types.name_of(ft)
+                var next: [str] = []
+                for p in path { next.push(p) }
+                next.push(n)
+                if in_list(path, n) {
+                    return Err(fail(line, pick(self.enums.has(path[0]), "enum", "struct") + " " + path[0] +
+                                    " contains itself (" + strings.join(next, " -> ") +
+                                    "); use a list to refer to another value of the same type"))
+                }
+                let _ = self.no_cycle(n, next, line)?
+            }
+        }
+        return Ok(true)
+    }
+
+    fn func(var self, f: FnRec) -> Result<tast.TFunc, source.Diag> {
+        self.cur = f
+        self.tenv = f.tenv
+        self.loops = 0
+        var top: {str: Var} = {}
+        self.scopes = [top]
+        if f.f.self_mode != "" { top["self"] = Var { ty: f.self_type[0], mutable: f.f.self_mode == "var" } }
+        var names: [str] = []
+        var i = 0
+        while i < f.f.params.len() && i < f.param_types.len() {
+            let pname = f.f.params[i].name
+            if top.has(pname) { return Err(fail(f.f.line, "parameter " + repr(pname) + " appears twice")) }
+            top[pname] = Var { ty: f.param_types[i], mutable: false }
+            names.push(pname)
+            i += 1
+        }
+        let body = self.block(f.f.body, false)?
+        if !types.is(f.ret_type, "void") && !returns(f.f.body) {
+            return Err(fail(f.f.line, "function " + f.f.name + " can reach its end without returning " + types.an(f.ret_type)))
+        }
+        var empty: {str: types.Ty} = {}
+        self.tenv = empty
+        return Ok(tast.TFunc {
+            line: f.f.line, name: f.f.name, owner: f.f.owner, self_mode: f.f.self_mode, self_type: f.self_type,
+            params: names, param_types: f.param_types, ret_type: f.ret_type, module: mod_of(f), body: body })
+    }
+
+    # statements -----------------------------------------------------------------------------------------------------
+    fn lookup(var self, line: int, name: str) -> Result<Var, source.Diag> {
+        var i = self.scopes.len() - 1
+        while i >= 0 {
+            if self.scopes[i].has(name) {
+                let v = self.scopes[i][name]
+                if i == 0 && self.comp_names.has(name) { return Ok(v) }  # a component's own name: not copied
+                var captured = false
+                for lam in self.lambdas {  # declared outside a closure: captured by it
+                    if i < lam.first {
+                        let caps = lam.caps
+                        if !caps.has(name) { caps[name] = v.ty }
+                        captured = true
+                    }
+                }
+                if captured { return Ok(Var { ty: v.ty, mutable: false }) }
+                return Ok(v)
+            }
+            i -= 1
+        }
+        if self.structs.has(name) || self.enums.has(name) || self.gstructs.has(name) || self.genums.has(name) {
+            return Err(fail(line, last_part(name) + " is a type, not a value"))
+        }
+        if is_builtin(name) {
+            return Err(fail(line, name + " is built in and cannot be passed as a value; wrap it: fn(x) => " + name + "(x)"))
+        }
+        return Err(fail(line, "unknown name " + repr(name)))
+    }
+
+    fn declare(var self, line: int, name: str, ty: types.Ty, mutable: bool) -> Result<bool, source.Diag> {
+        let top = self.scopes[self.scopes.len() - 1]
+        if top.has(name) { return Err(fail(line, repr(name) + " is already declared in this block")) }
+        top[name] = Var { ty: ty, mutable: mutable }
+        return Ok(true)
+    }
+
+    fn push_scope(var self) {
+        var sc: {str: Var} = {}
+        self.scopes.push(sc)
+    }
+
+    fn pop_scope(var self) {
+        let _ = self.scopes.pop()
+    }
+
+    fn block(var self, body: [ast.Stmt], new_scope: bool) -> Result<[tast.S], source.Diag> {
+        if new_scope { self.push_scope() }
+        var out: [tast.S] = []
+        for s in body { out.push(self.stmt(s)?) }
+        if new_scope { self.pop_scope() }
+        return Ok(out)
+    }
+
+    fn stmt(var self, s: ast.Stmt) -> Result<tast.S, source.Diag> {
+        match s {
+            Let(name, mutable, written, value, line) => {
+                var want: [types.Ty] = []
+                if written.len() > 0 { want = [self.resolve(written[0])?] }
+                let v = self.expr(value, want)?
+                if types.is(tast.ty_of(v), "void") { return Err(fail(line, "this expression has no value")) }
+                var ty = tast.ty_of(v)
+                if want.len() > 0 { ty = want[0] }
+                var n = name
+                if name == "_" {  # let _ = value: computed and dropped; _ can be bound again and never read
+                    self.discards += 1
+                    n = "_" + str(self.discards) + "_"
+                }
+                let _ = self.declare(line, n, ty, mutable)?
+                return Ok(tast.S.SLet(n, mutable, ty, v, line))
+            }
+            Assign(target, op, value, line) => {
+                let pl = self.target(target)?
+                let tt = pl.ty
+                if op == "=" {
+                    let v = self.expr(value, [tt])?
+                    return Ok(tast.S.SAssign(pl.x, op, v, line))
+                }
+                let base = op.slice(0, op.len() - 1)
+                if is_bitwise(base) {
+                    let b = self.expr(value, [])?
+                    let v = self.bitwise(line, base, tt, b, op)?
+                    return Ok(tast.S.SAssign(pl.x, op, v, line))
+                }
+                if types.is_tensor(tt) {
+                    let tv = self.expr(value, [])?
+                    let v = self.tensor_compound(line, op, tt, tv)?
+                    return Ok(tast.S.SAssign(pl.x, op, v, line))
+                }
+                let b = self.expr(value, [])?
+                let res = self.arith(line, op.slice(0, 1), tt, tast.ty_of(b))?
+                if !types.same(res, tt) {
+                    return Err(fail(line, op + " would change " + types.an(tt) + " into " + types.an(res)))
+                }
+                return Ok(tast.S.SAssign(pl.x, op, b, line))
+            }
+            If(cond, then, other, line) => {
+                let c = self.expr(cond, [types.prim("bool")])?
+                let t = self.block(then, true)?
+                var o: [tast.S] = []
+                if other.len() > 0 { o = self.block(other, true)? }
+                return Ok(tast.S.SIf(c, t, o, line))
+            }
+            While(cond, body, line) => {
+                let c = self.expr(cond, [types.prim("bool")])?
+                self.loops += 1
+                let b = self.block(body, true)?
+                self.loops -= 1
+                return Ok(tast.S.SWhile(c, b, line))
+            }
+            ForRange(v, lo, hi, body, line) => {
+                let l = self.expr(lo, [types.prim("int")])?
+                let h = self.expr(hi, [types.prim("int")])?
+                self.push_scope()
+                let _ = self.declare(line, v, types.prim("int"), false)?
+                self.loops += 1
+                let b = self.block(body, true)?
+                self.loops -= 1
+                self.pop_scope()
+                return Ok(tast.S.SForRange(v, l, h, b, line))
+            }
+            Match(subject, arms, line) => return self.match_(subject, arms, line)
+            ForEach(v, seq, body, line) => {
+                let sq = self.expr(seq, [])?
+                let t = tast.ty_of(sq)
+                if !(types.is_list(t) || types.is_map(t) || types.is(t, "bytes") || types.handle_kind(t) == "chan") {
+                    return Err(fail(line, "for ... in needs a list, a map, bytes, a Channel or a range a..b, not " +
+                                    types.an(t)))
+                }
+                self.push_scope()
+                var et = types.prim("int")
+                if !types.is(t, "bytes") { et = types.first(t) }
+                let _ = self.declare(line, v, et, false)?
+                self.loops += 1
+                let b = self.block(body, true)?
+                self.loops -= 1
+                self.pop_scope()
+                return Ok(tast.S.SForEach(v, sq, b, line))
+            }
+            Return(value, line) => {
+                let rt = self.cur.ret_type
+                if value.len() == 0 {
+                    if !types.is(rt, "void") { return Err(fail(line, self.cur.f.name + " must return " + types.an(rt))) }
+                    return Ok(tast.S.SReturn([], line))
+                }
+                if types.is(rt, "void") { return Err(fail(line, self.cur.f.name + " returns nothing")) }
+                let v = self.expr(value[0], [rt])?
+                return Ok(tast.S.SReturn([v], line))
+            }
+            Break(line) => {
+                if self.loops == 0 { return Err(fail(line, "break outside a loop")) }
+                return Ok(tast.S.SBreak(line))
+            }
+            Continue(line) => {
+                if self.loops == 0 { return Err(fail(line, "continue outside a loop")) }
+                return Ok(tast.S.SContinue(line))
+            }
+            ExprStmt(e, line) => {
+                let x = self.expr(e, [])?
+                if !is_call_x(x) && !awaits(x) { return Err(fail(line, "this value is computed and then thrown away")) }
+                return Ok(tast.S.SExpr(x, line))
+            }
+        }
+    }
+
+    fn match_(var self, subject: ast.Expr, arms: [ast.Arm], line: int) -> Result<tast.S, source.Diag> {
+        let sx = self.expr(subject, [])?
+        let t = tast.ty_of(sx)
+        var seen: {str: bool} = {}
+        var wild = false
+        let by_variant = types.is_enum(t)
+        var variants: {str: [types.Ty]} = {}
+        if by_variant {
+            variants = self.enums[types.name_of(t)]
+        } else if !types.is_key_type(t) {
+            return Err(fail(line, "cannot match on " + types.an(t) + " (enums, int, str and bool can be matched)"))
+        }
+        var out: [tast.TArm] = []
+        for arm in arms {
+            if wild { return Err(fail(pat_line(arm.pat), "this case can never be reached: an earlier _ takes everything")) }
+            self.push_scope()
+            var tp = tast.TPat.TPWild(0)
+            match arm.pat {
+                PWild(l) => {
+                    wild = true
+                    tp = tast.TPat.TPWild(l)
+                }
+                PVariant(vn, binds, l) => {
+                    if !by_variant {
+                        return Err(fail(l, vn + " is not a value of " + types.show(t) + "; use a literal or _"))
+                    }
+                    if !variants.has(vn) { return Err(fail(l, types.name_of(t) + " has no variant " + repr(vn))) }
+                    if seen.has(vn) { return Err(fail(l, vn + " is matched twice")) }
+                    seen[vn] = true
+                    let payload = variants[vn]
+                    if binds.len() != payload.len() {
+                        return Err(fail(l, vn + " holds " + str(payload.len()) + " value" + plural(payload.len()) + ", " +
+                                        str(binds.len()) + " name" + plural(binds.len()) + " given"))
+                    }
+                    for i in 0..binds.len() {
+                        if binds[i] != "_" { let _ = self.declare(l, binds[i], payload[i], false)? }
+                    }
+                    tp = tast.TPat.TPVariant(vn, binds, l)
+                }
+                PLit(le, l) => {
+                    if by_variant {
+                        return Err(fail(l, types.name_of(t) + " values are matched by variant, not by literal"))
+                    }
+                    match le {
+                        Lit(v, _) => {
+                            let k = lit_type(v)
+                            if !types.same(k, t) { return Err(fail(l, types.an(k) + " pattern cannot match " + types.an(t))) }
+                            if seen.has(lit_key(v)) { return Err(fail(l, lit_repr(v) + " is matched twice")) }
+                            seen[lit_key(v)] = true
+                        }
+                        _ => return Err(fail(l, "a pattern is a literal, a variant or _"))
+                    }
+                    let x = self.expr(le, [])?
+                    tp = tast.TPat.TPLit(x, l)
+                }
+            }
+            let body = self.block(arm.body, false)?
+            self.pop_scope()
+            out.push(tast.TArm { pat: tp, body: body })
+        }
+        if !wild {
+            if by_variant {
+                var missing: [str] = []
+                for v in variants { if !seen.has(v) { missing.push(v) } }
+                if missing.len() > 0 {
+                    return Err(fail(line, "match does not cover " + strings.join(missing, ", ") + " (add them or _)"))
+                }
+            } else if !(types.is(t, "bool") && seen.has("bTrue") && seen.has("bFalse")) {
+                return Err(fail(line, "match on " + types.show(t) + " needs a _ case for the values not listed"))
+            }
+        }
+        return Ok(tast.S.SMatch(sx, out, line))
+    }
+
+    # The type of an assignable place, checking it may be changed.
+    fn target(var self, t: ast.Expr) -> Result<Placed, source.Diag> {
+        match t {
+            Name(n, l) => {
+                let v = self.lookup(l, n)?
+                if !v.mutable { return Err(self.not_mutable(l, n)) }
+                return Ok(Placed { ty: v.ty, x: self.name_x(n, v.ty, l) })
+            }
+            Field(obj, name, l) => {
+                let _ = self.place_root_mutable(obj[0])?
+                let o = self.expr(obj[0], [])?
+                let ft = self.field_type(l, name, tast.ty_of(o))?
+                return Ok(Placed { ty: ft, x: tast.X.XField([o], name, ft, l) })
+            }
+            Index(parts, l) => {
+                let o = self.expr(parts[0], [])?
+                let ot = tast.ty_of(o)
+                if types.is_map(ot) {
+                    let i = self.expr(parts[1], [types.first(ot)])?
+                    return Ok(Placed { ty: types.second(ot), x: tast.X.XIndex([o, i], types.second(ot), l) })
+                }
+                if types.is(ot, "bytes") {
+                    let i = self.expr(parts[1], [types.prim("int")])?
+                    return Ok(Placed { ty: types.prim("int"), x: tast.X.XIndex([o, i], types.prim("int"), l) })
+                }
+                if types.is_tensor(ot) { return Err(fail(l, "tensor elements are set with t.set(i, j, value)")) }
+                if !types.is_list(ot) {
+                    return Err(fail(l, "only list, map and bytes elements can be assigned by index, not " + types.show(ot)))
+                }
+                let i = self.expr(parts[1], [types.prim("int")])?
+                return Ok(Placed { ty: types.first(ot), x: tast.X.XIndex([o, i], types.first(ot), l) })
+            }
+            _ => return Err(fail(ast.expr_line(t), "cannot assign to this"))
+        }
+    }
+
+    # p.x = ... needs p to be a var, unless the path goes through a list element (lists are shared).
+    fn place_root_mutable(var self, e: ast.Expr) -> Result<bool, source.Diag> {
+        match e {
+            Name(n, l) => {
+                let v = self.lookup(l, n)?
+                if !v.mutable { return Err(self.not_mutable(l, n)) }
+                return Ok(true)
+            }
+            Field(obj, _, _) => return self.place_root_mutable(obj[0])
+            Index(_, _) => return Ok(true)
+            _ => return Err(fail(ast.expr_line(e), "cannot assign to a field of a temporary value"))
+        }
+    }
+
+    # The same for a value already checked (the object of a method that changes it).
+    fn place_root_mutable_x(var self, x: tast.X) -> Result<bool, source.Diag> {
+        match x {
+            XName(n, _, l) => {
+                let v = self.lookup(l, n)?
+                if !v.mutable { return Err(self.not_mutable(l, n)) }
+                return Ok(true)
+            }
+            XComp(n, _, _, l) => {
+                let v = self.lookup(l, n)?
+                if !v.mutable { return Err(self.not_mutable(l, n)) }
+                return Ok(true)
+            }
+            XField(obj, _, _, _) => return self.place_root_mutable_x(obj[0])
+            XIndex(_, _, _) => return Ok(true)
+            _ => return Err(fail(tast.line_of(x), "cannot assign to a field of a temporary value"))
+        }
+    }
+
+    fn not_mutable(self, line: int, name: str) -> source.Diag {
+        if self.comp_names.has(name) {
+            let kind = self.comp_names[name]
+            if kind == "prop" {
+                return fail(line, repr(name) + " is a prop and cannot be changed; keep a value that changes in state")
+            }
+            if kind == "let" {
+                return fail(line, repr(name) + " is worked out from other values; change the state it reads instead")
+            }
+        }
+        for lam in self.lambdas {
+            if lam.caps.has(name) {
+                return fail(line, "a closure cannot change " + repr(name) +
+                            ": it holds a copy made when the closure was created " +
+                            "(put the value in a list or struct field to share it)")
+            }
+        }
+        return fail(line, repr(name) + " cannot be changed (declare it with var)")
+    }
+
+    fn field_type(self, line: int, name: str, t: types.Ty) -> Result<types.Ty, source.Diag> {
+        if !types.is_struct(t) { return Err(fail(line, types.show(t) + " has no fields")) }
+        let fields = self.structs[types.name_of(t)]
+        if !fields.has(name) { return Err(fail(line, types.name_of(t) + " has no field " + repr(name))) }
+        return Ok(fields[name])
+    }
+
+    # expressions ----------------------------------------------------------------------------------------------------
+    fn expr(var self, e: ast.Expr, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        let x = self.expr_inner(e, want)?
+        let _ = self.note(tast.ty_of(x))
+        if want.len() > 0 { return self.coerce(x, want[0]) }
+        return Ok(x)
+    }
+
+    # An already checked expression as type want (an int becomes a float; nothing else converts).
+    fn coerce(self, x: tast.X, want: types.Ty) -> Result<tast.X, source.Diag> {
+        let t = tast.ty_of(x)
+        if types.same(t, want) { return Ok(x) }
+        if types.is(want, "float") && types.is(t, "int") {
+            return Ok(tast.X.XCall("float", false, false, [x], types.prim("float"), tast.line_of(x)))
+        }
+        return Err(fail(tast.line_of(x), "expected " + types.an(want) + ", found " + types.an(t)))
+    }
+
+    # tensors (tensors.nls holds the tables) ---------------------------------------------------------------------------
+    # An already checked expression as one element of tensor type t.
+    fn tensor_elem(self, a: tast.X, t: types.Ty, what: str) -> Result<tast.X, source.Diag> {
+        let want = tensors.elem(types.tensor_d(t))
+        let at = tast.ty_of(a)
+        if types.is(at, "float") && want == "int" {
+            return Err(fail(tast.line_of(a), what + " needs an int for " + types.show(t) +
+                            "; convert the tensor with .f32() or .f64() first"))
+        }
+        if !types.is(at, "int") && !types.is(at, "float") {
+            return Err(fail(tast.line_of(a), what + " needs " + pick(want == "float", "a float", "an int") + ", found " +
+                            types.an(at)))
+        }
+        return self.coerce(a, types.prim(want))
+    }
+
+    fn tensor_number(var self, e: ast.Expr, t: types.Ty, what: str) -> Result<tast.X, source.Diag> {
+        let a = self.expr(e, [])?
+        return self.tensor_elem(a, t, what)
+    }
+
+    fn tensor_or_number(var self, e: ast.Expr, t: types.Ty, what: str) -> Result<tast.X, source.Diag> {
+        let a = self.expr(e, [])?
+        let at = tast.ty_of(a)
+        if types.is_tensor(at) {
+            if !types.same(at, t) {
+                return Err(fail(tast.line_of(a), what + " needs " + types.show(t) + ", found " + types.show(at) +
+                                "; convert one with ." + types.tensor_d(t) + "() first"))
+            }
+            return Ok(a)
+        }
+        if types.is(at, "int") || types.is(at, "float") { return self.tensor_elem(a, t, what) }
+        return Err(fail(tast.line_of(a), what + " needs " + types.show(t) + " or a number, found " + types.an(at)))
+    }
+
+    fn tensor_ret(self, ret: str, t: types.Ty) -> types.Ty {
+        if ret == "T" { return t }
+        if ret.starts_with("T:") { return types.Ty.Tensor(ret.slice(2, ret.len())) }
+        let el = types.prim(tensors.elem(types.tensor_d(t)))
+        if ret == "S" { return el }
+        if ret == "shape" { return self.note(types.list_of(types.prim("int"))) }
+        if ret == "list" { return self.note(types.list_of(el)) }
+        return types.prim(ret)
+    }
+
+    # The program uses tensors: the C output needs runtime/nls_tensor.h, and the JavaScript target names this line.
+    fn tensors_used(var self, line: int) {
+        self.uses_tensors = true
+        if self.tensor_line == 0 { self.tensor_line = line }
+    }
+
+    # value.name(...) on a tensor.
+    fn tensor_method(var self, ctx: MCtx, t: types.Ty) -> Result<tast.X, source.Diag> {
+        self.tensors_used(ctx.line)
+        let name = ctx.name
+        if name == "to" { self.uses_gpu = true }
+        let forms = tensors.forms(name)
+        if forms.len() == 0 { return Err(fail(ctx.line, types.show(t) + " has no method " + repr(name))) }
+        let n = ctx.args.len()
+        var found: [tast.TensorOp] = []
+        for f in forms {
+            let p = f.params
+            if found.len() == 0 && ((p.len() > 0 && p[0].starts_with("ints*")) || p.len() == n) { found.push(f) }
+        }
+        if found.len() == 0 {
+            var counts: [str] = []
+            for f in forms { counts.push(str(f.params.len())) }
+            let c = strings.join(counts, " or ")
+            return Err(fail(ctx.line, "." + name + "() takes " + c + " argument" + pick(c != "1", "s", "") + ", got " +
+                            str(n)))
+        }
+        let op = found[0]
+        let d = types.tensor_d(t)
+        if op.float_only && tensors.elem(d) != "float" {
+            return Err(fail(ctx.line, "." + name + "() needs a float tensor, not " + types.show(t) +
+                            "; convert it with .f32() or .f64() first"))
+        }
+        let what = "." + name + "()"
+        let int_t = types.prim("int")
+        var xs: [tast.X] = []
+        if op.params.len() == 1 && op.params[0] == "ints*" {
+            for a in ctx.args { xs.push(self.expr(a, [int_t])?) }
+        } else if op.params.len() == 1 && op.params[0] == "ints*S" {
+            if n == 0 { return Err(fail(ctx.line, ".set() needs the indexes and then the new value: t.set(i, j, v)")) }
+            for i in 0..n - 1 { xs.push(self.expr(ctx.args[i], [int_t])?) }
+            xs.push(self.tensor_number(ctx.args[n - 1], t, what)?)
+        } else {
+            for i in 0..n {
+                let p = op.params[i]
+                let a = ctx.args[i]
+                if p == "int" || p == "float" || p == "bool" || p == "str" {
+                    xs.push(self.expr(a, [types.prim(p)])?)
+                } else if p == "shape" {
+                    xs.push(self.expr(a, [types.list_of(int_t)])?)
+                } else if p == "T" {
+                    let x = self.expr(a, [])?
+                    let xt = tast.ty_of(x)
+                    if !types.same(xt, t) {
+                        return Err(fail(tast.line_of(x), what + " needs " + types.show(t) + ", found " + types.show(xt)))
+                    }
+                    xs.push(x)
+                } else if p == "S" {
+                    xs.push(self.tensor_number(a, t, what)?)
+                } else {
+                    xs.push(self.tensor_or_number(a, t, what)?)
+                }
+            }
+        }
+        let ty = self.tensor_ret(op.ret, t)
+        let m = tast.MethodX { name: name, is_static: false, type_name: "", obj: ctx.obj, args: xs, func: [], builtin: "",
+                               bytes_static: false, tensor_op: [op], tensor_static: "", tensor_from: [] }
+        return Ok(tast.X.XMethod(m, ty, ctx.line))
+    }
+
+    # Tensor.name(...): making a tensor. The element type comes from the type the context expects.
+    fn tensor_static(var self, ctx: MCtx, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        self.tensors_used(ctx.line)
+        let name = ctx.name
+        if !in_list(tensors.static_names(), name) {
+            return Err(fail(ctx.line, "Tensor has no function " + repr(name) + " (" +
+                            strings.join(tensors.static_names(), ", ") + ")"))
+        }
+        let st = tensors.static_of(name)
+        let params = st.params
+        let n = ctx.args.len()
+        var lo = 0
+        for p in params { if !p.ends_with("?") { lo += 1 } }
+        if n < lo || n > params.len() {
+            var k = str(lo)
+            if lo != params.len() { k = str(lo) + " to " + str(params.len()) }
+            return Err(fail(ctx.line, "Tensor." + name + "() takes " + k + " argument" + pick(k != "1", "s", "") +
+                            ", got " + str(n)))
+        }
+        let what = "Tensor." + name + "()"
+        var d = ""
+        if want.len() > 0 { d = types.tensor_d(want[0]) }
+        var xs: [tast.X] = []
+        var from: [int] = []
+        if name == "from" {
+            let x = self.expr(ctx.args[0], [])?
+            var depth = 0
+            var leaf = tast.ty_of(x)
+            while types.is_list(leaf) {
+                depth += 1
+                leaf = types.first(leaf)
+            }
+            let leaf_float = types.is(leaf, "float")
+            if depth == 0 || !(types.is(leaf, "int") || leaf_float) {
+                return Err(fail(tast.line_of(x),
+                                "Tensor.from() takes a list of numbers, or a list of such lists: Tensor.from([[1.0, 2.0]])"))
+            }
+            if d == "" { d = pick(leaf_float, "f32", "i64") }
+            if leaf_float && tensors.is_int(d) {
+                return Err(fail(tast.line_of(x), "Tensor.from() cannot put floats into Tensor<" + d +
+                                ">; give ints, or make a float tensor first"))
+            }
+            xs = [x]
+            var lf = 0
+            if leaf_float { lf = 1 }
+            from = [depth, lf]
+        } else {
+            var checked: {int: tast.X} = {}
+            if d == "" && st.default == "" {  # from the values: any float makes f32, all ints make i64
+                var any_float = false
+                for k in 0..n {
+                    if params[k].starts_with("S") {
+                        let x = self.expr(ctx.args[k], [])?
+                        checked[k] = x
+                        if types.is(tast.ty_of(x), "float") { any_float = true }
+                    }
+                }
+                d = pick(any_float, "f32", "i64")
+            }
+            if d == "" { d = st.default }
+            let t = types.Ty.Tensor(d)
+            if st.float_only && tensors.is_int(d) {
+                return Err(fail(ctx.line, what + " makes float tensors, not Tensor<" + d + ">"))
+            }
+            for k in 0..n {
+                var p = params[k]
+                if p.ends_with("?") { p = p.slice(0, p.len() - 1) }
+                let a = ctx.args[k]
+                if p == "S" {
+                    if checked.has(k) {
+                        xs.push(self.tensor_elem(checked[k], t, what)?)
+                    } else {
+                        xs.push(self.tensor_number(a, t, what)?)
+                    }
+                } else if p == "shape" {
+                    xs.push(self.expr(a, [types.list_of(types.prim("int"))])?)
+                } else {
+                    xs.push(self.expr(a, [types.prim(p)])?)
+                }
+            }
+        }
+        let m = tast.MethodX { name: name, is_static: true, type_name: ctx.type_name, obj: [], args: xs, func: [],
+                               builtin: "", bytes_static: false, tensor_op: [], tensor_static: d, tensor_from: from }
+        return Ok(tast.X.XMethod(m, types.Ty.Tensor(d), ctx.line))
+    }
+
+    # a op b where at least one side is a tensor: + - * / elementwise, numbers broadcast.
+    fn tensor_binary(var self, l: int, op: str, a0: tast.X, b0: tast.X) -> Result<tast.X, source.Diag> {
+        var a = a0
+        var b = b0
+        let at = tast.ty_of(a)
+        let bt = tast.ty_of(b)
+        if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+            return Err(fail(l, "cannot compare tensors with " + op + "; use a.equal(b) or a.allclose(b)"))
+        }
+        if op == "@" {
+            if !(types.is_tensor(at) && types.is_tensor(bt)) {
+                return Err(fail(l, "@ multiplies two tensors, not " + types.show(at) + " and " + types.show(bt)))
+            }
+            if !types.same(at, bt) {
+                return Err(fail(l, "cannot apply @ to " + types.show(at) + " and " + types.show(bt) + "; convert one with ." +
+                                types.tensor_d(at) + "() first"))
+            }
+            self.tensors_used(l)
+            return Ok(tast.X.XBinary(op, [a, b], at, l))
+        }
+        if tensors.op_code(op) == "" {
+            return Err(fail(l, "cannot apply " + op + " to tensors (+, -, * and / work elementwise, @ is the matrix product)"))
+        }
+        var t = bt
+        if types.is_tensor(at) { t = at }
+        let what = op + " with " + types.show(t)
+        if types.is_tensor(at) && types.is_tensor(bt) {
+            if !types.same(at, bt) {
+                return Err(fail(l, "cannot apply " + op + " to " + types.show(at) + " and " + types.show(bt) +
+                                "; convert one with ." + types.tensor_d(at) + "() first"))
+            }
+        } else if types.is_tensor(at) {
+            b = self.tensor_elem(b, t, what)?
+        } else {
+            a = self.tensor_elem(a, t, what)?
+        }
+        self.tensors_used(l)
+        return Ok(tast.X.XBinary(op, [a, b], t, l))
+    }
+
+    # x op= v on a tensor place: x = x op v, a new tensor.
+    fn tensor_compound(self, line: int, sop: str, tt: types.Ty, value: tast.X) -> Result<tast.X, source.Diag> {
+        if tensors.op_code(sop.slice(0, 1)) == "" { return Err(fail(line, "cannot apply " + sop + " to tensors")) }
+        let vt = tast.ty_of(value)
+        if types.is_tensor(vt) {
+            if !types.same(vt, tt) {
+                return Err(fail(line, "cannot apply " + sop + " to " + types.show(tt) + " and " + types.show(vt)))
+            }
+            return Ok(value)
+        }
+        return self.tensor_elem(value, tt, sop + " on " + types.show(tt))
+    }
+
+    # An operator on values of a type parameter: allowed when the parameter's bounds provide it.
+    fn param_op(self, line: int, op: str, a: tast.X, b: tast.X) -> Result<tast.X, source.Diag> {
+        let at = tast.ty_of(a)
+        let bt = tast.ty_of(b)
+        if !types.same(at, bt) {
+            return Err(fail(line, "cannot apply " + op + " to " + types.show(at) + " and " + types.show(bt)))
+        }
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+            let _ = self.require(line, at, "Num", op + " needs")?
+            return Ok(tast.X.XBinary(op, [a, b], at, line))
+        }
+        let _ = self.require(line, at, pick(op == "==" || op == "!=", "Eq", "Ord"), op + " needs")?
+        return Ok(tast.X.XBinary(op, [a, b], types.prim("bool"), line))
+    }
+
+    # == and != on a type with impl Eq call its eq; <, >, <=, >= on a type with impl Ord compare its cmp to 0.
+    fn trait_op(var self, line: int, op: str, a: tast.X, b: tast.X, t: types.Ty) -> Result<tast.X, source.Diag> {
+        let is_eq = op == "==" || op == "!="
+        let trait_name = pick(is_eq, "Eq", "Ord")
+        let mname = pick(is_eq, "eq", "cmp")
+        let _ = self.require(line, t, trait_name, op + " needs")?
+        let fs = self.generic_method(types.name_of(t), mname)?
+        if fs.len() == 0 { return Err(fail(line, types.show(t) + " has no method " + repr(mname))) }
+        let ctx = MCtx { name: mname, args: [], line: line, is_static: false, type_name: "", obj: [a] }
+        let call = method_x(ctx, [target_of(fs[0])], [b], "", false, fs[0].ret_type)
+        if is_eq {
+            if op == "==" { return Ok(call) }
+            return Ok(tast.X.XUnary("!", [call], types.prim("bool"), line))
+        }
+        let zero = tast.X.XLit(ast.LitVal.LInt("0"), types.prim("int"), line)
+        return Ok(tast.X.XBinary(op, [call, zero], types.prim("bool"), line))
+    }
+
+    # value.method(...) where the value's type is a type parameter: the method comes from one of its bounds.
+    fn param_method(var self, ctx: MCtx, t: types.Ty, is_static: bool) -> Result<tast.X, source.Diag> {
+        var found: [str] = []
+        for b in types.bounds_of(t) {
+            if self.trait_methods.has(b) && self.trait_methods[b].has(ctx.name) { found.push(b) }
+        }
+        if found.len() == 0 {
+            var bounds = "none"
+            if types.bounds_of(t).len() > 0 { bounds = strings.join(types.bounds_of(t), " + ") }
+            return Err(fail(ctx.line, types.name_of(t) + " has no method " + repr(ctx.name) + " (its bounds: " + bounds + ")"))
+        }
+        if found.len() > 1 {
+            return Err(fail(ctx.line, ctx.name + " is declared by both " + found[0] + " and " + found[1] + ", so " +
+                            types.name_of(t) + "." + ctx.name + " is ambiguous"))
+        }
+        var f = new_rec(self.trait_methods[found[0]][ctx.name])
+        f.f.owner = types.name_of(t)
+        var env: {str: types.Ty} = {}
+        env["Self"] = t
+        f.tenv = env
+        f.f.body = []
+        f.f.has_body = false
+        f = self.sig(f)?
+        return self.user_method(ctx, f, is_static)
+    }
+
+    # Type.method(...) where the type is a type parameter, Self or a primitive.
+    fn static_trait_call(var self, c: MCtx, t: types.Ty) -> Result<tast.X, source.Diag> {
+        var ctx = c
+        ctx.is_static = true
+        if types.is_param(t) { return self.param_method(ctx, t, true) }
+        var fs: [FnRec] = []
+        if types.is_struct(t) || types.is_enum(t) {
+            fs = self.generic_method(types.name_of(t), ctx.name)?
+        } else if types.is_primitive(t) && self.methods.has(mkey(types.prim_name(t), ctx.name)) {
+            fs = [self.methods[mkey(types.prim_name(t), ctx.name)]]
+        }
+        if fs.len() == 0 { return Err(fail(ctx.line, types.show(t) + " has no method " + repr(ctx.name))) }
+        return self.user_method(ctx, fs[0], true)
+    }
+
+    # a op b for a bitwise operator, where b is the checked right side, which is given back. Both sides are ints; a
+    # shift count written as a number must be from 0 to 63 (others are checked when the program runs).
+    fn bitwise(self, line: int, op: str, a: types.Ty, b: tast.X, shown: str) -> Result<tast.X, source.Diag> {
+        let bt = tast.ty_of(b)
+        if !types.is(a, "int") || !types.is(bt, "int") {
+            var hint = ""
+            if types.is(a, "bool") && types.is(bt, "bool") && (op == "&" || op == "|") { hint = " (for bools, use && and ||)" }
+            var name = shown
+            if name == "" { name = op }
+            return Err(fail(line, name + " needs two ints, found " + types.an(a) + " and " + types.an(bt) + hint))
+        }
+        if is_shift(op) {
+            match b {
+                XLit(v, _, _) => {
+                    match v {
+                        LInt(s) => {
+                            let n = int(s)
+                            if n < 0 || n > 63 {
+                                return Err(fail(line, "cannot shift by " + s + ": the count must be from 0 to 63"))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(b)
+    }
+
+    fn arith(self, line: int, op: str, a: types.Ty, b: types.Ty) -> Result<types.Ty, source.Diag> {
+        if op == "+" && types.is(a, "str") && types.is(b, "str") { return Ok(types.prim("str")) }
+        if types.is_numeric(a) && types.is_numeric(b) {
+            if types.is(a, "int") && types.is(b, "int") { return Ok(types.prim("int")) }
+            return Ok(types.prim("float"))
+        }
+        return Err(fail(line, "cannot apply " + op + " to " + types.show(a) + " and " + types.show(b)))
+    }
+
+    fn expr_inner(var self, e: ast.Expr, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        match e {
+            Lit(v, l) => return Ok(tast.X.XLit(v, lit_type(v), l))
+            Lambda(le, l) => return self.lambda_(le, l, want)
+            Invoke(f, args, l) => return self.invoke_e(f[0], args, l)
+            Name(n, l) => {
+                if self.find_var(n).len() == 0 && (self.funcs.has(n) || self.gfuncs.has(n)) {
+                    return self.func_ref(n, l, want)
+                }
+                if n == "None" && self.find_var("None").len() == 0 { return self.enum_lit(l, "Option", "None", [], want) }
+                let v = self.lookup(l, n)?
+                return Ok(self.name_x(n, v.ty, l))
+            }
+            Try(a, l) => return self.try_(a[0], l)
+            Unary(op, a, l) => {
+                if op == "-" {
+                    let x = self.expr(a[0], [])?
+                    let t = tast.ty_of(x)
+                    if types.is_param(t) {
+                        let _ = self.require(l, t, "Num", "negation needs")?
+                    } else if types.is_tensor(t) {
+                    } else if !types.is_numeric(t) {
+                        return Err(fail(l, "cannot negate " + types.an(t)))
+                    }
+                    return Ok(tast.X.XUnary(op, [x], t, l))
+                }
+                if op == "~" {
+                    let x = self.expr(a[0], [])?
+                    if !types.is(tast.ty_of(x), "int") {
+                        return Err(fail(l, "~ needs an int, found " + types.an(tast.ty_of(x))))
+                    }
+                    return Ok(tast.X.XUnary(op, [x], types.prim("int"), l))
+                }
+                let x = self.expr(a[0], [types.prim("bool")])?
+                return Ok(tast.X.XUnary(op, [x], types.prim("bool"), l))
+            }
+            Binary(op, ab, l) => return self.binary(op, ab[0], ab[1], l)
+            Call(fname, args, l) => return self.call(fname, args, l, want)
+            Method(obj, name, args, l) => return self.method(obj[0], name, args, l, want)
+            Field(obj, name, l) => {
+                let on = name_id(obj[0])
+                if is_name(obj[0]) && (self.enums.has(on) || self.genums.has(on)) && self.find_var(on).len() == 0 {
+                    return self.enum_lit(l, on, name, [], want)
+                }
+                let o = self.expr(obj[0], [])?
+                let ot = tast.ty_of(o)
+                if name == "await" {
+                    match ot {
+                        Handle(k, a) => { if k == "task" || k == "thread" { return Ok(tast.X.XField([o], name, a[0], l)) } }
+                        _ => {}
+                    }
+                }
+                let ft = self.field_type(l, name, ot)?
+                return Ok(tast.X.XField([o], name, ft, l))
+            }
+            Index(parts, l) => {
+                let o = self.expr(parts[0], [])?
+                let ot = tast.ty_of(o)
+                if types.is_map(ot) {
+                    let i = self.expr(parts[1], [types.first(ot)])?
+                    return Ok(tast.X.XIndex([o, i], types.second(ot), l))
+                }
+                if types.is(ot, "bytes") {
+                    let i = self.expr(parts[1], [types.prim("int")])?
+                    return Ok(tast.X.XIndex([o, i], types.prim("int"), l))
+                }
+                if types.is_tensor(ot) {
+                    return Err(fail(l, "tensor elements are read with t.at(i, j), and t.select(axis, i) takes one slice"))
+                }
+                if !types.is_list(ot) { return Err(fail(l, "cannot index " + types.an(ot))) }
+                let i = self.expr(parts[1], [types.prim("int")])?
+                return Ok(tast.X.XIndex([o, i], types.first(ot), l))
+            }
+            ListLit(items, l) => return self.list_lit(items, l, want)
+            MapLit(keys, vals, l) => return self.map_lit(keys, vals, l, want)
+            StructLit(name, fnames, fvals, l) => return self.struct_lit(name, fnames, fvals, l, want)
+        }
+    }
+
+    fn binary(var self, op: str, ea: ast.Expr, eb: ast.Expr, l: int) -> Result<tast.X, source.Diag> {
+        if op == "&&" || op == "||" {
+            let a = self.expr(ea, [types.prim("bool")])?
+            let b = self.expr(eb, [types.prim("bool")])?
+            return Ok(tast.X.XBinary(op, [a, b], types.prim("bool"), l))
+        }
+        var a = self.expr(ea, [])?
+        if is_bitwise(op) {
+            let rb = self.expr(eb, [])?
+            let b = self.bitwise(l, op, tast.ty_of(a), rb, "")?
+            return Ok(tast.X.XBinary(op, [a, b], types.prim("int"), l))
+        }
+        var b = self.expr(eb, [])?
+        let at = tast.ty_of(a)
+        let bt = tast.ty_of(b)
+        if types.is_param(at) || types.is_param(bt) { return self.param_op(l, op, a, b) }
+        if types.is_tensor(at) || types.is_tensor(bt) { return self.tensor_binary(l, op, a, b) }
+        if op == "@" {
+            return Err(fail(l, "@ multiplies two tensors, not " + types.show(at) + " and " + types.show(bt)))
+        }
+        let cmp = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+        if cmp && types.same(at, bt) && (types.is_struct(at) || types.is_enum(at)) { return self.trait_op(l, op, a, b, at) }
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+            if op == "%" && !(types.is_numeric(at) && types.is_numeric(bt)) {
+                return Err(fail(l, "cannot apply % to " + types.show(at) + " and " + types.show(bt)))
+            }
+            let ty = self.arith(l, op, at, bt)?
+            if types.is(ty, "float") {
+                a = self.coerce(a, types.prim("float"))?
+                b = self.coerce(b, types.prim("float"))?
+            }
+            return Ok(tast.X.XBinary(op, [a, b], ty, l))
+        }
+        if types.is_numeric(at) && types.is_numeric(bt) {  # comparisons
+            if !types.same(at, bt) {
+                a = self.coerce(a, types.prim("float"))?
+                b = self.coerce(b, types.prim("float"))?
+            }
+        } else if (types.is(at, "str") && types.is(bt, "str")) || (types.is(at, "bytes") && types.is(bt, "bytes")) {
+        } else if types.is(at, "bool") && types.is(bt, "bool") && (op == "==" || op == "!=") {
+        } else {
+            return Err(fail(l, "cannot compare " + types.show(at) + " with " + types.show(bt) + " using " + op))
+        }
+        return Ok(tast.X.XBinary(op, [a, b], types.prim("bool"), l))
+    }
+
+    fn list_lit(var self, items: [ast.Expr], l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        if items.len() == 0 {
+            if want.len() == 0 || !types.is_list(want[0]) {
+                return Err(fail(l, "an empty list needs a type: let xs: [int] = []"))
+            }
+            return Ok(tast.X.XList([], want[0], l))
+        }
+        var elem: [types.Ty] = []
+        if want.len() > 0 && types.is_list(want[0]) { elem = [types.first(want[0])] }
+        var known: [tast.X] = []  # the empty lists are typed from the others
+        for x in items { if !is_empty_list(x) { known.push(self.expr(x, elem)?) } }
+        if elem.len() == 0 && known.len() == 0 {
+            return Err(fail(l, "a list of empty lists needs a type: let xs: [[int]] = [[]]"))
+        }
+        if elem.len() == 0 { elem = [tast.ty_of(known[0])] }
+        if types.is(elem[0], "int") {
+            for x in known { if types.is(tast.ty_of(x), "float") { elem = [types.prim("float")] } }
+        }
+        var all: [tast.X] = []
+        var k = 0
+        for x in items {
+            if is_empty_list(x) {
+                all.push(self.expr(x, elem)?)
+            } else {
+                all.push(known[k])
+                k += 1
+            }
+        }
+        if types.is(elem[0], "int") {
+            for x in all { if types.is(tast.ty_of(x), "float") { elem = [types.prim("float")] } }
+        }
+        var out: [tast.X] = []
+        for x in all { out.push(self.coerce(x, elem[0])?) }
+        return Ok(tast.X.XList(out, types.list_of(elem[0]), l))
+    }
+
+    fn map_lit(var self, keys: [ast.Expr], vals: [ast.Expr], l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        if keys.len() == 0 {
+            if want.len() == 0 || !types.is_map(want[0]) {
+                return Err(fail(l, "an empty map needs a type: let m: {str: int} = {}"))
+            }
+            return Ok(tast.X.XMap([], [], want[0], l))
+        }
+        var kt: [types.Ty] = []
+        var vt: [types.Ty] = []
+        if want.len() > 0 && types.is_map(want[0]) {
+            kt = [types.first(want[0])]
+            vt = [types.second(want[0])]
+        }
+        var ks: [tast.X] = []
+        for k in keys { ks.push(self.expr(k, kt)?) }
+        var vs: [tast.X] = []
+        for v in vals { vs.push(self.expr(v, vt)?) }
+        if kt.len() == 0 { kt = [tast.ty_of(ks[0])] }
+        if !types.is_key_type(kt[0]) { return Err(fail(l, "map keys must be int, str or bool, not " + types.show(kt[0]))) }
+        if vt.len() == 0 {
+            vt = [tast.ty_of(vs[0])]
+            if types.is(vt[0], "int") {
+                for v in vs { if types.is(tast.ty_of(v), "float") { vt = [types.prim("float")] } }
+            }
+        }
+        var ok: [tast.X] = []
+        var ov: [tast.X] = []
+        for i in 0..ks.len() {
+            ok.push(self.coerce(ks[i], kt[0])?)
+            ov.push(self.coerce(vs[i], vt[0])?)
+        }
+        let ty = self.note(types.map_of(kt[0], vt[0]))
+        return Ok(tast.X.XMap(ok, ov, ty, l))
+    }
+
+    fn struct_lit(var self, name: str, fnames: [str], fvals: [ast.Expr], l: int,
+                  want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        var sname = name
+        if self.gstructs.has(name) {
+            let g = self.gstructs[name]
+            if want.len() > 0 && self.base_of(want[0]) == name {
+                sname = types.name_of(want[0])
+            } else {
+                var tm: {str: ast.Type} = {}
+                for fd in g.fields { tm[fd.name] = fd.ty }
+                var ktys: [ast.Type] = []
+                var kexs: [ast.Expr] = []
+                for i in 0..fnames.len() {
+                    if tm.has(fnames[i]) {
+                        ktys.push(tm[fnames[i]])
+                        kexs.push(fvals[i])
+                    }
+                }
+                var ints: [str] = []
+                for _p in g.tparams { ints.push("int") }
+                let inf = self.infer(l, "this " + name, g.tparams, ktys, kexs, [], [],
+                                     name + "<" + strings.join(ints, ", ") + ">")?
+                var targs: [types.Ty] = []
+                for p in g.tparams { targs.push(inf.bind[p]) }
+                sname = types.name_of(self.instantiate(name, targs, l)?)
+            }
+        }
+        if !self.structs.has(sname) { return Err(fail(l, "unknown struct " + repr(sname))) }
+        let fields = self.structs[sname]
+        var given: {str: tast.X} = {}
+        for i in 0..fnames.len() {
+            let fname = fnames[i]
+            if !fields.has(fname) { return Err(fail(l, sname + " has no field " + repr(fname))) }
+            if given.has(fname) { return Err(fail(l, "field " + repr(fname) + " is given twice")) }
+            given[fname] = self.expr(fvals[i], [fields[fname]])?
+        }
+        var missing: [str] = []
+        for f in fields { if !given.has(f) { missing.push(f) } }
+        if missing.len() > 0 { return Err(fail(l, sname + " needs a value for " + strings.join(missing, ", "))) }
+        var names: [str] = []
+        var xs: [tast.X] = []
+        for f in fields {  # declaration order
+            names.push(f)
+            xs.push(given[f])
+        }
+        return Ok(tast.X.XStructLit(sname, names, xs, fnames, types.Ty.Struct(sname), l))
+    }
+
+    # Check every @device function and kernel (decision 0014): the bodies, then that no @device function calls
+    # itself through others, and that the maths functions std.gpu provides are there once std.gpu is loaded. The
+    # @device functions end up in self.devices with each one after those it calls, the order PTX and C need.
+    fn device_code(var self) -> Result<bool, source.Diag> {
+        var bodies: {str: kir.KFunc} = {}   # by C-safe name
+        var by_cname: {str: str} = {}
+        var gpu_loaded = false
+        for f in self.prog.funcs {
+            if f.name.starts_with("std.gpu.") { gpu_loaded = true }
+            if f.device {
+                let sig = self.devsigs[f.name]
+                bodies[sig.name] = kcheck.check_device(f, sig, self.devsigs)?
+                by_cname[sig.name] = f.name
+            }
+        }
+        for f in self.prog.funcs {
+            if f.kernel { self.kernels[f.name] = kcheck.check(f, kernel_cname(f.name), f.name, self.devsigs)? }
+        }
+        for f in self.prog.funcs {
+            if f.kernel || f.device {
+                var ss: [kir.KS] = []
+                if f.kernel { ss = self.kernels[f.name].body } else { ss = bodies[kir.cname("nlsd_", f.name)].body }
+                for c in kir.calls(ss) {
+                    if !bodies.has(c) && gpu_loaded {
+                        return Err(fail(f.line, "std.gpu has no " + c + " for " + f.name + " to call"))
+                    }
+                }
+            }
+        }
+        for f in self.prog.funcs {
+            if f.device { let _ = self.order_device(kir.cname("nlsd_", f.name), bodies, by_cname, [])? }
+        }
+        return Ok(true)
+    }
+
+    # Add the @device function c to self.devices after the ones it calls; path is the chain of calls that led here.
+    fn order_device(var self, c: str, bodies: {str: kir.KFunc}, by_cname: {str: str}, path: [str]) -> Result<bool, source.Diag> {
+        for d in self.devices { if d.name == c { return Ok(true) } }
+        for p in path {
+            if p == c {
+                var chain: [str] = []
+                var on = false
+                for q in path {
+                    if q == c { on = true }
+                    if on { chain.push(by_cname[q]) }
+                }
+                chain.push(by_cname[c])
+                return Err(fail(bodies[c].line, "@device functions cannot call themselves, directly or through others: " +
+                                strings.join(chain, " -> ")))
+            }
+        }
+        var next: [str] = []
+        for p in path { next.push(p) }
+        next.push(c)
+        for d in kir.calls(bodies[c].body) {
+            if bodies.has(d) { let _ = self.order_device(d, bodies, by_cname, next)? }
+        }
+        self.devices.push(bodies[c])
+        return Ok(true)
+    }
+
+    fn call(var self, fname: str, args: [ast.Expr], l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        if self.find_var(fname).len() > 0 { return self.invoke_e(ast.Expr.Name(fname, l), args, l) }  # a variable holding a function
+        if (fname == "Some" || fname == "Ok" || fname == "Err") && !self.funcs.has(fname) {
+            return self.enum_lit(l, pick(fname == "Some", "Option", "Result"), fname, args, want)
+        }
+        if self.gfuncs.has(fname) { return self.generic_func(fname, args, l, want) }
+        if self.kernels.has(fname) {
+            return Err(fail(l, fname + " is a kernel and runs on the GPU; start it with " + fname +
+                            ".launch(blocks, threads, ...)"))
+        }
+        if self.devsigs.has(fname) {
+            return Err(fail(l, fname + " is a @device function: kernels and other @device functions call it"))
+        }
+        if self.funcs.has(fname) {
+            let f = self.funcs[fname]
+            if args.len() != f.f.params.len() {
+                return Err(fail(l, fname + " takes " + str(f.f.params.len()) + " arguments, got " + str(args.len())))
+            }
+            var xs: [tast.X] = []
+            for i in 0..args.len() { xs.push(self.expr(args[i], [f.param_types[i]])?) }
+            return Ok(tast.X.XCall(fname, true, f.f.is_extern, xs, f.ret_type, l))
+        }
+        if !is_builtin(fname) { return Err(fail(l, "unknown function " + repr(fname))) }
+        let n = args.len()
+        if fname == "spawn" || fname == "task" { return self.spawn(fname, args, l, n) }
+        if fname == "channel" || fname == "mutex" || fname == "atomic" { return self.new_handle(fname, args, l, n, want) }
+        var xs: [tast.X] = []
+        for a in args { xs.push(self.expr(a, [])?) }
+        var ts: [types.Ty] = []
+        for x in xs { ts.push(tast.ty_of(x)) }
+        var k = -1  # the number of arguments it takes
+        if fname == "input" { k = 0 }
+        if fname == "pow" || fname == "min" || fname == "max" { k = 2 }
+        if fname != "print" && k == -1 { k = 1 }
+        if k >= 0 && n != k { return Err(fail(l, fname + " takes " + str(k) + " argument" + plural(k) + ", got " + str(n))) }
+        var ty = types.prim("void")
+        if fname == "print" {
+            for t in ts { if types.is(t, "void") { return Err(fail(l, "cannot print a value of nothing")) } }
+        } else if fname == "len" {
+            let t = ts[0]
+            if !(types.is(t, "str") || types.is(t, "bytes") || types.is_list(t) || types.is_map(t) || types.is_tensor(t)) {
+                return Err(fail(l, "len needs a str, bytes, a list, a map or a tensor, not " + types.show(t)))
+            }
+            ty = types.prim("int")
+        } else if fname == "str" {
+            ty = types.prim("str")
+        } else if fname == "bytes" {
+            let t = ts[0]
+            if !(types.is(t, "str") || types.is(t, "bytes") || types.key(t) == "[int]") {
+                return Err(fail(l, "bytes() takes a str, bytes or [int], not " + types.show(t)))
+            }
+            ty = types.prim("bytes")
+        } else if fname == "int" {
+            let t = ts[0]
+            if !(types.is_numeric(t) || types.is(t, "bool") || types.is(t, "str")) {
+                return Err(fail(l, "cannot convert " + types.show(t) + " to int"))
+            }
+            ty = types.prim("int")
+        } else if fname == "float" {
+            let t = ts[0]
+            if !(types.is_numeric(t) || types.is(t, "str")) {
+                return Err(fail(l, "cannot convert " + types.show(t) + " to float"))
+            }
+            ty = types.prim("float")
+        } else if is_math1(fname) {
+            xs = [self.coerce(xs[0], types.prim("float"))?]
+            ty = types.prim("float")
+        } else if fname == "pow" {
+            xs = [self.coerce(xs[0], types.prim("float"))?, self.coerce(xs[1], types.prim("float"))?]
+            ty = types.prim("float")
+        } else if fname == "abs" {
+            if !types.is_numeric(ts[0]) { return Err(fail(l, "abs needs a number, not " + types.show(ts[0]))) }
+            ty = ts[0]
+        } else if fname == "min" || fname == "max" {
+            if !(types.is_numeric(ts[0]) && types.is_numeric(ts[1])) { return Err(fail(l, fname + " needs two numbers")) }
+            var t = types.prim("float")
+            if types.is(ts[0], "int") && types.is(ts[1], "int") { t = types.prim("int") }
+            xs = [self.coerce(xs[0], t)?, self.coerce(xs[1], t)?]
+            ty = t
+        } else if fname == "input" {
+            ty = types.prim("str")
+        } else if fname == "ord" {
+            xs = [self.coerce(xs[0], types.prim("str"))?]
+            ty = types.prim("int")
+        } else if fname == "chr" {
+            xs = [self.coerce(xs[0], types.prim("int"))?]
+            ty = types.prim("str")
+        } else if fname == "panic" {
+            xs = [self.coerce(xs[0], types.prim("str"))?]
+        } else if fname == "exit" {
+            xs = [self.coerce(xs[0], types.prim("int"))?]
+        } else {
+            return Err(fail(l, "unknown function " + repr(fname)))
+        }
+        return Ok(tast.X.XCall(fname, false, false, xs, ty, l))
+    }
+
+    # spawn(f) starts a thread running f, which takes no arguments, and gives its Thread<T> (T: what f returns).
+    # spawn(f) starts a thread running f, which takes no arguments, and gives its Thread<T> (T: what f returns);
+    # task(f) starts a task on this thread and gives its Task<T>.
+    fn spawn(var self, name: str, args: [ast.Expr], l: int, n: int) -> Result<tast.X, source.Diag> {
+        self.uses_threads = true
+        if name == "task" { self.uses_tasks = true }
+        if n != 1 { return Err(fail(l, name + " takes 1 argument, got " + str(n))) }
+        let a = self.expr_inner(args[0], [types.Ty.Fun([], [])])?
+        let _ = self.note(tast.ty_of(a))
+        let t = tast.ty_of(a)
+        if !types.is_fn(t) || types.fn_params(t).len() > 0 {
+            return Err(fail(l, name + " needs a function that takes no arguments, like " + name +
+                            "(fn() => work()), not " + types.an(t)))
+        }
+        let r = types.fn_ret(t)
+        if name == "spawn" && r.len() > 0 && self.has_task(r[0], {}) {
+            return Err(fail(l, "a thread cannot return a Task: a task stays on the thread that started it"))
+        }
+        var kind = "task"
+        if name == "spawn" { kind = "thread" }
+        return Ok(tast.X.XCall(name, false, false, [a], types.Ty.Handle(kind, r), l))
+    }
+
+    # channel(), channel(capacity), mutex(value) and atomic(n): a new value that threads share.
+    fn new_handle(var self, fname: str, args: [ast.Expr], l: int, n: int,
+                  want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        self.uses_threads = true
+        if fname == "channel" {
+            if n > 1 { return Err(fail(l, "channel takes 0 or 1 arguments (a capacity), got " + str(n))) }
+            if want.len() == 0 || types.handle_kind(want[0]) != "chan" {
+                return Err(fail(l, "channel() needs to know what it carries: let c: Channel<int> = channel()"))
+            }
+            var xs: [tast.X] = []
+            for a in args { xs.push(self.expr(a, [types.prim("int")])?) }
+            return Ok(tast.X.XCall(fname, false, false, xs, want[0], l))
+        }
+        if fname == "mutex" {
+            if n != 1 { return Err(fail(l, "mutex takes 1 argument (the value it guards), got " + str(n))) }
+            var inner: [types.Ty] = []
+            if want.len() > 0 && types.handle_kind(want[0]) == "mutex" { inner = [types.first(want[0])] }
+            let x = self.expr(args[0], inner)?
+            if types.is(tast.ty_of(x), "void") { return Err(fail(l, "a Mutex needs a value to guard")) }
+            let ty = self.note(types.Ty.Handle("mutex", [tast.ty_of(x)]))
+            return Ok(tast.X.XCall(fname, false, false, [x], ty, l))
+        }
+        if n != 1 { return Err(fail(l, "atomic takes 1 argument (its starting int), got " + str(n))) }
+        let x = self.expr(args[0], [types.prim("int")])?
+        return Ok(tast.X.XCall(fname, false, false, [x], types.Ty.Handle("atomic", []), l))
+    }
+
+    # Whether a closure given to Mutex.with or .update may capture a value of type t: nothing that could keep a part
+    # of the guarded value after the lock is released (a list, map, bytes or function, at any depth).
+    fn lockable(self, t: types.Ty, seen: {str: bool}) -> bool {
+        if types.is(t, "int") || types.is(t, "float") || types.is(t, "bool") || types.is(t, "str") || types.is_handle(t) {
+            return true
+        }
+        if types.is_struct(t) || types.is_enum(t) {
+            let n = types.name_of(t)
+            if seen.has(n) { return true }
+            seen[n] = true
+            for c in self.children(n) { if !self.lockable(c, seen) { return false } }
+            return true
+        }
+        return false
+    }
+
+    # The function given to Mutex.with or .update: written there (a closure or a named function), taking T.
+    fn lock_fn(var self, ctx: MCtx, t: types.Ty, want_ret: [types.Ty]) -> Result<Placed, source.Diag> {
+        let a = self.expr_inner(ctx.args[0], [types.Ty.Fun([t], want_ret)])?
+        let _ = self.note(tast.ty_of(a))
+        let how = "m." + ctx.name + "(fn(v) => ...)"
+        let at = tast.ty_of(a)
+        if !types.is_fn(at) || types.fn_params(at).len() != 1 || !types.same(types.fn_params(at)[0], t) {
+            return Err(fail(ctx.line, "." + ctx.name + "() needs a function that takes " + types.an(t) + ", like " + how +
+                            ", not " + types.an(at)))
+        }
+        var caps: [tast.Capture] = []
+        match a {
+            XLambda(lx, _, _) => { caps = lx.captures }
+            XFuncRef(_, _, _) => {}
+            _ => {
+                return Err(fail(ctx.line, "." + ctx.name + "() needs the function written here, like " + how +
+                                ", or a named function"))
+            }
+        }
+        for c in caps {
+            var seen: {str: bool} = {}
+            if !self.lockable(c.ty, seen) {
+                return Err(fail(ctx.line, "the function given to ." + ctx.name + "() cannot use " + c.name + " (" +
+                                types.an(c.ty) + ") from outside: it could keep a part of the guarded value after " +
+                                "the lock is released"))
+            }
+        }
+        return Ok(Placed { ty: nil_or(types.fn_ret(at)), x: a })
+    }
+
+    fn enum_lit(var self, l: int, enum_name: str, variant: str, args: [ast.Expr],
+                want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        var en = enum_name
+        if self.genums.has(enum_name) {
+            let g = self.genums[enum_name]
+            if want.len() > 0 && self.base_of(want[0]) == enum_name {
+                en = types.name_of(want[0])
+            } else {
+                var found = false
+                var tmpls: [ast.Type] = []
+                for v in g.variants {
+                    if !found && v.name == variant {
+                        found = true
+                        tmpls = v.types
+                    }
+                }
+                if !found { return Err(fail(l, enum_name + " has no variant " + repr(variant))) }
+                if args.len() != tmpls.len() {
+                    return Err(fail(l, enum_name + "." + variant + " holds " + str(tmpls.len()) + " values, " +
+                                    str(args.len()) + " given"))
+                }
+                var what = variant
+                if args.len() > 0 { what = variant + "(...)" }
+                var ints: [str] = []
+                for _p in g.tparams { ints.push("int") }
+                let inf = self.infer(l, what, g.tparams, tmpls, args, [], [], enum_name + "<" + strings.join(ints, ", ") + ">")?
+                var targs: [types.Ty] = []
+                for p in g.tparams { targs.push(inf.bind[p]) }
+                en = types.name_of(self.instantiate(enum_name, targs, l)?)
+            }
+        }
+        let vs = self.enums[en]
+        if !vs.has(variant) { return Err(fail(l, en + " has no variant " + repr(variant))) }
+        let payload = vs[variant]
+        if args.len() != payload.len() {
+            return Err(fail(l, en + "." + variant + " holds " + str(payload.len()) + " values, " + str(args.len()) + " given"))
+        }
+        var xs: [tast.X] = []
+        for i in 0..args.len() { xs.push(self.expr(args[i], [payload[i]])?) }
+        return Ok(tast.X.XEnumLit(en, variant, xs, types.Ty.Enum(en), l))
+    }
+
+    # closures -------------------------------------------------------------------------------------------------------
+    fn lambda_(var self, le: ast.LambdaE, l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        var has_wp = false
+        var wp: [types.Ty] = []
+        var wr: [types.Ty] = []
+        if want.len() > 0 && types.is_fn(want[0]) && types.fn_params(want[0]).len() == le.params.len() {
+            has_wp = true
+            wp = types.fn_params(want[0])
+            wr = types.fn_ret(want[0])
+        }
+        var ptypes: [types.Ty] = []
+        var names: [str] = []
+        for k in 0..le.params.len() {
+            let p = le.params[k]
+            names.push(p.name)
+            if p.ty.len() > 0 {
+                ptypes.push(self.resolve(p.ty[0])?)
+            } else if has_wp {
+                ptypes.push(wp[k])
+            } else {
+                return Err(fail(l, "the type of " + repr(p.name) + " is not known here; write it: fn(" + p.name +
+                                ": int) => ..."))
+            }
+        }
+        var ret = wr
+        if le.ret.len() > 0 { ret = [self.resolve(le.ret[0])?] }
+        var lps: [ast.Param] = []
+        for n in names { lps.push(ast.Param { name: n, ty: [] }) }
+        var lf = new_rec(ast.Func {
+            name: "<closure>", params: lps, ret: [], body: le.body, has_body: true, self_mode: "", owner: "",
+            tparams: [], owner_params: [], public: false, is_extern: false, bounds: [], owner_bounds: [],
+            trait_name: "", line: l, module: self.cur.f.module, kernel: false, device: false, js_from: "" })
+        lf.param_types = ptypes
+        lf.tenv = self.tenv
+        lf.ret_type = nil_or(ret)
+        lf.depth = self.cur.depth  # instances made in a closure nest under the function it is written in
+        let saved_cur = self.cur
+        let saved_loops = self.loops
+        self.cur = lf
+        self.loops = 0
+        self.push_scope()
+        var caps: {str: types.Ty} = {}
+        self.lambdas.push(Lam { first: self.scopes.len() - 1, caps: caps })
+        for k in 0..names.len() { let _ = self.declare(l, names[k], ptypes[k], false)? }
+        var body: [tast.S] = []
+        var rt = types.prim("void")
+        if le.short {
+            var xe = ast.Expr.Lit(ast.LitVal.LBool(true), l)
+            match le.body[0] {
+                ExprStmt(x, _) => { xe = x }
+                _ => {}
+            }
+            var cx = tast.X.XLit(ast.LitVal.LBool(true), types.prim("bool"), l)
+            if ret.len() > 0 && !types.is(ret[0], "void") {
+                cx = self.expr(xe, ret)?
+            } else {
+                cx = self.expr(xe, [])?
+            }
+            if ret.len() == 0 { ret = [tast.ty_of(cx)] }
+            if types.is(ret[0], "void") {
+                if !types.is(tast.ty_of(cx), "void") && !is_call_x(cx) {
+                    return Err(fail(l, "this closure returns nothing, so its value is thrown away"))
+                }
+                body = [tast.S.SExpr(cx, tast.line_of(cx))]
+            } else {
+                body = [tast.S.SReturn([cx], tast.line_of(cx))]
+            }
+            rt = ret[0]
+        } else {
+            if ret.len() > 0 { rt = ret[0] }
+            self.cur.ret_type = rt
+            body = self.block(le.body, false)?
+            if !types.is(rt, "void") && !returns(le.body) {
+                return Err(fail(l, "this closure can reach its end without returning " + types.an(rt)))
+            }
+        }
+        let lam = self.lambdas.pop()
+        self.pop_scope()
+        self.cur = saved_cur
+        self.loops = saved_loops
+        var captures: [tast.Capture] = []
+        for n in lam.caps { captures.push(tast.Capture { name: n, ty: lam.caps[n] }) }
+        let lx = tast.LambdaX { params: names, captures: captures, body: body }
+        return Ok(tast.X.XLambda(lx, types.Ty.Fun(ptypes, [rt]), l))
+    }
+
+    fn func_ref(var self, n: str, l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        var fname = n
+        if self.gfuncs.has(n) {
+            let tmpl = self.gfuncs[n]
+            if !(want.len() > 0 && types.is_fn(want[0]) && types.fn_params(want[0]).len() == tmpl.params.len()) {
+                return Err(fail(l, n + " is generic: use it where its type is known, e.g. let f: fn(int) -> int = " + n))
+            }
+            var bind: {str: types.Ty} = {}
+            let wps = types.fn_params(want[0])
+            for i in 0..tmpl.params.len() { self.unify(tmpl.params[i].ty[0], [wps[i]], tmpl.tparams, bind) }
+            if tmpl.ret.len() > 0 { self.unify(tmpl.ret[0], types.fn_ret(want[0]), tmpl.tparams, bind) }
+            var missing: [str] = []
+            for p in tmpl.tparams { if !bind.has(p) { missing.push(p) } }
+            if missing.len() > 0 {
+                return Err(fail(l, "cannot tell what " + strings.join(missing, ", ") + " is for " + n + " here"))
+            }
+            var targs: [types.Ty] = []
+            for p in tmpl.tparams { targs.push(bind[p]) }
+            for i in 0..tmpl.tparams.len() {
+                for b in bounds_for(tmpl.bounds, tmpl.tparams[i]) {
+                    let _ = self.require(l, targs[i], b, n + " needs for " + tmpl.tparams[i])?
+                }
+            }
+            var open = false
+            for a in targs { if self.has_param(a) { open = true } }
+            if open { return Ok(tast.X.XFuncRef(n, want[0], l)) }
+            fname = n + "<" + types.show_all(targs) + ">"
+            if !self.funcs.has(fname) {
+                var f = new_rec(tmpl)
+                f.f.name = fname
+                f.tenv = bind_map(tmpl.tparams, targs)
+                f.f.tparams = []
+                f.used_at = l
+                f = self.nest(f, l)?
+                f = self.sig(f)?
+                self.funcs[fname] = f
+                self.pending.push(f)
+            }
+        } else if self.funcs[n].f.is_extern {
+            return Err(fail(l, n + " is an extern (C) function; wrap it to pass it: fn(x) => " + n + "(x)"))
+        }
+        let f = self.funcs[fname]
+        return Ok(tast.X.XFuncRef(fname, types.Ty.Fun(f.param_types, [f.ret_type]), l))
+    }
+
+    fn invoke_e(var self, fe: ast.Expr, args: [ast.Expr], l: int) -> Result<tast.X, source.Diag> {
+        let fx = self.expr(fe, [])?
+        return self.invoke_x(fx, args, l)
+    }
+
+    fn invoke_x(var self, fx: tast.X, args: [ast.Expr], l: int) -> Result<tast.X, source.Diag> {
+        let t = tast.ty_of(fx)
+        if !types.is_fn(t) { return Err(fail(l, types.an(t) + " cannot be called")) }
+        let ps = types.fn_params(t)
+        if args.len() != ps.len() {
+            return Err(fail(l, "this function takes " + str(ps.len()) + " argument" + plural(ps.len()) + ", got " +
+                            str(args.len())))
+        }
+        var xs: [tast.X] = []
+        for i in 0..args.len() { xs.push(self.expr(args[i], [ps[i]])?) }
+        return Ok(tast.X.XInvoke([fx], xs, nil_or(types.fn_ret(t)), l))
+    }
+
+    fn option_method(var self, ctx: MCtx, base: str, t: types.Ty, n: int) -> Result<tast.X, source.Diag> {
+        var names = ["expect", "is_none", "is_some", "unwrap", "unwrap_or"]
+        if base != "Option" { names = ["expect", "is_err", "is_ok", "unwrap", "unwrap_err", "unwrap_or"] }
+        if !in_list(names, ctx.name) {
+            return Err(fail(ctx.line, types.show(t) + " has no method " + repr(ctx.name) + " (" + strings.join(names, ", ") + ")"))
+        }
+        let targs = self.inst_args(t)
+        var arity = 0
+        if ctx.name == "expect" || ctx.name == "unwrap_or" { arity = 1 }
+        if n != arity {
+            return Err(fail(ctx.line, "." + ctx.name + "() takes " + str(arity) + " argument" + plural(arity) + ", got " +
+                            str(n)))
+        }
+        var xs: [tast.X] = []
+        if ctx.name == "expect" { xs = [self.expr(ctx.args[0], [types.prim("str")])?] }
+        if ctx.name == "unwrap_or" { xs = [self.expr(ctx.args[0], [targs[0]])?] }
+        var ty = targs[0]
+        if ctx.name.starts_with("is_") {
+            ty = types.prim("bool")
+        } else if ctx.name == "unwrap_err" {
+            ty = targs[1]
+        }
+        return Ok(method_x(ctx, [], xs, base, false, ty))
+    }
+
+    fn try_(var self, a: ast.Expr, l: int) -> Result<tast.X, source.Diag> {
+        let x = self.expr(a, [])?
+        let t = tast.ty_of(x)
+        let base = self.base_of(t)
+        if base != "Option" && base != "Result" { return Err(fail(l, "? works on an Option or a Result, not " + types.an(t))) }
+        let rt = self.cur.ret_type
+        let is_opt = base == "Option"
+        if self.base_of(rt) != base {
+            return Err(fail(l, "? passes the " + pick(is_opt, "None", "Err") + " on to the caller, so " + label(self.cur) +
+                            " must return " + pick(is_opt, "an Option", "a Result") + ", not " + types.an(rt)))
+        }
+        let targs = self.inst_args(t)
+        if !is_opt && !types.same(self.inst_args(rt)[1], targs[1]) {
+            return Err(fail(l, "? cannot pass on the error type " + types.show(targs[1]) + ": " + label(self.cur) +
+                            " returns " + types.show(rt)))
+        }
+        return Ok(tast.X.XTry([x], targs[0], rt, l))
+    }
+
+    fn handle_method(var self, ctx: MCtx, t: types.Ty, n: int) -> Result<tast.X, source.Diag> {
+        self.uses_threads = true
+        let kind = types.handle_kind(t)
+        var names: [str] = []
+        var arities: [int] = []
+        if kind == "thread" {
+            names = ["join", "is_done"]
+            arities = [0, 0]
+        } else if kind == "chan" {
+            names = ["send", "recv", "try_recv", "close", "len", "is_closed"]
+            arities = [1, 0, 0, 0, 0, 0]
+        } else if kind == "mutex" {
+            names = ["with", "update", "get", "set"]
+            arities = [1, 1, 0, 1]
+        } else if kind == "task" {
+            names = ["is_done"]
+            arities = [0]
+        } else {
+            names = ["get", "set", "add", "swap", "compare_and_set"]
+            arities = [0, 1, 1, 1, 2]
+        }
+        if (kind == "task" || kind == "thread") && ctx.name == "await" {
+            return Err(fail(ctx.line, "await is written without parentheses: t.await"))
+        }
+        var k = -1
+        for i in 0..names.len() { if names[i] == ctx.name { k = arities[i] } }
+        let name = ctx.name
+        if k < 0 {
+            return Err(fail(ctx.line, types.show(t) + " has no method " + repr(name) + " (" + strings.join(names, ", ") + ")"))
+        }
+        if n != k {
+            return Err(fail(ctx.line, "." + name + "() takes " + str(k) + " argument" + plural(k) + ", got " + str(n)))
+        }
+        var xs: [tast.X] = []
+        var ty = types.prim("void")
+        if kind == "thread" || kind == "task" {
+            ty = types.prim("bool")
+            if name == "join" { ty = types.first(t) }
+        } else if kind == "chan" {
+            let inner = types.first(t)
+            if name == "send" {
+                xs = [self.expr(ctx.args[0], [inner])?]
+            } else if name == "recv" || name == "try_recv" {
+                ty = self.instantiate("Option", [inner], ctx.line)?
+            } else if name == "len" {
+                ty = types.prim("int")
+            } else if name == "is_closed" {
+                ty = types.prim("bool")
+            }
+        } else if kind == "mutex" {
+            let inner = types.first(t)
+            if name == "with" {
+                let p = self.lock_fn(ctx, inner, [])?
+                xs = [p.x]
+                ty = p.ty
+            } else if name == "update" {
+                let p = self.lock_fn(ctx, inner, [inner])?
+                xs = [p.x]
+            } else if name == "get" {
+                ty = inner
+            } else {
+                xs = [self.expr(ctx.args[0], [inner])?]
+            }
+        } else {
+            for a in ctx.args { xs.push(self.expr(a, [types.prim("int")])?) }
+            if name == "get" || name == "add" || name == "swap" { ty = types.prim("int") }
+            if name == "compare_and_set" { ty = types.prim("bool") }
+        }
+        return Ok(method_x(ctx, [], xs, "", false, ty))
+    }
+
+    fn user_method(var self, ctx: MCtx, f: FnRec, owner_is_type: bool) -> Result<tast.X, source.Diag> {
+        let who = f.f.owner + "." + f.f.name
+        if !f.f.public && mod_of(f) != mod_of(self.cur) {
+            return Err(fail(ctx.line, who + " is private to its module; mark it pub to use it here"))
+        }
+        if owner_is_type && f.f.self_mode != "" {
+            return Err(fail(ctx.line, who + " needs a value: call it as value." + f.f.name + "(...)"))
+        }
+        if !owner_is_type && f.f.self_mode == "" {
+            return Err(fail(ctx.line, who + " belongs to the type: call it as " + who + "(...)"))
+        }
+        if ctx.args.len() != f.f.params.len() {
+            return Err(fail(ctx.line, who + " takes " + str(f.f.params.len()) + " arguments, got " + str(ctx.args.len())))
+        }
+        if f.f.self_mode == "var" {
+            if !is_place_x(ctx.obj[0]) {
+                return Err(fail(ctx.line, who + " changes its value, so it needs a variable, not a temporary"))
+            }
+            let _ = self.place_root_mutable_x(ctx.obj[0])?
+        }
+        var xs: [tast.X] = []
+        for i in 0..ctx.args.len() { xs.push(self.expr(ctx.args[i], [f.param_types[i]])?) }
+        return Ok(method_x(ctx, [target_of(f)], xs, "", false, f.ret_type))
+    }
+
+    fn bytes_call(var self, ctx: MCtx, s: Sig, prefix: str, is_static: bool) -> Result<tast.X, source.Diag> {
+        if ctx.args.len() != s.params.len() {
+            let k = s.params.len()
+            return Err(fail(ctx.line, prefix + ctx.name + "() takes " + str(k) + " argument" + plural(k) + ", got " +
+                            str(ctx.args.len())))
+        }
+        var xs: [tast.X] = []
+        for i in 0..ctx.args.len() { xs.push(self.expr(ctx.args[i], [sig_type(s.params[i])])?) }
+        var ty = sig_type(s.ret)
+        if s.ret.starts_with("?") { ty = self.instantiate("Option", [types.prim(s.ret.slice(1, s.ret.len()))], ctx.line)? }
+        if types.is_list(ty) { let _ = self.note(ty) }
+        return Ok(method_x(ctx, [], xs, "", is_static, ty))
+    }
+
+    # k.launch(blocks, threads, args...): blocks and threads are an int or a list of 1 to 3 ints. Becomes a call of
+    # the C function cgen writes for the kernel (nls_launch_<name>), with the line last for its messages.
+    fn launch(var self, k: kir.KFunc, args: [ast.Expr], l: int) -> Result<tast.X, source.Diag> {
+        let n = k.params.len()
+        if args.len() != n + 2 {
+            return Err(fail(l, k.shown + ".launch takes the grid size, the block size and " + str(n) + " argument" +
+                            plural(n) + " for the kernel, got " + str(args.len()) + " values"))
+        }
+        let ints = types.list_of(types.prim("int"))
+        var xs: [tast.X] = []
+        for i in 0..2 {
+            let x = self.expr(args[i], [])?
+            let t = tast.ty_of(x)
+            if types.is(t, "int") {
+                let _ = self.note(ints)
+                xs.push(tast.X.XList([x], ints, tast.line_of(x)))
+            } else if types.same(t, ints) {
+                xs.push(x)
+            } else {
+                var what = "the grid size (blocks)"
+                if i == 1 { what = "the block size (threads)" }
+                return Err(fail(tast.line_of(x), what + " is an int or a list of 1 to 3 ints, not " + types.an(t)))
+            }
+        }
+        for i in 0..n {
+            let pt = k.ptypes[i]
+            var want = types.prim("int")
+            if pt == "f32" || pt == "f64" { want = types.prim("float") }
+            if pt == "bool" { want = types.prim("bool") }
+            if kir.is_tensor(pt) {
+                want = types.Ty.Tensor(kir.elem(pt))
+                self.uses_tensors = true
+            }
+            let x = self.expr(args[i + 2], [want])?
+            xs.push(x)
+        }
+        xs.push(tast.X.XLit(ast.LitVal.LInt(str(l)), types.prim("int"), l))
+        self.uses_gpu = true
+        return Ok(tast.X.XCall("nls_launch_" + k.name, true, true, xs, types.prim("void"), l))
+    }
+
+    fn method(var self, obj: ast.Expr, name: str, args: [ast.Expr], l: int, want: [types.Ty]) -> Result<tast.X, source.Diag> {
+        self.where = l
+        var ctx = MCtx { name: name, args: args, line: l, is_static: false, type_name: "", obj: [] }
+        if is_name(obj) && self.find_var(name_id(obj)).len() == 0 {
+            let tn = name_id(obj)
+            if self.kernels.has(tn) {
+                if name != "launch" { return Err(fail(l, "a kernel has one method, launch, not " + name)) }
+                return self.launch(self.kernels[tn], args, l)
+            }
+            var sctx = ctx
+            sctx.type_name = tn
+            if tn == "Tensor" && self.builtin_tensor() {  # Tensor.zeros([2, 3]), Tensor.from([...])
+                sctx.is_static = true
+                return self.tensor_static(sctx, want)
+            }
+            if tn == "bytes" && is_bytes_static(name) {  # bytes.zeros(n), bytes.from_hex(s)
+                sctx.is_static = true
+                return self.bytes_call(sctx, bytes_sig(name), "bytes.", true)
+            }
+            if self.tenv.has(tn) || is_prim_name(tn) {  # T.empty(), Self.empty(), int.zero(): a trait's static method
+                var t = types.prim(tn)
+                if self.tenv.has(tn) { t = self.tenv[tn] }
+                return self.static_trait_call(sctx, t)
+            }
+            if self.genums.has(tn) {
+                for v in self.genums[tn].variants {
+                    if v.name == name { return self.enum_lit(l, tn, name, args, want) }
+                }
+            }
+            if self.gmethods.has(tn) && self.gmethods[tn].has(name) {  # Stack.new(): type arguments inferred
+                let tmpl = self.gmethods[tn][name]
+                if tmpl.self_mode != "" {
+                    return Err(fail(l, tn + "." + name + " needs a value: call it as value." + name + "(...)"))
+                }
+                if args.len() != tmpl.params.len() {
+                    return Err(fail(l, tn + "." + name + " takes " + str(tmpl.params.len()) + " arguments, got " +
+                                    str(args.len())))
+                }
+                var ptmpls: [ast.Type] = []
+                for p in tmpl.params { ptmpls.push(p.ty[0]) }
+                let inf = self.infer(l, "this call to " + tn + "." + name, tmpl.owner_params, ptmpls, args, tmpl.ret, want, "")?
+                var targs: [types.Ty] = []
+                for p in tmpl.owner_params { targs.push(inf.bind[p]) }
+                let inst = types.name_of(self.instantiate(tn, targs, l)?)
+                sctx.is_static = true
+                let fs = self.generic_method(inst, name)?
+                return self.user_method(sctx, fs[0], true)
+            }
+            if self.gstructs.has(tn) || self.genums.has(tn) {
+                return Err(fail(l, tn + " has no variant or method " + repr(name)))
+            }
+            if self.enums.has(tn) && self.enums[tn].has(name) { return self.enum_lit(l, tn, name, args, []) }
+            if self.methods.has(mkey(tn, name)) {
+                sctx.is_static = true
+                return self.user_method(sctx, self.methods[mkey(tn, name)], true)
+            }
+            if self.structs.has(tn) || self.enums.has(tn) {
+                return Err(fail(l, tn + " has no variant or method " + repr(name)))
+            }
+        }
+        let o = self.expr(obj, [])?
+        ctx.obj = [o]
+        let t = tast.ty_of(o)
+        let n = args.len()
+        if types.is_tensor(t) { return self.tensor_method(ctx, t) }
+        if types.is_struct(t) || types.is_enum(t) {
+            let fs = self.generic_method(types.name_of(t), name)?
+            if fs.len() > 0 { return self.user_method(ctx, fs[0], false) }
+        }
+        if types.is_param(t) { return self.param_method(ctx, t, false) }
+        let pn = types.prim_name(t)
+        if types.is_primitive(t) && self.methods.has(mkey(pn, name)) {
+            return self.user_method(ctx, self.methods[mkey(pn, name)], false)
+        }
+        if types.is_primitive(t) && (name == "eq" || name == "cmp") && (name == "eq" || native_has("Ord", pn)) {
+            if n != 1 { return Err(fail(l, "." + name + "() takes 1 argument, got " + str(n))) }
+            let x = self.expr(args[0], [t])?
+            return Ok(method_x(ctx, [], [x], "", false, types.prim(pick(name == "eq", "bool", "int"))))
+        }
+        if types.is_struct(t) && self.structs[types.name_of(t)].has(name) && types.is_fn(self.structs[types.name_of(t)][name]) {
+            let fld = tast.X.XField([o], name, self.structs[types.name_of(t)][name], l)  # a field holding a function
+            return self.invoke_x(fld, args, l)
+        }
+        let base = self.base_of(t)
+        if base == "Option" || base == "Result" { return self.option_method(ctx, base, t, n) }
+        if types.is_handle(t) { return self.handle_method(ctx, t, n) }
+        var k = -1  # the number of arguments the built-in method takes
+        var xs: [tast.X] = []
+        var ty = types.prim("void")
+        if types.is_list(t) {
+            let et = types.first(t)
+            if name == "push" {
+                k = 1
+            } else if name == "pop" || name == "len" || name == "clear" {
+                k = 0
+            } else {
+                return Err(fail(l, "lists have no method " + repr(name) + " (push, pop, len, clear)"))
+            }
+            let _ = self.need(l, name, k, n)?
+            if name == "push" { xs = [self.expr(args[0], [et])?] }
+            if name == "pop" { ty = et }
+            if name == "len" { ty = types.prim("int") }
+            return Ok(method_x(ctx, [], xs, "", false, ty))
+        }
+        if types.is_map(t) {
+            let kt = types.first(t)
+            let vt = types.second(t)
+            if name == "has" || name == "remove" {
+                k = 1
+            } else if name == "get" {
+                k = 2
+            } else if name == "keys" || name == "values" || name == "len" || name == "clear" {
+                k = 0
+            } else {
+                return Err(fail(l, "maps have no method " + repr(name) + " (has, get, remove, keys, values, len, clear)"))
+            }
+            let _ = self.need(l, name, k, n)?
+            if name == "has" || name == "remove" {
+                xs = [self.expr(args[0], [kt])?]
+                ty = types.prim("bool")
+            } else if name == "get" {
+                let a0 = self.expr(args[0], [kt])?
+                let a1 = self.expr(args[1], [vt])?
+                xs = [a0, a1]
+                ty = vt
+            } else if name == "keys" {
+                ty = self.note(types.list_of(kt))
+            } else if name == "values" {
+                ty = self.note(types.list_of(vt))
+            } else if name == "len" {
+                ty = types.prim("int")
+            }
+            return Ok(method_x(ctx, [], xs, "", false, ty))
+        }
+        if types.is(t, "bytes") {
+            if !in_list(bytes_methods(), name) {
+                return Err(fail(l, "bytes have no method " + repr(name) + " (" + strings.join(bytes_methods(), ", ") + ")"))
+            }
+            return self.bytes_call(ctx, bytes_sig(name), ".", false)
+        }
+        if types.is(t, "str") {
+            if name == "len" || name == "trim" || name == "upper" || name == "lower" || name == "chars" || name == "bytes" {
+                k = 0
+            } else if name == "contains" || name == "starts_with" || name == "ends_with" || name == "split" || name == "find" {
+                k = 1
+            } else if name == "replace" || name == "slice" {
+                k = 2
+            } else {
+                return Err(fail(l, "strings have no method " + repr(name) + " (len, contains, starts_with, ends_with, find, " +
+                                "slice, split, chars, bytes, trim, upper, lower, replace)"))
+            }
+            let _ = self.need(l, name, k, n)?
+            ty = types.prim("str")
+            if name == "len" {
+                ty = types.prim("int")
+            } else if name == "contains" || name == "starts_with" || name == "ends_with" {
+                xs = [self.expr(args[0], [types.prim("str")])?]
+                ty = types.prim("bool")
+            } else if name == "split" {
+                xs = [self.expr(args[0], [types.prim("str")])?]
+                ty = self.note(types.list_of(types.prim("str")))
+            } else if name == "replace" {
+                for a in args { xs.push(self.expr(a, [types.prim("str")])?) }
+            } else if name == "find" {
+                xs = [self.expr(args[0], [types.prim("str")])?]
+                ty = self.instantiate("Option", [types.prim("int")], l)?
+            } else if name == "slice" {
+                for a in args { xs.push(self.expr(a, [types.prim("int")])?) }
+            } else if name == "chars" {
+                ty = self.note(types.list_of(types.prim("str")))
+            } else if name == "bytes" {
+                ty = self.note(types.list_of(types.prim("int")))
+            }
+            return Ok(method_x(ctx, [], xs, "", false, ty))
+        }
+        return Err(fail(l, types.show(t) + " has no method " + repr(name)))
+    }
+
+    fn need(self, l: int, name: str, k: int, n: int) -> Result<bool, source.Diag> {
+        if n != k { return Err(fail(l, "." + name + "() takes " + str(k) + " argument" + plural(k) + ", got " + str(n))) }
+        return Ok(true)
+    }
+
+    # components (docs/decisions/0006-front-end-programs.md) -----------------------------------------------------------
+    fn component_props(var self, c: ast.Component) -> Result<bool, source.Diag> {
+        var empty: {str: types.Ty} = {}
+        self.tenv = empty
+        var pts: {str: types.Ty} = {}
+        for p in c.params {
+            if pts.has(p.name) {
+                return Err(fail(p.line, "component " + c.name + " has two props named " + repr(p.name)))
+            }
+            pts[p.name] = self.resolve(p.ty)?
+            if p.name == "children" && !types.is(pts[p.name], "View") {
+                return Err(fail(p.line, "children holds the markup between a component's tags, so its type is View"))
+            }
+        }
+        self.prop_types[c.name] = pts
+        return Ok(true)
+    }
+
+    # An extern component (decision 0020): a React component from another module, whose props cross into JavaScript,
+    # so they are str, int, float, bool, View for children, or a function taking nothing, a bool or a str.
+    fn extern_component(var self, c: ast.Component) -> Result<tast.TComponent, source.Diag> {
+        let pts = self.prop_types[c.name]
+        var props: [tast.TProp] = []
+        var top: {str: Var} = {}
+        self.scopes = [top]
+        for p in c.params {
+            let ty = pts[p.name]
+            var ok = types.is(ty, "View") || self.js_value_ok(ty, 0)
+            if types.is_fn(ty) {
+                let ps = types.fn_params(ty)
+                let r = types.fn_ret(ty)
+                let one = ps.len() == 1 && types.is_primitive(ps[0]) && !types.is(ps[0], "bytes")
+                ok = r.len() > 0 && types.is(r[0], "void") && (ps.len() == 0 || one)
+            }
+            if !ok {
+                return Err(fail(p.line, "a prop of an extern component is str, int, float, bool, a list, a map with str " +
+                                        "keys or a struct of these, View, or a function taking nothing or one str, int, " +
+                                        "float or bool and returning nothing; not " + types.an(ty)))
+            }
+            var d: [tast.X] = []
+            if p.default.len() > 0 {
+                return Err(fail(p.line, "an extern component's prop has no default here; the component has its own"))
+            }
+            props.push(tast.TProp { name: p.name, ty: ty, default: d, line: p.line })
+        }
+        self.scopes = []
+        return Ok(tast.TComponent {
+            name: c.name, module: pick(c.module.len() > 0, c.module[0], ""), line: c.line, props: props, states: [],
+            lets: [], funcs: [], handlers: [], view: [], style: "", style_line: 0, extern_from: c.extern_from })
+    }
+
+    # A value an extern component's prop can take, as JavaScript sees it: str, int, float, bool, and lists, maps with
+    # str keys and structs of these (decision 0020).
+    fn js_value_ok(self, ty: types.Ty, depth: int) -> bool {
+        if depth > 8 { return false }
+        let tn = types.prim_name(ty)
+        if tn == "str" || tn == "int" || tn == "float" || tn == "bool" { return true }
+        if types.is_list(ty) { return self.js_value_ok(types.first(ty), depth + 1) }
+        if types.is_map(ty) { return types.is(types.first(ty), "str") && self.js_value_ok(types.second(ty), depth + 1) }
+        if types.is_struct(ty) && self.structs.has(types.name_of(ty)) {
+            let fs = self.structs[types.name_of(ty)]
+            for k in fs {
+                if !self.js_value_ok(fs[k], depth + 1) { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    # A name the component owns, in its own scope (the first).
+    fn comp_declare(var self, cname: str, line: int, name: str, ty: types.Ty, mutable: bool, kind: str) -> Result<bool, source.Diag> {
+        if self.comp_names.has(name) {
+            return Err(fail(line, "component " + cname + " already has a " + self.comp_names[name] + " named " + repr(name)))
+        }
+        self.comp_names[name] = kind
+        self.scopes[0][name] = Var { ty: ty, mutable: mutable }
+        return Ok(true)
+    }
+
+    # Check a component: props, then state, functions, lets, handlers and the view, in one scope.
+    fn component(var self, c: ast.Component) -> Result<tast.TComponent, source.Diag> {
+        if c.extern_from != "" { return self.extern_component(c) }
+        let short = last_part(c.name)
+        let holder = new_rec(ast.Func {
+            name: short, params: [], ret: [], body: [], has_body: true, self_mode: "", owner: "", tparams: [],
+            owner_params: [], public: false, is_extern: false, bounds: [], owner_bounds: [], trait_name: "",
+            line: c.line, module: c.module, kernel: false, device: false, js_from: "" })
+        var empty: {str: types.Ty} = {}
+        self.cur = holder
+        self.tenv = empty
+        self.loops = 0
+        self.lambdas = []
+        var top: {str: Var} = {}
+        self.scopes = [top]
+        var names: {str: str} = {}
+        self.comp_names = names
+        let pts = self.prop_types[c.name]
+        var props: [tast.TProp] = []
+        for p in c.params {
+            let ty = pts[p.name]
+            var d: [tast.X] = []
+            if p.default.len() > 0 { d.push(self.expr(p.default[0], [ty])?) }
+            props.push(tast.TProp { name: p.name, ty: ty, default: d, line: p.line })
+            let _ = self.comp_declare(short, p.line, p.name, ty, false, "prop")?
+        }
+        var states: [tast.TState] = []
+        for st in c.states {
+            var want: [types.Ty] = []
+            if st.ty.len() > 0 { want.push(self.resolve(st.ty[0])?) }
+            let v = self.expr(st.value, want)?
+            if types.is(tast.ty_of(v), "void") { return Err(fail(st.line, "this expression has no value")) }
+            var ty = tast.ty_of(v)
+            if want.len() > 0 { ty = want[0] }
+            if types.is(ty, "View") {
+                return Err(fail(st.line, "state cannot hold a View; keep the data in state and build the view from it"))
+            }
+            let _ = self.comp_declare(short, st.line, st.name, ty, true, "state")?
+            states.push(tast.TState { name: st.name, ty: ty, value: v, line: st.line })
+        }
+        var recs: [FnRec] = []
+        for f in c.funcs {
+            if f.tparams.len() > 0 || f.self_mode != "" {
+                return Err(fail(f.line, "a function inside a component cannot be generic or take self"))
+            }
+            let r = self.sig(new_rec(f))?
+            recs.push(r)
+            let _ = self.comp_declare(short, f.line, f.name, types.Ty.Fun(r.param_types, [r.ret_type]), false, "fn")?
+        }
+        var lets: [tast.S] = []
+        for st in c.lets {
+            lets.push(self.stmt(st)?)
+            match st {
+                Let(n, _, _, _, _) => { self.comp_names[n] = "let" }
+                _ => {}
+            }
+        }
+        var funcs: [tast.TFunc] = []
+        for r in recs {
+            self.cur = r
+            self.loops = 0
+            self.push_scope()
+            var k = 0
+            while k < r.f.params.len() && k < r.param_types.len() {
+                let _ = self.declare(r.f.line, r.f.params[k].name, r.param_types[k], false)?
+                k += 1
+            }
+            let body = self.block(r.f.body, false)?
+            if !types.is(r.ret_type, "void") && !returns(r.f.body) {
+                return Err(fail(r.f.line, "function " + r.f.name + " can reach its end without returning " +
+                                types.an(r.ret_type)))
+            }
+            self.pop_scope()
+            funcs.push(as_tfunc(r, body))
+        }
+        self.cur = holder
+        var seen: {str: bool} = {}
+        var handlers: [tast.THandler] = []
+        for h in c.handlers {
+            var target = ""
+            if h.target.len() > 0 { target = h.target[0] }
+            let key = h.event + "\t" + pick(h.target.len() > 0, "1" + target, "0")
+            if seen.has(key) {
+                return Err(fail(h.line, "on " + h.event + pick(h.target.len() > 0, "(" + target + ")", "") +
+                                " is written twice"))
+            }
+            seen[key] = true
+            if h.target.len() > 0 {
+                var kind = ""
+                if self.comp_names.has(target) { kind = self.comp_names[target] }
+                if kind != "state" && kind != "prop" {
+                    return Err(fail(h.line, "on change needs a state or prop name, and " + repr(target) + " is not one"))
+                }
+            }
+            handlers.push(tast.THandler { event: h.event, target: h.target, body: self.block(h.body, true)?, line: h.line })
+        }
+        let view = self.markup(c.view)?
+        var none: {str: str} = {}
+        self.comp_names = none
+        self.scopes = []
+        return Ok(tast.TComponent {
+            name: c.name, module: pick(c.module.len() > 0, c.module[0], ""), line: c.line, props: props,
+            states: states, lets: lets, funcs: funcs, handlers: handlers, view: view, style: c.style,
+            style_line: c.style_line, extern_from: "" })
+    }
+
+    fn markup(var self, nodes: [ast.Markup]) -> Result<[tast.TMarkup], source.Diag> {
+        var out: [tast.TMarkup] = []
+        for n in nodes {
+            match n {
+                Text(s, l) => out.push(tast.TMarkup.TText(s, l))
+                Embed(e, l) => {
+                    let x = self.expr(e, [])?
+                    let t = tast.ty_of(x)
+                    let tn = types.prim_name(t)
+                    if tn != "str" && tn != "int" && tn != "float" && tn != "View" {
+                        let hint = pick(tn == "bool", " (use if to choose what to show)", "")
+                        return Err(fail(l, "markup can show str, int, float or View values, not " + types.an(t) + hint))
+                    }
+                    out.push(tast.TMarkup.TEmbed(x, l))
+                }
+                MIf(cond, then, other, l) => {
+                    let cx = self.expr(cond, [types.prim("bool")])?
+                    let t = self.markup_scope(then)?
+                    let o = self.markup_scope(other)?
+                    out.push(tast.TMarkup.TMIf(cx, t, o, l))
+                }
+                MFor(v, seq, hi, body, l) => {
+                    self.push_scope()
+                    var parts: [tast.X] = []
+                    if hi.len() > 0 {
+                        parts.push(self.expr(seq, [types.prim("int")])?)
+                        parts.push(self.expr(hi[0], [types.prim("int")])?)
+                        let _ = self.declare(l, v, types.prim("int"), false)?
+                    } else {
+                        let sx = self.expr(seq, [])?
+                        let st = tast.ty_of(sx)
+                        if !types.is_list(st) {
+                            return Err(fail(l, "for in markup needs a list or a range a..b, not " + types.an(st)))
+                        }
+                        parts.push(sx)
+                        let _ = self.declare(l, v, types.first(st), false)?
+                    }
+                    let b = self.markup(body)?
+                    self.pop_scope()
+                    out.push(tast.TMarkup.TMFor(v, parts, b, l))
+                }
+                Element(tag, attrs, children, l) => {
+                    if self.components.has(tag) {
+                        out.push(self.component_use(tag, attrs, children, l)?)
+                    } else {
+                        out.push(self.element(tag, attrs, children, l)?)
+                    }
+                }
+            }
+        }
+        return Ok(out)
+    }
+
+    fn markup_scope(var self, nodes: [ast.Markup]) -> Result<[tast.TMarkup], source.Diag> {
+        self.push_scope()
+        let out = self.markup(nodes)?
+        self.pop_scope()
+        return Ok(out)
+    }
+
+    fn element(var self, tag: str, attrs: [ast.MAttr], children: [ast.Markup], l: int) -> Result<tast.TMarkup, source.Diag> {
+        let first = tag.slice(0, 1)
+        if (first >= "A" && first <= "Z") || tag.contains(".") {
+            let short = last_part(tag)
+            if self.structs.has(tag) || self.enums.has(tag) || self.gstructs.has(tag) || self.genums.has(tag) {
+                return Err(fail(l, short + " is a type, not a component"))
+            }
+            if self.funcs.has(tag) { return Err(fail(l, short + " is a function, not a component")) }
+            return Err(fail(l, "unknown component " + repr(short)))
+        }
+        if !is_html_tag(tag) { return Err(fail(l, "unknown element <" + tag + ">")) }
+        if is_void_tag(tag) && children.len() > 0 { return Err(fail(l, "<" + tag + "> cannot have children")) }
+        var out: [tast.TAttr] = []
+        for a in attrs {
+            let name = a.name
+            if name.starts_with("on:") {
+                out.push(tast.TAttr { name: name, value: self.event_handler(a.line, name, a.value)?, line: a.line })
+                continue
+            }
+            let renamed = attr_renamed(name)
+            if renamed != "" { return Err(fail(a.line, "write " + renamed + ", not " + name)) }
+            var third = ""
+            if name.len() > 2 { third = name.slice(2, 3) }
+            if name.starts_with("on") && third >= "A" && third <= "Z" {
+                return Err(fail(a.line, "events are written on:" + name.slice(2, name.len()).lower() + ", not " + name))
+            }
+            if name == "style" {
+                return Err(fail(a.line, "write styles in a style block and use class, and style:name={value} for a value " +
+                                        "that changes as the page runs"))
+            }
+            let v = self.expr(a.value, [])?
+            let tn = types.prim_name(tast.ty_of(v))
+            if name.starts_with("style:") {
+                let prop = name.slice(6, name.len())
+                if !css_var_ok(prop) {
+                    return Err(fail(a.line, "style:NAME sets the CSS custom property --NAME: lower-case letters, digits " +
+                                            "and dashes, not " + repr(prop)))
+                }
+                if tn != "str" && tn != "int" && tn != "float" {
+                    return Err(fail(a.line, name + " takes a str, int or float, not " + types.an(tast.ty_of(v))))
+                }
+            }
+            if (name == "class" || name == "id" || name == "href" || name == "src") && tn != "str" {
+                return Err(fail(a.line, name + " takes a str, not " + types.an(tast.ty_of(v))))
+            }
+            if tn != "str" && tn != "int" && tn != "float" && tn != "bool" {
+                return Err(fail(a.line, "an attribute takes str, int, float or bool, not " + types.an(tast.ty_of(v))))
+            }
+            out.push(tast.TAttr { name: name, value: v, line: a.line })
+        }
+        let kids = self.markup_scope(children)?
+        return Ok(tast.TMarkup.TElement(tag, false, out, kids, l))
+    }
+
+    fn event_handler(var self, line: int, name: str, v: ast.Expr) -> Result<tast.X, source.Diag> {
+        let event = name.slice(3, name.len())
+        if !is_event(event) { return Err(fail(line, "unknown event " + name)) }
+        let value = event_values(event)  # what the handler may take: () always, and the value this event carries
+        var is_lambda = false
+        var nparams = 0
+        match v {
+            Lambda(le, _) => {
+                is_lambda = true
+                nparams = le.params.len()
+            }
+            _ => {}
+        }
+        var want: [types.Ty] = []
+        if is_lambda && nparams == 1 && value.len() > 0 {
+            want.push(types.Ty.Fun([types.prim(value[0])], [types.prim("void")]))
+        } else if is_lambda {
+            want.push(types.Ty.Fun([], [types.prim("void")]))
+        }
+        let x = self.expr(v, want)?
+        let t = tast.ty_of(x)
+        var ok = false
+        if types.is_fn(t) {
+            let r = types.fn_ret(t)
+            let ps = types.fn_params(t)
+            if r.len() > 0 && types.is(r[0], "void") {
+                ok = ps.len() == 0 || (ps.len() == 1 && in_list(value, types.prim_name(ps[0])))
+            }
+        }
+        if !ok {
+            var takes = "fn()"
+            for x2 in value { takes = takes + " or fn(" + x2 + ")" }
+            return Err(fail(line, name + " takes " + takes + " returning nothing, not " + types.an(t)))
+        }
+        return Ok(x)
+    }
+
+    fn component_use(var self, tag: str, attrs: [ast.MAttr], children: [ast.Markup], l: int) -> Result<tast.TMarkup, source.Diag> {
+        let c = self.components[tag]
+        let pts = self.prop_types[tag]
+        let short = last_part(tag)
+        var given: {str: bool} = {}
+        var out: [tast.TAttr] = []
+        for a in attrs {
+            let name = a.name
+            if name == "key" {
+                out.push(tast.TAttr { name: name, value: self.expr(a.value, [])?, line: a.line })
+                continue
+            }
+            let ext = c.extern_from != ""
+            if ext && name.starts_with("on:") {  # an extern component passes events on, as React's onClick
+                out.push(tast.TAttr { name: name, value: self.event_handler(a.line, name, a.value)?, line: a.line })
+                continue
+            }
+            if ext && !pts.has(name) && (name == "class" || name == "id" || name.starts_with("aria-") || name.starts_with("data-")) {
+                let v = self.expr(a.value, [])?
+                let tn = types.prim_name(tast.ty_of(v))
+                if tn != "str" && !(name != "class" && name != "id" && (tn == "bool" || tn == "int")) {
+                    return Err(fail(a.line, name + " takes a str, not " + types.an(tast.ty_of(v))))
+                }
+                out.push(tast.TAttr { name: name, value: v, line: a.line })
+                continue
+            }
+            if name.starts_with("on:") {
+                return Err(fail(a.line, short + " is a component: pass a function prop (like on_click={...}), not " + name))
+            }
+            if !pts.has(name) {
+                var hint = ""
+                let flat = name.replace("_", "").lower()
+                for p in pts {
+                    if hint == "" && p.replace("_", "") == flat { hint = " (did you mean " + p + "?)" }
+                }
+                return Err(fail(a.line, short + " has no prop " + repr(name) + hint))
+            }
+            if name == "children" {
+                return Err(fail(a.line, "children of " + short + " go between <" + short + "> and </" + short + ">"))
+            }
+            given[name] = true
+            out.push(tast.TAttr { name: name, value: self.expr(a.value, [pts[name]])?, line: a.line })
+        }
+        var kids: [tast.TMarkup] = []
+        if children.len() > 0 {
+            if !pts.has("children") {
+                return Err(fail(l, short + " takes no children (add a prop children: View to " + short + ")"))
+            }
+            given["children"] = true
+            kids = self.markup_scope(children)?
+        }
+        for p in c.params {
+            if p.default.len() == 0 && !given.has(p.name) && c.extern_from == "" {
+                return Err(fail(l, "<" + short + "> needs the prop " + repr(p.name)))
+            }
+        }
+        return Ok(tast.TMarkup.TElement(tag, true, out, kids, l))
+    }
+}
+
+fn css_var_ok(s: str) -> bool {
+    if s == "" || s.starts_with("-") || s.ends_with("-") { return false }
+    for c in s.chars() {
+        if !((c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "-") { return false }
+    }
+    return true
+}
+
+# Markup (decision 0006): the elements, attributes and events the checker knows (typecheck.HTML_TAGS and the rest).
+fn is_html_tag(t: str) -> bool {
+    return in_list(strings.words("a abbr address article aside audio b bdi bdo blockquote br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr i iframe img input ins kbd label legend li main map mark menu meter nav noscript object ol optgroup option output p picture pre progress q rp rt ruby s samp search section select slot small source span strong sub summary sup table tbody td template textarea tfoot th thead time tr track u ul var video wbr svg g path circle rect line polyline polygon ellipse text tspan defs use symbol lineargradient radialgradient stop clippath mask"), t)
+}
+
+fn is_void_tag(t: str) -> bool { return in_list(["br", "col", "hr", "img", "input", "source", "track", "wbr"], t) }
+
+fn attr_renamed(name: str) -> str {
+    if name == "className" { return "class" }
+    if name == "htmlFor" { return "for" }
+    if name == "tabIndex" { return "tabindex" }
+    return ""
+}
+
+fn is_event(e: str) -> bool {
+    return in_list(strings.words("click dblclick mousedown mouseup mouseenter mouseleave mousemove contextmenu pointerdown pointerup pointermove pointerenter pointerleave focus blur submit reset scroll wheel touchstart touchend touchmove dragstart dragend dragover drop load error play pause ended toggle input change keydown keyup"), e)
+}
+
+# The value an event's handler may take, besides nothing.
+fn event_values(e: str) -> [str] {
+    if e == "input" || e == "change" { return ["str", "bool"] }
+    if e == "keydown" || e == "keyup" { return ["str"] }
+    return []
+}
+
+# A type as written, for messages: Pair<int, str>, fn(int) -> str.
+fn written_plain(t: ast.Type) -> str {
+    match t {
+        TFn(ps, ret, _) => {
+            var parts: [str] = []
+            for p in ps { parts.push(written_plain(p)) }
+            var out = "fn(" + strings.join(parts, ", ") + ")"
+            if ret.len() > 0 { out = out + " -> " + written_plain(ret[0]) }
+            return out
+        }
+        TList(e, _) => return "[" + written_plain(e[0]) + "]"
+        TMap(kv, _) => return "{" + written_plain(kv[0]) + ": " + written_plain(kv[1]) + "}"
+        TName(n, args, _) => {
+            if args.len() > 0 {
+                var parts: [str] = []
+                for a in args { parts.push(written_plain(a)) }
+                return n + "<" + strings.join(parts, ", ") + ">"
+            }
+            return n
+        }
+    }
+}
+
+# The types an extern function may take and give: the primitives, nothing, and lists of those.
+fn c_type(t: types.Ty) -> bool {
+    if types.is_primitive(t) || types.is(t, "void") { return true }
+    match t {
+        List(e) => return !types.is(e[0], "void") && c_type(e[0])
+        _ => return false
+    }
+}
+
+fn is_true_lit(e: ast.Expr) -> bool {
+    match e {
+        Lit(v, _) => {
+            match v {
+                LBool(b) => return b
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+# Whether a body always returns before its end.
+fn returns(body: [ast.Stmt]) -> bool {
+    for s in body {
+        match s {
+            Return(_, _) => return true
+            If(_, then, other, _) => { if other.len() > 0 && returns(then) && returns(other) { return true } }
+            While(cond, b, _) => { if is_true_lit(cond) && !breaks(b) { return true } }
+            Match(_, arms, _) => {
+                var all = true
+                for a in arms { if !returns(a.body) { all = false } }
+                if all { return true }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn breaks(body: [ast.Stmt]) -> bool {
+    for s in body {
+        match s {
+            Break(_) => return true
+            If(_, then, other, _) => { if breaks(then) || breaks(other) { return true } }
+            Match(_, arms, _) => { for a in arms { if breaks(a.body) { return true } } }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn as_tfunc(r: FnRec, body: [tast.S]) -> tast.TFunc {
+    var names: [str] = []
+    for p in r.f.params { names.push(p.name) }
+    return tast.TFunc { line: r.f.line, name: r.f.name, owner: r.f.owner, self_mode: r.f.self_mode, self_type: r.self_type,
+                        params: names, param_types: r.param_types, ret_type: r.ret_type, module: mod_of(r), body: body }
+}
+
+# The name of a kernel in PTX and C: letters, digits and _ only.
+fn kernel_cname(name: str) -> str {
+    var out = "nlsk_"
+    for c in name.chars() {
+        if (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") { out = out + c }
+        else if c == "_" { out = out + "__" }
+        else { out = out + "_D" }
+    }
+    return out
+}
+
+# Type-check a merged program (from resolve.load). files are the file names, for the messages.
+pub fn check(prog: ast.Program, files: [str]) -> Result<tast.Checked, source.Diag> {
+    var ck = new_checker(prog, files)
+    let funcs = ck.run()?
+    let _s = css.check(prog)?
+    var structs: [tast.StructT] = []
+    for name in ck.structs {
+        let fs = ck.structs[name]
+        var names: [str] = []
+        var tys: [types.Ty] = []
+        for f in fs {
+            names.push(f)
+            tys.push(fs[f])
+        }
+        structs.push(tast.StructT { name: name, fields: names, types: tys })
+    }
+    var enums: [tast.EnumT] = []
+    for name in ck.enums {
+        let vs = ck.enums[name]
+        var names: [str] = []
+        var payloads: [[types.Ty]] = []
+        for v in vs {
+            names.push(v)
+            payloads.push(vs[v])
+        }
+        enums.push(tast.EnumT { name: name, variants: names, payloads: payloads })
+    }
+    var inst: [tast.InstT] = []
+    for name in ck.inst { inst.push(tast.InstT { name: name, base: ck.inst[name].base, args: ck.inst[name].args }) }
+    var list_tys: [types.Ty] = []
+    for k in ck.list_types { list_tys.push(ck.list_types[k]) }
+    var map_tys: [types.Ty] = []
+    for k in ck.map_types { map_tys.push(ck.map_types[k]) }
+    var externs: [tast.TFunc] = []
+    for r in ck.externs { externs.push(as_tfunc(r, [])) }
+    var kernels: [kir.KFunc] = []
+    for f in prog.funcs { if f.kernel { kernels.push(ck.kernels[f.name]) } }
+    return Ok(tast.Checked { structs: structs, enums: enums, inst: inst, list_types: list_tys, map_types: map_tys,
+                             uses_threads: ck.uses_threads, uses_tasks: ck.uses_tasks, uses_tensors: ck.uses_tensors,
+                             tensor_line: ck.tensor_line, externs: externs, funcs: funcs,
+                             kernels: kernels, devices: ck.devices, uses_gpu: ck.uses_gpu, components: ck.tcomps,
+                             themes: prog.themes, routes: prog.routes, sites: prog.sites, js_externs: ck.js_externs })
+}

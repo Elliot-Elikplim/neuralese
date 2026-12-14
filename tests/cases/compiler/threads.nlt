@@ -1,0 +1,574 @@
+# Moved from tests/compiler/test_threads.py. Format: tests/runner/README.md.
+=== test_handles_in_generic_code
+--- src
+fn get<T>(t: Thread<T>) -> T { return t.join() }
+struct Job<T> { name: str, t: Thread<T> }
+fn main() {
+    let j = Job { name: "sum", t: spawn(fn() => 10) }
+    print(j.name, get(j.t))
+    let k: Job<str> = Job { name: "word", t: spawn(fn() => "w") }
+    print(get(k.t))
+}
+--- out
+sum 10
+w
+=== test_threads_nobody_joins_are_cleaned_up
+--- src
+
+fn main() {
+    for i in 0..50 {
+        let t = spawn(fn() -> [str] { return [str(i), "x"] })
+        if i % 2 == 0 { t.join() }
+    }
+    let last = spawn(fn() => "done")
+    print(last.join())
+}
+--- out
+done
+=== test_threads_get_copies_and_hand_back_results
+--- src
+struct Box {
+    name: str
+    items: [int]
+}
+
+enum Shape {
+    Circle(float)
+    Named(str, [str])
+}
+
+fn total(xs: [int]) -> int {
+    var s = 0
+    for x in xs {
+        s += x
+    }
+    return s
+}
+
+fn run<T>(f: fn() -> T) -> T {
+    return spawn(f).join()
+}
+
+fn main() {
+    # values the thread changes are its own copies
+    let b = Box { name: "box", items: [1, 2, 3] }
+    let m = {"a": [1], "b": [2, 2]}
+    let sh = Shape.Named("tri", ["x", "y"])
+    let t = spawn(fn() -> str {
+        b.items.push(4)
+        m["a"].push(10)
+        var out = b.name + " " + str(b.items) + " " + str(m)
+        match sh {
+            Shape.Named(n, parts) => {
+                parts.push("z")
+                out = out + " " + n + str(parts)
+            }
+            _ => {}
+        }
+        return out
+    })
+    print(t.join())
+    print(b.items, m, sh)
+
+    # a list reached twice is copied once
+    let a = [1]
+    let pair = [a, a]
+    let u = spawn(fn() -> int {
+        pair[0].push(2)
+        return len(pair[1])
+    })
+    print(u.join(), len(a))
+
+    # closures inside closures, with their own captures
+    let k = 5
+    let add = fn(x: int) => x + k
+    let fs = [add, fn(x: int) => x * k]
+    print(spawn(fn() => fs[0](1) + fs[1](2)).join())
+
+    # a thread that starts threads, and a handle given to another thread
+    let outer = spawn(fn() -> int {
+        var hs: [Thread<int>] = []
+        for i in 0..8 {
+            hs.push(spawn(fn() => total([i, i, i])))
+        }
+        var s = 0
+        for h in hs {
+            s += h.join()
+        }
+        return s
+    })
+    let waiter = spawn(fn() => outer.join() * 2)
+    print(waiter.join())
+
+    # results of every kind
+    print(run(fn() => 2.5), run(fn() => true), run(fn() => Some("x")), run(fn() => b))
+    let r: Result<int, str> = run(fn() -> Result<int, str> { return Err("no") })
+    print(r)
+    let done = spawn(fn() { let z = 1 })
+    done.join()
+    print(done.is_done())
+
+    # many threads at once
+    var hs: [Thread<str>] = []
+    for i in 0..200 {
+        hs.push(spawn(fn() -> str {
+            var s = ""
+            for j in 0..i % 7 {
+                s = s + str(j)
+            }
+            return s
+        }))
+    }
+    var n = 0
+    for h in hs {
+        n += len(h.join())
+    }
+    print(n)
+}
+--- out
+box [1, 2, 3, 4] {"a": [1, 10], "b": [2, 2]} tri["x", "y", "z"]
+[1, 2, 3] {"a": [1], "b": [2, 2]} Shape.Named("tri", ["x", "y"])
+2 1
+16
+168
+2.5 true Some("x") Box { name: "box", items: [1, 2, 3] }
+Err("no")
+true
+594
+--- src tsan
+struct Box {
+    name: str
+    items: [int]
+}
+
+enum Shape {
+    Circle(float)
+    Named(str, [str])
+}
+
+fn total(xs: [int]) -> int {
+    var s = 0
+    for x in xs {
+        s += x
+    }
+    return s
+}
+
+fn run<T>(f: fn() -> T) -> T {
+    return spawn(f).join()
+}
+
+fn main() {
+    # values the thread changes are its own copies
+    let b = Box { name: "box", items: [1, 2, 3] }
+    let m = {"a": [1], "b": [2, 2]}
+    let sh = Shape.Named("tri", ["x", "y"])
+    let t = spawn(fn() -> str {
+        b.items.push(4)
+        m["a"].push(10)
+        var out = b.name + " " + str(b.items) + " " + str(m)
+        match sh {
+            Shape.Named(n, parts) => {
+                parts.push("z")
+                out = out + " " + n + str(parts)
+            }
+            _ => {}
+        }
+        return out
+    })
+    print(t.join())
+    print(b.items, m, sh)
+
+    # a list reached twice is copied once
+    let a = [1]
+    let pair = [a, a]
+    let u = spawn(fn() -> int {
+        pair[0].push(2)
+        return len(pair[1])
+    })
+    print(u.join(), len(a))
+
+    # closures inside closures, with their own captures
+    let k = 5
+    let add = fn(x: int) => x + k
+    let fs = [add, fn(x: int) => x * k]
+    print(spawn(fn() => fs[0](1) + fs[1](2)).join())
+
+    # a thread that starts threads, and a handle given to another thread
+    let outer = spawn(fn() -> int {
+        var hs: [Thread<int>] = []
+        for i in 0..8 {
+            hs.push(spawn(fn() => total([i, i, i])))
+        }
+        var s = 0
+        for h in hs {
+            s += h.join()
+        }
+        return s
+    })
+    let waiter = spawn(fn() => outer.join() * 2)
+    print(waiter.join())
+
+    # results of every kind
+    print(run(fn() => 2.5), run(fn() => true), run(fn() => Some("x")), run(fn() => b))
+    let r: Result<int, str> = run(fn() -> Result<int, str> { return Err("no") })
+    print(r)
+    let done = spawn(fn() { let z = 1 })
+    done.join()
+    print(done.is_done())
+
+    # many threads at once
+    var hs: [Thread<str>] = []
+    for i in 0..200 {
+        hs.push(spawn(fn() -> str {
+            var s = ""
+            for j in 0..i % 7 {
+                s = s + str(j)
+            }
+            return s
+        }))
+    }
+    var n = 0
+    for h in hs {
+        n += len(h.join())
+    }
+    print(n)
+}
+--- out
+box [1, 2, 3, 4] {"a": [1, 10], "b": [2, 2]} tri["x", "y", "z"]
+[1, 2, 3] {"a": [1], "b": [2, 2]} Shape.Named("tri", ["x", "y"])
+2 1
+16
+168
+2.5 true Some("x") Box { name: "box", items: [1, 2, 3] }
+Err("no")
+true
+594
+=== test_thread_results_of_every_shape
+--- src
+
+fn main() {
+    let t = spawn(fn() => 6 * 7)
+    let s = spawn(fn() => "text" + str(1))
+    let v = spawn(fn() => print("from a thread"))
+    v.join()
+    print(t.join(), s.join())
+    let ts: [Thread<[int]>] = []
+    for k in 0..4 {
+        ts.push(spawn(fn() -> [int] {
+            var r: [int] = []
+            for i in 0..k { r.push(i * k) }
+            return r
+        }))
+    }
+    for th in ts { print(th.join()) }
+    let q: Thread<void> = spawn(fn() { let z = 1 })
+    q.join()
+    print(t, [t], {1: s})
+}
+--- out
+from a thread
+42 text1
+[]
+[0]
+[0, 2]
+[0, 3, 6]
+<Thread<int>> [<Thread<int>>] {1: <Thread<str>>}
+--- src tsan
+
+fn main() {
+    let t = spawn(fn() => 6 * 7)
+    let s = spawn(fn() => "text" + str(1))
+    let v = spawn(fn() => print("from a thread"))
+    v.join()
+    print(t.join(), s.join())
+    let ts: [Thread<[int]>] = []
+    for k in 0..4 {
+        ts.push(spawn(fn() -> [int] {
+            var r: [int] = []
+            for i in 0..k { r.push(i * k) }
+            return r
+        }))
+    }
+    for th in ts { print(th.join()) }
+    let q: Thread<void> = spawn(fn() { let z = 1 })
+    q.join()
+    print(t, [t], {1: s})
+}
+--- out
+from a thread
+42 text1
+[]
+[0]
+[0, 2]
+[0, 3, 6]
+<Thread<int>> [<Thread<int>>] {1: <Thread<str>>}
+=== test_copies_keep_cycles
+--- src run
+struct Node { id: int, kids: [Node] }
+fn main() {
+    var n = Node { id: 1, kids: [] }
+    n.kids.push(n)
+    var fs: [fn() -> int] = []
+    let g = fn() -> int { return len(fs) }
+    fs.push(g)
+    let t = spawn(fn() -> str {
+        n.kids.push(Node { id: 2, kids: [] })
+        fs.push(fn() => 7)
+        return str(len(n.kids[0].kids)) + " " + str(fs[0]()) + " " + str(fs[1]())
+    })
+    print(t.join(), len(n.kids), len(fs))
+}
+--- out
+2 2 7 1 1
+--- code
+0
+=== test_many_threads_at_once
+--- src
+
+fn main() {
+    var hs: [Thread<int>] = []
+    for i in 0..300 {
+        hs.push(spawn(fn() -> int {
+            var words: [str] = []
+            for j in 0..200 { words.push(str(i * j)) }
+            var n = 0
+            for w in words { n += len(w) }
+            return n
+        }))
+    }
+    var total = 0
+    for h in hs { total += h.join() }
+    print(total)
+}
+--- out
+265047
+--- src tsan
+
+fn main() {
+    var hs: [Thread<int>] = []
+    for i in 0..300 {
+        hs.push(spawn(fn() -> int {
+            var words: [str] = []
+            for j in 0..200 { words.push(str(i * j)) }
+            var n = 0
+            for w in words { n += len(w) }
+            return n
+        }))
+    }
+    var total = 0
+    for h in hs { total += h.join() }
+    print(total)
+}
+--- out
+265047
+=== test_a_panic_in_any_thread_stops_the_program[let t = spawn(fn() -> int { let xs = [1]\n return xs[5] })\n print(t.join())-index 5 out of range]
+--- src run
+
+fn main() {
+let t = spawn(fn() -> int { let xs = [1]
+ return xs[5] })
+ print(t.join())
+}
+--- code
+101
+--- err-has
+index 5 out of range
+--- src asan
+
+fn main() {
+let t = spawn(fn() -> int { let xs = [1]
+ return xs[5] })
+ print(t.join())
+}
+--- code
+101
+--- err-has
+index 5 out of range
+=== test_a_panic_in_any_thread_stops_the_program[let t = spawn(fn() => 1)\n t.join()\n t.join()-join on a thread that was already joined]
+--- src run
+
+fn main() {
+let t = spawn(fn() => 1)
+ t.join()
+ t.join()
+}
+--- code
+101
+--- err-has
+join on a thread that was already joined
+--- src asan
+
+fn main() {
+let t = spawn(fn() => 1)
+ t.join()
+ t.join()
+}
+--- code
+101
+--- err-has
+join on a thread that was already joined
+=== test_a_panic_in_any_thread_stops_the_program[let t = spawn(fn() { panic("stop") })\n t.join()-stop]
+--- src run
+
+fn main() {
+let t = spawn(fn() { panic("stop") })
+ t.join()
+}
+--- code
+101
+--- err-has
+stop
+--- src asan
+
+fn main() {
+let t = spawn(fn() { panic("stop") })
+ t.join()
+}
+--- code
+101
+--- err-has
+stop
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn(fn(x: int) => x)\n}\n-spawn needs a function that takes no arguments]
+--- src error
+
+fn main() {
+let t = spawn(fn(x: int) => x)
+}
+--- error type
+spawn needs a function that takes no arguments
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn(5)\n}\n-spawn needs a function that takes no arguments, like spawn(fn() => work()), not an int]
+--- src error
+
+fn main() {
+let t = spawn(5)
+}
+--- error type
+spawn needs a function that takes no arguments, like spawn(fn() => work()), not an int
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn()\n}\n-spawn takes 1 argument, got 0]
+--- src error
+
+fn main() {
+let t = spawn()
+}
+--- error type
+spawn takes 1 argument, got 0
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn(fn() => 1)\n t.stop()\n}\n-Thread<int> has no method 'stop' (join, is_done)]
+--- src error
+
+fn main() {
+let t = spawn(fn() => 1)
+ t.stop()
+}
+--- error type
+Thread<int> has no method 'stop' (join, is_done)
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn(fn() => 1)\n print(t.join(2))\n}\n-.join() takes 0 arguments, got 1]
+--- src error
+
+fn main() {
+let t = spawn(fn() => 1)
+ print(t.join(2))
+}
+--- error type
+.join() takes 0 arguments, got 1
+=== test_thread_type_errors[\nfn main() {\nlet t: Thread = spawn(fn() => 1)\n}\n-Thread takes one type argument: Thread<T>]
+--- src error
+
+fn main() {
+let t: Thread = spawn(fn() => 1)
+}
+--- error type
+Thread takes one type argument: Thread<T>
+=== test_thread_type_errors[\nfn main() {\nlet t: Thread<str> = spawn(fn() => 1)\n}\n-expected a Thread<str>, found a Thread<int>]
+--- src error
+
+fn main() {
+let t: Thread<str> = spawn(fn() => 1)
+}
+--- error type
+expected a Thread<str>, found a Thread<int>
+=== test_thread_type_errors[\nfn main() {\nlet t = spawn(fn() => 1)\n print(t == t)\n}\n-cannot compare Thread<int> with Thread<int>]
+--- src error
+
+fn main() {
+let t = spawn(fn() => 1)
+ print(t == t)
+}
+--- error type
+cannot compare Thread<int> with Thread<int>
+=== test_thread_type_errors[struct Thread { a: int }\nfn main() {}-Thread is a built-in type]
+--- src error nonl
+struct Thread { a: int }
+fn main() {}
+--- error type
+Thread is a built-in type
+=== test_thread_type_errors[fn spawn() {}\nfn main() {}-'spawn' is a built-in function]
+--- src error nonl
+fn spawn() {}
+fn main() {}
+--- error type
+'spawn' is a built-in function
+=== test_bytes_are_copied_and_shared_bytes_stay_shared
+--- src
+
+fn main() {
+    let b = b"ab"
+    let pair = [b, b]
+    let t = spawn(fn() -> str {
+        pair[0].push(99)
+        return str(pair[1]) + " " + str(len(pair))
+    })
+    print(t.join(), b, spawn(fn() => b"\x00\xff").join())
+}
+--- out
+b"abc" 2 b"ab" b"\x00\xff"
+--- src tsan
+
+fn main() {
+    let b = b"ab"
+    let pair = [b, b]
+    let t = spawn(fn() -> str {
+        pair[0].push(99)
+        return str(pair[1]) + " " + str(len(pair))
+    })
+    print(t.join(), b, spawn(fn() => b"\x00\xff").join())
+}
+--- out
+b"abc" 2 b"ab" b"\x00\xff"
+=== test_programs_without_threads_are_unchanged
+--- file a.nls
+
+fn main() {
+print("hi")
+}
+--- file b.nls
+
+fn main() {
+spawn(fn() => 1).join()
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let a = c_of("a.nls")
+    print("threads without threads:", a.contains("#define NLS_THREADS") || a.contains("pthread_create"))
+    print("threads with a thread:", c_of("b.nls").contains("#define NLS_THREADS 1"))
+}
+--- out
+threads without threads: false
+threads with a thread: true

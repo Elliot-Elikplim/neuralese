@@ -1,0 +1,130 @@
+# Moved from tests/compiler/test_web_tailwind.py. Format: tests/runner/README.md.
+# Tailwind CSS (decision 0020): app.css next to app.nls is the page's stylesheet; with @import "tailwindcss" the build
+# ships only the utilities the page uses.
+=== test_only_used_utilities_ship
+--- file app.css
+@import "tailwindcss";
+--- src web
+component App() {
+    view {
+        <main class="flex gap-4 p-4 dark:bg-zinc-900">
+            <h1 class="text-2xl font-bold">Hello</h1>
+        </main>
+    }
+}
+--- built app.*.css
+.flex{display:flex}
+.gap-4{
+.p-4{
+.text-2xl{
+.font-bold{
+.dark\:bg-zinc-900:where(:root:not([data-theme=light])
+.dark\:bg-zinc-900:where([data-theme=dark]
+--- built-not app.*.css
+.grid{
+.underline{
+--- built index.html
+" integrity="sha384-
+<link rel="stylesheet" href="app.
+=== test_theme_tokens_are_tailwind_theme
+--- file app.css
+@import "tailwindcss";
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.brand   = #2563eb
+    space         = scale 4px
+    radius.md     = 10px
+}
+
+component App() {
+    view {
+        <main class="bg-surface rounded-md p-2">
+            <h1 class="title text-brand">Hello</h1>
+        </main>
+    }
+    style {
+        .title { font-size: 2rem }
+    }
+}
+--- js-has
+className: "n018dd5 text-brand"
+--- built app.*.css
+.bg-surface{background-color:var(--color-surface)}
+.text-brand{color:var(--color-brand)}
+--spacing:4px
+--radius-md:10px
+.n018dd5{font-size:2rem}
+=== test_own_dark_variant_is_kept
+--- file app.css
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+--- src web
+component App() {
+    view {
+        <main class="flex gap-4 p-4 dark:bg-zinc-900">
+            <h1 class="text-2xl font-bold">Hello</h1>
+        </main>
+    }
+}
+--- built app.*.css
+.dark\:bg-zinc-900:where(.dark,.dark *)
+--- built-not app.*.css
+data-theme
+=== test_plain_stylesheet
+--- file app.css
+body { margin: 0 }
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.brand   = #2563eb
+    space         = scale 4px
+    radius.md     = 10px
+}
+
+component App() {
+    view {
+        <main class="bg-surface rounded-md p-2">
+            <h1 class="title text-brand">Hello</h1>
+        </main>
+    }
+    style {
+        .title { font-size: 2rem }
+    }
+}
+--- built app.*.css
+body { margin: 0 }
+:root{
+--- built-not app.*.css
+@layer
+=== test_no_stylesheet_is_as_before
+--- src web
+component App() {
+    view {
+        <main class="flex gap-4 p-4 dark:bg-zinc-900">
+            <h1 class="text-2xl font-bold">Hello</h1>
+        </main>
+    }
+}
+--- built-not app.*.css
+=== test_needs_the_tailwind_command
+--- file app.css
+@import "tailwindcss";
+--- file mods/react/package.json
+{}
+--- file mods/react-dom/package.json
+{}
+--- file mods/esbuild/package.json
+{}
+--- src web
+component App() {
+    view {
+        <main class="flex gap-4 p-4 dark:bg-zinc-900">
+            <h1 class="text-2xl font-bold">Hello</h1>
+        </main>
+    }
+}
+--- env
+NEURALESE_WEB_MODULES=$WORK/mods
+--- error
+npm install tailwindcss @tailwindcss/cli

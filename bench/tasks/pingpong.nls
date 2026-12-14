@@ -1,0 +1,27 @@
+# A task on the main thread and another thread hand one value back and forth N times through two channels of 1:
+# the cost of waking a waiting task from another thread.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    let ping: Channel<int> = channel(1)
+    let pong: Channel<int> = channel(1)
+    let th = spawn(fn() {
+        for v in ping { pong.send(v + 1) }
+        pong.close()
+    })
+    let t = task(fn() -> int {
+        var v = 0
+        for i in 0..n {
+            ping.send(v)
+            match pong.recv() {
+                Some(x) => { v = x }
+                None => { }
+            }
+        }
+        ping.close()
+        return v
+    })
+    print(t.await)
+    th.await
+}

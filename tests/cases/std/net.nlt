@@ -1,0 +1,35 @@
+# std.net. Format: tests/runner/README.md.
+=== test_a_failed_connect_inside_a_task_does_not_spoil_the_next
+--- src run
+# A failed attempt closed its socket without telling the task scheduler, which then thought the next socket with
+# the same number was still being watched, so connecting again waited until its timeout (decision 0037).
+import std.net
+import std.os
+
+fn main() {
+    let l = net.listen(0).unwrap()
+    let gone = net.listen(0).unwrap()
+    let dead = gone.port()
+    gone.close()
+    let acc = task(fn() {
+        let c = l.accept().unwrap()
+        c.close()
+    })
+    let t = task(fn() -> str {
+        for i in 0..3 {
+            if net.connect_timeout("127.0.0.1", dead, 2000).is_ok() { return "connected to a closed port" }
+        }
+        let t0 = os.clock_ns()
+        match net.connect_timeout("127.0.0.1", l.port(), 3000) {
+            Ok(c) => {
+                c.close()
+                return "connected, quickly: " + str(os.clock_ns() - t0 < 1000000000)
+            }
+            Err(e) => return e
+        }
+    })
+    print(t.await)
+    acc.await
+}
+--- out
+connected, quickly: true

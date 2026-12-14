@@ -1,0 +1,74 @@
+# std.json against Python's json module, Node's JSON and Rust's serde_json, on the same records: write (stringify)
+# and read (parse). "typed" rows go straight between the text and a struct (std.json's Encode and Decode, serde's
+# derived code) instead of through a tree of values.
+#
+#   bin/neuralese run bench/json/run.nls        (make bench)
+#
+# Run from the repository's root. Each program builds the same documents and times only writing and reading, best of
+# five runs in one process, so process start and building the data are not counted. All of them must produce text of
+# the same size. Python, Node and Rust are compared when python3, node and cargo are on the path.
+
+import std.os
+import std.strings
+
+struct Runner { name: str, cmd: str, typed: bool }
+
+fn pad(s: str, w: int) -> str {
+    var r = s
+    while r.len() < w { r = " " + r }
+    return r
+}
+
+# x with one decimal.
+fn one(x: float) -> str {
+    let t = int(floor(x * 10.0 + 0.5))
+    return str(t / 10) + "." + str(t % 10)
+}
+
+fn have(tool: str) -> bool { return os.run("command -v " + tool).unwrap().out.trim() != "" }
+
+fn main() {
+    let here = "bench/json"
+    let exe = os.env("TMPDIR").unwrap_or("/tmp") + "/nls_bench_json"
+    let b = os.run("bin/neuralese build " + here + "/bench.nls -o " + exe + " 2>&1").unwrap()
+    if b.code != 0 {
+        print("bench.nls does not build\n" + b.out)
+        exit(1)
+    }
+    var runners: [Runner] = [Runner { name: "Neuralese", cmd: exe, typed: false }, Runner { name: "Neuralese typed", cmd: exe, typed: true }]
+    if have("python3") { runners.push(Runner { name: "Python json", cmd: "python3 " + here + "/bench.py", typed: false }) }
+    if have("node") { runners.push(Runner { name: "Node JSON", cmd: "node " + here + "/bench.js", typed: false }) }
+    if have("cargo") {
+        if os.run("cd " + here + "/rust && cargo build --release -q").unwrap().code == 0 {
+            let rust = here + "/rust/target/release/json-bench"
+            runners.push(Runner { name: "Rust serde Value", cmd: rust, typed: false })
+            runners.push(Runner { name: "Rust serde struct", cmd: rust, typed: true })
+        }
+    }
+    var head = pad("records", 8) + " " + pad("MB", 6) + " "
+    for r in runners { head = head + " " + pad(r.name + " w/r", 22) }
+    print(head)
+    for n in [1000, 50000, 500000] {
+        var cells = ""
+        var size = -1
+        for r in runners {
+            var cmd = r.cmd + " " + str(n)
+            if r.typed { cmd = cmd + " typed" }
+            let res = os.run(cmd).unwrap()
+            let w = strings.words(res.out)
+            if res.code != 0 || w.len() != 3 {
+                print(r.name + " failed: " + res.out)
+                exit(1)
+            }
+            let bytes = int(w[2])
+            if size >= 0 && bytes != size {
+                print("the programs wrote different text: " + r.name + " wrote " + w[2] + " bytes, not " + str(size))
+                exit(1)
+            }
+            size = bytes
+            cells = cells + " " + pad(one(float(w[0])), 12) + " /" + pad(one(float(w[1])), 7) + " ms"
+        }
+        let mb = float(size) / 1000000.0
+        print(pad(str(n), 8) + " " + pad(one(mb), 6) + " " + cells)
+    }
+}

@@ -1,0 +1,152 @@
+# Small helpers the package tools share, each doing what the Python built-in it is named after does, so that the
+# port (toml.nls, semver.nls, manifest.nls and the rest) gives the same text as src/neuralese/pkg.
+
+import std.os
+import std.strings
+import source
+import toml
+
+# str.isspace() for one character, by its code point.
+pub fn is_space(c: int) -> bool {
+    if c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { return true }
+    if c == 133 || c == 160 || c == 5760 || c == 8232 || c == 8233 || c == 8239 || c == 8287 { return true }
+    if c == 12288 { return true }
+    return c >= 8192 && c <= 8202
+}
+
+fn cut(s: str, front: bool, back: bool) -> str {
+    let cs = s.chars()
+    var a = 0
+    var b = cs.len()
+    while front && a < b && is_space(ord(cs[a])) { a += 1 }
+    while back && b > a && is_space(ord(cs[b - 1])) { b -= 1 }
+    var out: [str] = []
+    for i in a..b { out.push(cs[i]) }
+    return strings.join(out, "")
+}
+
+# str.strip(), str.lstrip() and str.rstrip() with no argument.
+pub fn strip(s: str) -> str { return cut(s, true, true) }
+
+pub fn lstrip(s: str) -> str { return cut(s, true, false) }
+
+pub fn rstrip(s: str) -> str { return cut(s, false, true) }
+
+# str.splitlines(): the lines without their endings, which are \n, \r, \r\n, \v, \f, \x1c to \x1e, \x85, U+2028 and
+# U+2029.
+pub fn splitlines(s: str) -> [str] {
+    var out: [str] = []
+    var cur: [str] = []
+    let cs = s.chars()
+    var i = 0
+    while i < cs.len() {
+        let c = ord(cs[i])
+        if c == 10 || c == 13 || c == 11 || c == 12 || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233 {
+            out.push(strings.join(cur, ""))
+            cur = []
+            if c == 13 && i + 1 < cs.len() && cs[i + 1] == "\n" { i += 1 }
+        } else {
+            cur.push(cs[i])
+        }
+        i += 1
+    }
+    if cur.len() > 0 { out.push(strings.join(cur, "")) }
+    return out
+}
+
+# os.path.normpath() on POSIX: . parts dropped, .. removes the part before it, repeated slashes collapse, and a path
+# that starts with exactly two slashes keeps them.
+pub fn normpath(p: str) -> str {
+    if p == "" { return "." }
+    var lead = 0
+    if p.starts_with("/") {
+        lead = 1
+        if p.starts_with("//") && !p.starts_with("///") { lead = 2 }
+    }
+    var out: [str] = []
+    for part in p.split("/") {
+        if part == "" || part == "." { continue }
+        if part != ".." || (lead == 0 && out.len() == 0) || (out.len() > 0 && out[out.len() - 1] == "..") {
+            out.push(part)
+        } else if out.len() > 0 {
+            let _ = out.pop()
+        }
+    }
+    let body = strings.join(out, "/")
+    let start = strings.repeat("/", lead)
+    if start + body == "" { return "." }
+    return start + body
+}
+
+# os.path.join(a, b) on POSIX.
+pub fn join(a: str, b: str) -> str {
+    if b.starts_with("/") || a == "" { return b }
+    if a.ends_with("/") { return a + b }
+    return a + "/" + b
+}
+
+# repr() of a value read from TOML, as Python prints it.
+pub fn repr(v: toml.Val) -> str {
+    match v {
+        Str(s) => return source.py_repr(s)
+        Int(n) => return str(n)
+        Bool(x) => {
+            if x { return "True" }
+            return "False"
+        }
+        Arr(items) => {
+            var parts: [str] = []
+            for x in items { parts.push(repr(x)) }
+            return "[" + strings.join(parts, ", ") + "]"
+        }
+        Table(t) => {
+            var parts: [str] = []
+            for k in t.keys() { parts.push(source.py_repr(k) + ": " + repr(t[k])) }
+            return "{" + strings.join(parts, ", ") + "}"
+        }
+    }
+}
+
+# str() of a value read from TOML: the text itself for a string, else repr().
+pub fn text(v: toml.Val) -> str {
+    match v {
+        Str(s) => return s
+        _ => return repr(v)
+    }
+}
+
+# os.path.abspath(): p joined to the working directory, normalized.
+pub fn abspath(p: str) -> str {
+    if p.starts_with("/") { return normpath(p) }
+    return normpath(join(os.cwd(), p))
+}
+
+# os.path.dirname().
+pub fn dirname(p: str) -> str {
+    var i = p.len()
+    while i > 0 && p.slice(i - 1, i) != "/" { i -= 1 }
+    var head = p.slice(0, i)
+    var stripped = head
+    while stripped.len() > 0 && stripped.ends_with("/") { stripped = stripped.slice(0, stripped.len() - 1) }
+    if stripped != "" { head = stripped }
+    return head
+}
+
+# os.path.relpath(path, start) on POSIX.
+pub fn relpath(path: str, start: str) -> str {
+    var a: [str] = []
+    for x in abspath(start).split("/") {
+        if x != "" { a.push(x) }
+    }
+    var b: [str] = []
+    for x in abspath(path).split("/") {
+        if x != "" { b.push(x) }
+    }
+    var i = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    var out: [str] = []
+    for _ in i..a.len() { out.push("..") }
+    for k in i..b.len() { out.push(b[k]) }
+    if out.len() == 0 { return "." }
+    return strings.join(out, "/")
+}

@@ -1,0 +1,69 @@
+# std.json benchmark: the same records as bench.py, bench.js and the Rust program, written and read back. Prints the
+# best of five runs of each in milliseconds, then the size of the text in bytes. `bench N` goes through the Json
+# tree (json.stringify and json.parse); `bench N typed` goes straight between the text and a Record struct, through
+# its derived Encode and Decode impls, like serde with a typed struct.
+import std.json
+import std.os
+
+@derive(json.Encode, json.Decode)
+struct Record { id: int, name: str, price: float, active: bool, tags: [Option<str>] }
+
+fn records(n: int) -> json.Json {
+    var items: [json.Json] = []
+    for i in 0..n {
+        var m: {str: json.Json} = {}
+        m["id"] = json.Json.Int(i)
+        m["name"] = json.Json.Str("item " + str(i))
+        m["price"] = json.Json.Float(float(i) * 1.5 + 0.25)
+        m["active"] = json.Json.Bool(i % 2 == 0)
+        m["tags"] = json.Json.Arr([json.Json.Str("red"), json.Json.Str("large"), json.Json.Null])
+        items.push(json.Json.Obj(m))
+    }
+    return json.Json.Arr(items)
+}
+
+fn typed_records(n: int) -> [Record] {
+    var items: [Record] = []
+    for i in 0..n {
+        let tags: [Option<str>] = [Some("red"), Some("large"), None]
+        items.push(Record { id: i, name: "item " + str(i), price: float(i) * 1.5 + 0.25, active: i % 2 == 0, tags: tags })
+    }
+    return items
+}
+
+fn main() {
+    let args = os.args()
+    let n = int(args[1])
+    let typed = args.len() > 2 && args[2] == "typed"
+    var tree_n = n
+    var typed_n = 0
+    if typed {
+        tree_n = 0
+        typed_n = n
+    }
+    let doc = records(tree_n)
+    let recs = typed_records(typed_n)
+    var text = ""
+    var best_w = 1000000000000
+    var best_r = 1000000000000
+    for run in 0..5 {
+        let t0 = os.clock_ns()
+        if typed { text = json.encode_list(recs) } else { text = json.stringify(doc) }
+        let t1 = os.clock_ns()
+        var tree = json.Json.Null
+        var back: [Record] = []
+        if typed {
+            let r: Result<[Record], str> = json.decode_list(text)
+            back = r.unwrap()
+        } else {
+            tree = json.parse(text).unwrap()
+        }
+        let t2 = os.clock_ns()
+        var count = tree.len()
+        if typed { count = back.len() }
+        if count != n { panic("wrong length") }
+        if t1 - t0 < best_w { best_w = t1 - t0 }
+        if t2 - t1 < best_r { best_r = t2 - t1 }
+    }
+    print(float(best_w) / 1000000.0, float(best_r) / 1000000.0, text.len())
+}

@@ -1,0 +1,550 @@
+# Moved from tests/std/test_json.py. Format: tests/runner/README.md.
+=== test_round_trip_and_errors
+--- src
+import std.json
+fn main() {
+    let src = "{\"name\": \"Ama\", \"age\": 31, \"pi\": 3.25, \"ok\": true, \"none\": null, \"langs\": [\"en\", \"tw\", \"\\u00e9\\ud83d\\ude00\"], \"esc\": \"a\\\"b\\\\c\\n\", \"big\": 123456789012345678901, \"neg\": -0.5e2, \"empty\": {}, \"e2\": []}"
+    let v = json.parse(src).unwrap()
+    print(json.stringify(v))
+    print(json.pretty(v, 2))
+    print(v.get("name").unwrap().as_str(), v.get("age").unwrap().as_int(), v.find("langs.2").unwrap().as_str(), v.len())
+    print(v == json.parse(json.stringify(v)).unwrap(), v.get("age").unwrap() == json.Json.Float(31.0))
+    for bad in ["", "[1,]", "{\"a\" 1}", "01", "\"abc", "[1 2]", "tru", "{\"a\":1}x", "\"\\x\"", "-", "1.", "\"\\ud800\""] {
+        match json.parse(bad) {
+            Ok(x) => print("OK?", json.stringify(x))
+            Err(e) => print(e)
+        }
+    }
+    var deep = ""
+    for i in 0..600 { deep += "[" }
+    print(json.parse(deep).unwrap_err())
+}
+--- out
+{"name":"Ama","age":31,"pi":3.25,"ok":true,"none":null,"langs":["en","tw","é😀"],"esc":"a\"b\\c\n","big":1.2345678901234568e+20,"neg":-50.0,"empty":{},"e2":[]}
+{
+  "name": "Ama",
+  "age": 31,
+  "pi": 3.25,
+  "ok": true,
+  "none": null,
+  "langs": [
+    "en",
+    "tw",
+    "é😀"
+  ],
+  "esc": "a\"b\\c\n",
+  "big": 1.2345678901234568e+20,
+  "neg": -50.0,
+  "empty": {},
+  "e2": []
+}
+Some("Ama") Some(31) Some("é😀") 11
+true true
+line 1, column 1: the text ends where a value should be
+line 1, column 4: expected a value
+line 1, column 6: expected : after a key
+line 1, column 1: a number cannot start with 0
+line 1, column 5: a string is not closed
+line 1, column 4: expected , or ] in an array
+line 1, column 1: expected a value
+line 1, column 8: unexpected text after the value
+line 1, column 3: unknown escape in a string
+line 1, column 2: expected a digit
+line 1, column 3: expected a digit after the decimal point
+line 1, column 8: a \u surrogate pair is not complete
+line 1, column 513: nested deeper than 512 levels
+=== test_numbers_strings_building_and_equality
+--- src
+import std.json
+fn show(s: str) {
+    match json.parse(s) {
+        Ok(v) => print(json.stringify(v))
+        Err(e) => print("error:", e)
+    }
+}
+fn main() {
+    show("9223372036854775807")
+    show("-9223372036854775808")
+    show("9223372036854775808")
+    show("-0")
+    show("1E3")
+    show("2.5e-3")
+    show("  [ 1 , {\"a\" : [ ] } ]  ")
+    show("\"\\u0041\\u00e9\\u20ac\\ud83d\\ude00\\/\"")
+    show("{\"a\":1,\"a\":2}")
+    show("[1,2]\n\n  x")
+    show("\"tab\there\"")
+    show("{\"k\": 1,}")
+    show("{1: 2}")
+    show("nul")
+    show("[\"é\", 1, ?]")
+    print(json.quote("a\u{1}b\tc\"d\\e/é"))
+    var m: {str: json.Json} = {}
+    m["n"] = json.Json.Null
+    m["xs"] = json.Json.Arr([json.Json.Int(1), json.Json.Float(1.0), json.Json.Float(0.1), json.Json.Str("s")])
+    m["inner"] = json.Json.Obj({})
+    let v = json.Json.Obj(m)
+    print(json.pretty(v, 4))
+    print(json.stringify(json.Json.Float(0.0 / 0.0)), json.stringify(json.Json.Float(1.0 / 0.0)), json.stringify(json.Json.Float(-2.0)))
+    print(v.get("xs").unwrap().at(3).unwrap().as_str(), v.get("xs").unwrap().at(4).is_none(), v.get("nope").is_none(), v.at(0).is_none())
+    print(v.find("xs.1").unwrap().as_float(), v.find("xs.1").unwrap().as_int(), v.find("xs.2").unwrap().as_int(), v.find("xs.9").is_none(), v.find("n").unwrap().is_null(), v.find("").is_some())
+    print(v.len(), v.get("xs").unwrap().len(), json.Json.Str("héllo").len(), json.Json.Int(3).len())
+    let a = json.parse("{\"x\": [1, 2.0, {\"y\": null}], \"z\": \"s\"}").unwrap()
+    let b = json.parse("{\"z\": \"s\", \"x\": [1.0, 2, {\"y\": null}]}").unwrap()
+    let c = json.parse("{\"z\": \"s\", \"x\": [1, 2, {\"y\": false}]}").unwrap()
+    print(a == b, a == c, a != c, json.Json.Int(1) == json.Json.Bool(true), json.Json.Null == json.Json.Null)
+    var deep = ""
+    for i in 0..json.max_depth() { deep += "[" }
+    for i in 0..json.max_depth() { deep += "]" }
+    print(json.parse(deep).is_ok(), json.parse("[" + deep + "]").unwrap_err())
+}
+--- out
+9223372036854775807
+-9223372036854775808
+9.223372036854776e+18
+0
+1000.0
+0.0025
+[1,{"a":[]}]
+"Aé€😀/"
+{"a":2}
+error: line 3, column 3: unexpected text after the value
+error: line 1, column 5: a control character must be escaped inside a string
+error: line 1, column 9: expected a key in double quotes
+error: line 1, column 2: expected a key in double quotes
+error: line 1, column 1: expected a value
+error: line 1, column 10: expected a value
+"a\u0001b\tc\"d\\e/é"
+{
+    "n": null,
+    "xs": [
+        1,
+        1.0,
+        0.1,
+        "s"
+    ],
+    "inner": {}
+}
+null null -2.0
+Some("s") true true true
+Some(1.0) Some(1) None true true true
+3 4 0 0
+true false true false true
+true line 1, column 513: nested deeper than 512 levels
+=== test_large_document
+--- src
+import std.json
+fn main() {
+    var rows: [json.Json] = []
+    for i in 0..10000 {
+        var m: {str: json.Json} = {}
+        m["id"] = json.Json.Int(i)
+        m["name"] = json.Json.Str("user " + str(i))
+        m["score"] = json.Json.Float(float(i) / 4.0)
+        m["tags"] = json.Json.Arr([json.Json.Str("a"), json.Json.Bool(i % 2 == 0), json.Json.Null])
+        rows.push(json.Json.Obj(m))
+    }
+    let doc = json.Json.Arr(rows)
+    let text = json.stringify(doc)
+    let back = json.parse(text).unwrap()
+    print(back == doc, back.len(), back.find("9999.name").unwrap().as_str(), back.find("3.score").unwrap().as_float())
+    print(json.parse(json.pretty(doc, 2)).unwrap() == doc, text.len() > 500000)
+}
+--- out
+true 10000 Some("user 9999") Some(0.75)
+true true
+=== test_writer_escapes_into_the_buffer
+--- src
+import std.json
+fn main() {
+    var long = ""
+    for i in 0..300 { long += "ab\"" }
+    var m: {str: json.Json} = {}
+    m["k\"ey\n"] = json.Json.Str("a\u{1}b\tc\"d\\e/é\u{1f}")
+    m["long"] = json.Json.Str(long)
+    m["nums"] = json.Json.Arr([json.Json.Int(-9223372036854775807 - 1), json.Json.Float(1e300), json.Json.Float(-0.5)])
+    let text = json.stringify(json.Json.Obj(m))
+    print(text.slice(0, 80))
+    print(text.len(), json.parse(text).unwrap() == json.Json.Obj(m))
+}
+--- out
+{"k\"ey\n":"a\u0001b\tc\"d\\e/é\u001f","long":"ab\"ab\"ab\"ab\"ab\"ab\"ab\"ab\"
+1292 true
+=== test_typed_encode_and_decode
+--- src
+import std.json
+
+struct Item { id: int, name: str, price: float, ok: bool, tags: [Option<str>], sizes: [int] }
+
+impl json.Encode for Item {
+    fn encode(self, e: json.Encoder) {
+        e.begin_object()
+        e.key("id")
+        e.int(self.id)
+        e.key("name")
+        e.str(self.name)
+        e.key("price")
+        e.float(self.price)
+        e.key("ok")
+        e.bool(self.ok)
+        e.key("tags")
+        e.begin_array()
+        for t in self.tags {
+            match t {
+                Some(s) => e.str(s)
+                None => e.null()
+            }
+        }
+        e.end_array()
+        e.key("sizes")
+        json.write_list(e, self.sizes)
+        e.end_object()
+    }
+}
+
+impl json.Decode for Item {
+    fn decode(d: json.Decoder) -> Item {
+        var it = Item { id: 0, name: "", price: 0.0, ok: false, tags: [], sizes: [] }
+        d.begin_object()
+        while d.more_in_object() {
+            let k = d.key()
+            if k == "id" {
+                it.id = d.int()
+            } else if k == "name" {
+                it.name = d.str()
+            } else if k == "price" {
+                it.price = d.float()
+            } else if k == "ok" {
+                it.ok = d.bool()
+            } else if k == "tags" {
+                d.begin_array()
+                while d.more_in_array() {
+                    if d.null() { it.tags.push(None) } else { it.tags.push(Some(d.str())) }
+                }
+            } else if k == "sizes" {
+                it.sizes = json.read_list(d)
+            } else {
+                d.skip()
+            }
+        }
+        return it
+    }
+}
+
+fn show(r: Result<Item, str>) {
+    match r {
+        Ok(it) => print(json.encode(it))
+        Err(e) => print(e)
+    }
+}
+
+fn main() {
+    let tags: [Option<str>] = [Some("a\"b\\c\n\u{1}"), None, Some("é😀")]
+    let a = Item { id: -9223372036854775807 - 1, name: "x", price: 0.1, ok: true, tags: tags, sizes: [] }
+    let b = Item { id: 7, name: "", price: 2.5, ok: false, tags: [], sizes: [1, 2, 3] }
+    let text = json.encode_list([a, b])
+    print(text)
+    let tree = json.parse(text).unwrap()
+    print(json.stringify(tree) == text)
+    let back: Result<[Item], str> = json.decode_list(text)
+    let items = back.unwrap()
+    print(items.len(), items[0].id, items[0].tags.len(), items[1].sizes[2], json.encode(items[0]) == json.encode(a))
+
+    # unknown members of any shape are skipped, missing ones keep their defaults, escapes are decoded
+    show(json.decode(" { \"extra\": {\"a\": [1, {\"b\": null}, \"s\\\"\"], \"c\": -1.5e3}, \"id\" : 5 , \"name\": \"\\u00e9\\ud83d\\ude00\\t\" , \"z\": [] } "))
+    show(json.decode("{}"))
+
+    # errors: the first one, with its line and column
+    show(json.decode("{\"id\": \"5\"}"))
+    show(json.decode("{\"id\": 1.5}"))
+    show(json.decode("{\"id\": 5 \"name\": \"x\"}"))
+    show(json.decode("{\"id\": 5}\n  x"))
+    show(json.decode("{\"ok\": nope}"))
+    show(json.decode("[]"))
+    show(json.decode("{\"tags\": [\"a\" \"b\"]}"))
+    show(json.decode("{\"name\": \"a\\qb\"}"))
+    show(json.decode("{\"name\": \"\\udc00\"}"))
+    show(json.decode("{\"id\": 1, }"))
+    show(json.decode("{\"id\" 1}"))
+    show(json.decode("{\"name\": \"abc"))
+    show(json.decode("{\"id\": 99999999999999999999}"))
+    var deep = "{\"x\": "
+    for i in 0..600 { deep += "[" }
+    show(json.decode(deep))
+
+    let n: Result<int, str> = json.decode(" 42 ")
+    let f: Result<float, str> = json.decode("1e2")
+    let s: Result<str, str> = json.decode("\"hi\"")
+    let xs: Result<[int], str> = json.decode_list("[1, 2, 3]")
+    print(n.unwrap(), f.unwrap(), s.unwrap(), xs.unwrap().len(), json.encode(3.5), json.encode(1.0 / 0.0), json.encode_list(["a", "b"]))
+}
+--- out
+[{"id":-9223372036854775808,"name":"x","price":0.1,"ok":true,"tags":["a\"b\\c\n\u0001",null,"é😀"],"sizes":[]},{"id":7,"name":"","price":2.5,"ok":false,"tags":[],"sizes":[1,2,3]}]
+true
+2 -9223372036854775808 3 3 true
+{"id":5,"name":"é😀\t","price":0.0,"ok":false,"tags":[],"sizes":[]}
+{"id":0,"name":"","price":0.0,"ok":false,"tags":[],"sizes":[]}
+line 1, column 8: expected an int
+line 1, column 8: expected an int
+line 1, column 10: expected , or } in an object
+line 2, column 3: unexpected text after the value
+line 1, column 8: expected true or false
+line 1, column 1: expected an object
+line 1, column 15: expected , or ] in an array
+line 1, column 13: unknown escape in a string
+line 1, column 17: a \u low surrogate has no high surrogate before it
+line 1, column 11: expected a key in double quotes
+line 1, column 7: expected : after a key
+line 1, column 14: a string is not closed
+line 1, column 8: expected an int
+line 1, column 518: nested deeper than 512 levels
+42 100.0 hi 3 3.5 null ["a","b"]
+=== test_derived_encode_and_decode
+--- src
+import std.json
+
+@derive(json.Encode, json.Decode, Eq)
+struct Item { sku: str, qty: int }
+
+@derive(json.Encode, json.Decode, Eq)
+enum Status {
+    Open
+    @json("done") Closed
+    Held(str)
+    Moved(int, int)
+    Split([Item])
+}
+
+@derive(json.Encode, json.Decode, Eq)
+struct Order {
+    @json("order_id") id: int
+    items: [Item]
+    note: Option<str>
+    by_tag: {str: [int]}
+    status: Status
+    main: Item
+    spare: Option<Item>
+    grid: [[Option<float>]]
+    @json(skip) cache: int
+    @json(default) retries: int
+    @json(rename = "ok") paid: bool
+}
+
+@derive(json.Encode, json.Decode)
+struct Page<T> { items: [T], next: Option<T>, first: T }
+
+@derive(json.Encode, json.Decode)
+struct Empty { }
+
+fn order() -> Order {
+    var m: {str: [int]} = {}
+    m["a"] = [1, 2]
+    m["b"] = []
+    let grid: [[Option<float>]] = [[Some(1.5), None], []]
+    return Order { id: 7, items: [Item { sku: "x\"y", qty: 2 }], note: None, by_tag: m, status: Status.Moved(1, 2),
+        main: Item { sku: "m", qty: 1 }, spare: Some(Item { sku: "s", qty: 0 }), grid: grid, cache: 99, retries: 3,
+        paid: true }
+}
+
+fn main() {
+    let o = order()
+    let t = json.encode(o)
+    print(t)
+    let got: Result<Order, str> = json.decode(t)
+    let back = got.unwrap()  # cache is skipped, so it comes back 0 and the two differ
+    print(back == o, back.cache, back.retries)
+    for s in [Status.Open, Status.Closed, Status.Held("why"), Status.Moved(3, 4), Status.Split([Item { sku: "a", qty: 1 }])] {
+        let text = json.encode(s)
+        let again: Result<Status, str> = json.decode(text)
+        print(text, again.unwrap() == s)
+    }
+    # members in any order, unknown ones skipped, the last of a repeated one kept, Option and default ones missing
+    let loose: Result<Order, str> = json.decode("{\"ok\": false, \"extra\": {\"deep\": [1, {}]}, \"status\": \"Open\", \"main\": {\"qty\": 5, \"sku\": \"q\"}, \"by_tag\": {}, \"grid\": [], \"items\": [], \"order_id\": 1, \"order_id\": 2}")
+    print(json.encode(loose.unwrap()))
+    let p: Result<Page<int>, str> = json.decode("{\"items\": [1, 2], \"next\": null, \"first\": 0}")
+    print(json.encode(p.unwrap()), p.unwrap().items.len())
+    let pi: Result<Page<Item>, str> = json.decode("{\"items\": [{\"sku\": \"a\", \"qty\": 1}], \"next\": {\"sku\": \"b\", \"qty\": 2}, \"first\": {\"sku\": \"c\", \"qty\": 3}}")
+    print(json.encode(pi.unwrap()))
+    print(json.encode(Empty { }))
+    let e: Result<Empty, str> = json.decode("{\"a\": 1}")
+    print(e.is_ok())
+    # errors
+    let bad = ["{\"order_id\": 1}", "{\"sku\": \"a\"}", "{\"sku\": 1, \"qty\": 1}", "[]", "{\"sku\": \"a\", \"qty\": 1.5}"]
+    for b in bad {
+        let r: Result<Item, str> = json.decode(b)
+        print(r.unwrap_err())
+    }
+    for b in ["\"Nope\"", "\"Held\"", "{\"Moved\": [1]}", "{\"Moved\": [1, 2, 3]}", "{\"Held\": \"a\", \"x\": 1}", "{}", "{\"Gone\": 1}", "5"] {
+        let r: Result<Status, str> = json.decode(b)
+        print(r.unwrap_err())
+    }
+}
+--- out
+{"order_id":7,"items":[{"sku":"x\"y","qty":2}],"note":null,"by_tag":{"a":[1,2],"b":[]},"status":{"Moved":[1,2]},"main":{"sku":"m","qty":1},"spare":{"sku":"s","qty":0},"grid":[[1.5,null],[]],"retries":3,"ok":true}
+false 0 3
+"Open" true
+"done" true
+{"Held":"why"} true
+{"Moved":[3,4]} true
+{"Split":[{"sku":"a","qty":1}]} true
+{"order_id":2,"items":[],"note":null,"by_tag":{},"status":"Open","main":{"sku":"q","qty":5},"spare":null,"grid":[],"retries":0,"ok":false}
+{"items":[1,2],"next":null,"first":0} 2
+{"items":[{"sku":"a","qty":1}],"next":{"sku":"b","qty":2},"first":{"sku":"c","qty":3}}
+{}
+true
+line 1, column 16: missing field "sku"
+line 1, column 13: missing field "qty"
+line 1, column 9: expected a string
+line 1, column 1: expected an object
+line 1, column 21: expected an int
+line 1, column 7: unknown variant "Nope" of Status (expected one of "Open", "done", "Held", "Moved", "Split")
+line 1, column 7: unknown variant "Held" of Status (expected one of "Open", "done", "Held", "Moved", "Split")
+line 1, column 14: Status.Moved needs 2 values
+line 1, column 18: Status.Moved takes 2 values
+line 1, column 15: expected } after the value of Held
+line 1, column 3: expected a variant of Status
+line 1, column 9: unknown variant "Gone" of Status (expected one of "Open", "done", "Held", "Moved", "Split")
+line 1, column 1: expected an object
+=== test_derive_under_another_import_name
+--- src
+import std.json as j
+
+@derive(j.Encode, j.Decode)
+struct P { x: int, ys: [Option<int>] }
+
+fn main() {
+    let r: Result<P, str> = j.decode("{\"x\": 1, \"ys\": [2, null]}")
+    print(j.encode(r.unwrap()))
+}
+--- out
+{"x":1,"ys":[2,null]}
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    b: bytes\n}-line 4: field b is bytes, which has no JSON form here yet]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    b: bytes
+}
+fn main() { }
+--- error
+line 4: field b is bytes, which has no JSON form here yet
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    f: fn(int) -> int\n}-line 4: field f is a function, which JSON cannot hold]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    f: fn(int) -> int
+}
+fn main() { }
+--- error
+line 4: field f is a function, which JSON cannot hold
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    m: {int: str}\n}-line 4: field m is a map from int, and JSON object keys are strings]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    m: {int: str}
+}
+fn main() { }
+--- error
+line 4: field m is a map from int, and JSON object keys are strings
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    a: int\n    @json("a") b: int\n}-line 5: fields a and b are both "a" in JSON]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    a: int
+    @json("a") b: int
+}
+fn main() { }
+--- error
+line 5: fields a and b are both "a" in JSON
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    @json(5) a: int\n}-line 4: @json on a takes a name ("a" or rename = "a"), skip or default]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    @json(5) a: int
+}
+fn main() { }
+--- error
+line 4: @json on a takes a name ("a" or rename = "a"), skip or default
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    @json a: int\n}-line 4: @json on a needs a name or a flag]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    @json a: int
+}
+fn main() { }
+--- error
+line 4: @json on a needs a name or a flag
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    @json("") a: int\n}-line 4: @json on a: the name cannot be empty]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    @json("") a: int
+}
+fn main() { }
+--- error
+line 4: @json on a: the name cannot be empty
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    @json(skip) b: B\n}\nstruct B { }-line 4: field b has type B, which has no empty value]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    @json(skip) b: B
+}
+struct B { }
+fn main() { }
+--- error
+line 4: field b has type B, which has no empty value
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nenum E {\n    @json(skip) A\n}-line 4: @json on A takes a name ("A" or rename = "A")]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+enum E {
+    @json(skip) A
+}
+fn main() { }
+--- error
+line 4: @json on A takes a name ("A" or rename = "A")
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nenum E {\n    A\n    @json("A") B\n}-line 5: variants A and B are both "A" in JSON]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+enum E {
+    A
+    @json("A") B
+}
+fn main() { }
+--- error
+line 5: variants A and B are both "A" in JSON
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nenum E { }-line 2: E has no variants]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+enum E { }
+fn main() { }
+--- error
+line 2: E has no variants
+=== test_derive_errors[import std.json\n@derive(json.Encode, json.Decode)\nstruct A {\n    i: Inner\n}\nstruct Inner { n: int }-Inner does not implement]
+--- src error nonl
+import std.json
+@derive(json.Encode, json.Decode)
+struct A {
+    i: Inner
+}
+struct Inner { n: int }
+fn main() { }
+--- error
+Inner does not implement
+=== test_derive_errors[import std.json\n@derive(json.Nope)\nstruct A { }-line 2: json.Nope cannot be derived]
+--- src error nonl
+import std.json
+@derive(json.Nope)
+struct A { }
+fn main() { }
+--- error
+line 2: json.Nope cannot be derived

@@ -1,0 +1,4 @@
+# Each runtime module written in Neuralese and the header its C goes into (docs/decisions/0018-runtime-in-neuralese.md).
+# `make regen` writes each header's generated part; tests/cases/selfhost/rtgen.nlt checks that it is current.
+str.nls nls_core.h
+tensor.nls nls_tensor.h

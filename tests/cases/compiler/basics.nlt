@@ -1,0 +1,380 @@
+# Moved from tests/compiler/test_basics.py by tests/runner/convert.py. Format: tests/runner/README.md.
+=== test_print_values
+--- src
+
+fn main() {
+print(1, -2, 3.5, true, "hi", [1, 2], [[1.5], []], ["a\"b"])
+}
+--- out
+1 -2 3.5 true hi [1, 2] [[1.5], []] ["a\"b"]
+=== test_integer_semantics
+--- src
+
+fn main() {
+print(7 / 2, -7 / 2, 7 % 3, -7 % 3, abs(-4), min(3, 2), max(3, 2.5), 2 + 3 * 4 - 1)
+}
+--- out
+3 -3 1 -1 4 2 3.0 13
+=== test_conversions
+--- src
+
+fn main() {
+print(int(3.9), int(-3.9), int(true), int("42"), int(" 7 "), float(3), float("2.5"), str(12) + "!")
+}
+--- out
+3 -3 1 42 7 3.0 2.5 12!
+=== test_loops_break_continue
+--- src
+
+fn main() {
+
+    var s = 0
+    for i in 0..10 {
+        if i == 7 { break }
+        if i % 2 == 0 { continue }
+        s += i
+    }
+    var j = 0
+    while j < 100 { j += 7 }
+    var n = 0
+    for i in 0..3 { for k in 0..3 { if k > i { continue }; n += 1 } }
+    print(s, j, n)
+    
+}
+--- out
+9 105 6
+=== test_else_if_and_logic
+--- src
+
+fn main() {
+
+    for x in [1, 5, 10, 15] {
+        if x < 3 { print("small") } else if x < 12 && x != 10 { print("mid") } else { print("big") }
+    }
+    print(true || 1 / 0 == 0, false && 1 / 0 == 0)
+    
+}
+--- out
+small
+mid
+big
+big
+true false
+=== test_recursion_and_functions
+--- src
+
+fn fib(n: int) -> int { if n < 2 { return n }; return fib(n - 1) + fib(n - 2) }
+fn fact(n: int) -> int { var r = 1; for i in 1..n + 1 { r *= i }; return r }
+fn join(xs: [str], sep: str) -> str {
+    var out = ""
+    for i in 0..len(xs) { if i > 0 { out += sep }; out += xs[i] }
+    return out
+}
+fn main() {
+print(fib(25), fact(20), join(["a", "b", "c"], "+"))
+}
+--- out
+75025 2432902008176640000 a+b+c
+=== test_structs_are_values_lists_are_shared
+--- src
+
+struct Item { name: str, qty: int, tags: [str] }
+struct Order { id: int, items: [Item], note: str }
+
+fn main() {
+
+    var a = Item { name: "pen", qty: 1, tags: ["blue"] }
+    var b = a
+    b.qty = 5
+    b.name = "pencil"
+    b.tags.push("cheap")
+    print(a)
+    print(b)
+    
+}
+--- out
+Item { name: "pen", qty: 1, tags: ["blue", "cheap"] }
+Item { name: "pencil", qty: 5, tags: ["blue", "cheap"] }
+=== test_nested_structs_and_list_elements
+--- src
+
+struct Item { name: str, qty: int, tags: [str] }
+struct Order { id: int, items: [Item], note: str }
+
+fn main() {
+
+    var o = Order { id: 1, items: [], note: "" }
+    for i in 0..3 { o.items.push(Item { name: "x" + str(i), qty: i, tags: [] }) }
+    o.items[1].qty += 10
+    o.items[2].name = "renamed"
+    o.items[0].tags.push("first")
+    o.note = o.note + "ok"
+    var total = 0
+    for it in o.items { total += it.qty }
+    print(total, o.items[2].name, o.items[0].tags, o.note)
+    let last = o.items.pop()
+    print(last.name, len(o.items))
+    
+}
+--- out
+13 renamed ["first"] ok
+renamed 2
+=== test_list_of_lists_and_strings
+--- src
+
+fn main() {
+
+    var grid: [[int]] = []
+    for r in 0..3 {
+        var row: [int] = []
+        for c in 0..3 { row.push(r * 3 + c) }
+        grid.push(row)
+    }
+    grid[1][1] = 99
+    print(grid)
+    var names = ["b", "a"]
+    names[0] = names[0] + names[1]
+    names.push(names[0])
+    names.clear()
+    names.push("z")
+    print(names)
+    
+}
+--- out
+[[0, 1, 2], [3, 99, 5], [6, 7, 8]]
+["z"]
+=== test_string_methods
+--- src
+
+fn main() {
+
+    let s = "  Hello, World  "
+    let t = s.trim()
+    print(t, t.len(), t.upper(), t.lower(), t.contains("World"), t.starts_with("Hell"), t.ends_with("x"))
+    print("a,b,,c".split(","), "aaa".replace("a", "bb"), "x" < "y", "abc" == "ab" + "c")
+    
+}
+--- out
+Hello, World 12 HELLO, WORLD hello, world true true false
+["a", "b", "", "c"] bbbbbb true true
+=== test_input
+--- src
+
+fn main() {
+
+    let n = int(input())
+    var total = 0
+    for i in 0..n { total += int(input()) }
+    print(total)
+    
+}
+--- stdin
+3
+10
+20
+30
+--- out
+60
+=== test_returns_inside_loops_release_everything
+--- src
+
+fn find(xs: [str], n: int) -> str {
+    for x in xs {
+        let label = "item " + x
+        if x.len() == n { return label }
+    }
+    return "none"
+}
+fn main() {
+print(find(["a", "bb", "ccc"], 2), find(["x"], 5))
+}
+--- out
+item bb none
+=== test_unicode_escapes
+--- src
+
+fn main() {
+let s = "\u{48}\u{e9}\u{20AC}\u{1F600}\u{0}!"
+print(s.len(), s.chars().len(), s.slice(0, 3))
+}
+--- out
+12 6 Hé
+=== test_discard_with_let_underscore
+--- src
+fn noisy() -> str {
+    print("ran")
+    return "x"
+}
+fn main() {
+var xs = [1, 2, 3]
+let _ = xs.pop()
+let _ = xs.pop()
+let _ = noisy()
+print(xs)
+}
+--- out
+ran
+[1]
+=== test_float_text_is_shortest_round_trip
+--- src
+
+fn main() {
+print(0.1, 0.2, 0.30000000000000004, 1.0 / 3.0, -2.5, 0.0001, 1e-05, 1.5e+300, 5e-324, 123456789012345.6, 1000000000000000.0, 1e+16, 999999999999999.9, 0.000123456789012345, 3.0, -0.0, 74999.25, 9007199254740992.0, 1.7976931348623157e+308)
+}
+--- out
+0.1 0.2 0.30000000000000004 0.3333333333333333 -2.5 0.0001 1e-05 1.5e+300 5e-324 123456789012345.6 1000000000000000.0 1e+16 999999999999999.9 0.000123456789012345 3.0 -0.0 74999.25 9007199254740992.0 1.7976931348623157e+308
+=== test_int_text_at_the_edges
+--- src
+
+fn main() {
+let lo = -9223372036854775807 - 1
+print(lo, 9223372036854775807, 0, -1, 9, 10, 99, 100, -100, 1000000007, -987654321012)
+}
+--- out
+-9223372036854775808 9223372036854775807 0 -1 9 10 99 100 -100 1000000007 -987654321012
+=== test_closing_bracket_on_its_own_line
+--- src
+struct P { x: int, y: int }
+
+enum Shape {
+    Rect(
+        int,
+        int,
+    )
+    Dot
+}
+
+fn add(
+    a: int,
+    b: int,
+) -> int {
+    return a + b
+}
+
+fn main() {
+    let xs = [
+        1,
+        2,
+    ]
+    let m = {
+        "a": 1
+    }
+    let p = P {
+        x: 3,
+        y: 4,
+    }
+    let f = fn(
+        n: int
+    ) => n * 2
+    print(
+        add(
+            xs[0],
+            xs[1]
+        ),
+        m["a"],
+        p.y,
+        f(5)
+    )
+    match Shape.Rect(2, 3) {
+        Rect(w, h) => print(w * h)
+        Dot => print(0)
+    }
+}
+--- out
+3 1 4 10
+6
+=== test_floats_print_like_python[0.1 + 0.2-0.30000000000000004]
+--- src
+
+fn main() {
+print(0.1 + 0.2)
+}
+--- out
+0.30000000000000004
+=== test_floats_print_like_python[1.0 / 3.0-0.3333333333333333]
+--- src
+
+fn main() {
+print(1.0 / 3.0)
+}
+--- out
+0.3333333333333333
+=== test_floats_print_like_python[100.0-100.0]
+--- src
+
+fn main() {
+print(100.0)
+}
+--- out
+100.0
+=== test_floats_print_like_python[1e16-1e+16]
+--- src
+
+fn main() {
+print(1e16)
+}
+--- out
+1e+16
+=== test_floats_print_like_python[1e15-1000000000000000.0]
+--- src
+
+fn main() {
+print(1e15)
+}
+--- out
+1000000000000000.0
+=== test_floats_print_like_python[0.0001-0.0001]
+--- src
+
+fn main() {
+print(0.0001)
+}
+--- out
+0.0001
+=== test_floats_print_like_python[0.00001-1e-05]
+--- src
+
+fn main() {
+print(0.00001)
+}
+--- out
+1e-05
+=== test_floats_print_like_python[-2.5e-7--2.5e-07]
+--- src
+
+fn main() {
+print(-2.5e-7)
+}
+--- out
+-2.5e-07
+=== test_floats_print_like_python[float(7) / 2-3.5]
+--- src
+
+fn main() {
+print(float(7) / 2)
+}
+--- out
+3.5
+=== test_floats_print_like_python[2.0 * 0.0-0.0]
+--- src
+
+fn main() {
+print(2.0 * 0.0)
+}
+--- out
+0.0
+=== test_floats_print_like_python[sqrt(2.0)-1.4142135623730951]
+--- src
+
+fn main() {
+print(sqrt(2.0))
+}
+--- out
+1.4142135623730951
+=== test_main_exit_code
+--- src run nonl
+fn main() -> int { print("bye"); return 3 }
+--- out
+bye
+--- code
+3

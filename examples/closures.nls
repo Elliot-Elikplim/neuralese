@@ -1,0 +1,22 @@
+import std.lists
+
+struct Person { name: str, age: int }
+struct Button { label: str, on_click: fn(str) -> str }
+
+fn make_counter_label(prefix: str) -> fn(int) -> str { return fn(n) => prefix + " #" + str(n) }
+
+fn main() {
+    let people = [Person { name: "Ama", age: 31 }, Person { name: "Kofi", age: 24 }, Person { name: "Esi", age: 40 }]
+    let by_age = lists.sorted_by_key(people, fn(p) => p.age)
+    print(lists.map(by_age, fn(p) => p.name))
+    let limit = 30
+    print(lists.filter(people, fn(p) => p.age > limit).len(), lists.any(people, fn(p) => p.name == "Esi"))
+    print(lists.fold(people, 0, fn(total, p) => total + p.age), lists.find(people, fn(p) => p.age < 25))
+    let label = make_counter_label("ticket")
+    print(label(1), label(2))
+    let ok = Button { label: "OK", on_click: fn(who) => who + " pressed OK" }
+    print(ok.on_click("Ama"))
+    var log: [str] = []
+    lists.each(["a", "b"], fn(s) { log.push(s.upper()) })
+    print(log)
+}

@@ -1,0 +1,35 @@
+# Many small strings: 16 million made and freed, split across N threads (N from the command line, default: every
+# processor). This measures how the allocator scales: every thread allocates from its own heap.
+import std.os
+
+fn work(lo: int, hi: int) -> int {
+    var n = 0
+    for i in lo..hi {
+        let s = str(i) + "-" + str(i % 97)
+        n += len(s)
+    }
+    return n
+}
+
+fn main() {
+    let a = os.args()
+    var n = os.cpus()
+    if len(a) > 1 {
+        n = int(a[1])
+    }
+    let total = 16000000
+    var ts: [Thread<int>] = []
+    for k in 0..n {
+        let lo = total / n * k
+        var hi = total / n * (k + 1)
+        if k == n - 1 {
+            hi = total
+        }
+        ts.push(spawn(fn() => work(lo, hi)))
+    }
+    var s = 0
+    for t in ts {
+        s += t.join()
+    }
+    print(s)
+}

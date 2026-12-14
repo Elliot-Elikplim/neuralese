@@ -1,0 +1,66 @@
+# Traits: shared behaviour, default and static methods, bounds, and operators through Eq and Ord.
+import std.lists
+
+trait Show {
+    fn show(self) -> str
+    fn shout(self) -> str { return self.show() + "!" }
+}
+
+trait Monoid {
+    fn empty() -> Self
+    fn combine(self, other: Self) -> Self
+}
+
+struct Version { major: int, minor: int }
+
+impl Show for Version {
+    fn show(self) -> str { return "v" + str(self.major) + "." + str(self.minor) }
+}
+
+impl Eq for Version {
+    fn eq(self, o: Version) -> bool { return self.cmp(o) == 0 }
+}
+
+impl Ord for Version {
+    fn cmp(self, o: Version) -> int {
+        let c = self.major.cmp(o.major)
+        if c != 0 { return c }
+        return self.minor.cmp(o.minor)
+    }
+}
+
+impl Monoid for int {
+    fn empty() -> int { return 0 }
+    fn combine(self, other: int) -> int { return self + other }
+}
+
+impl Monoid for str {
+    fn empty() -> str { return "" }
+    fn combine(self, other: str) -> str { return self + other }
+}
+
+struct Box<T> { v: T }
+
+impl Show for Box<T: Show> {
+    fn show(self) -> str { return "Box(" + self.v.show() + ")" }
+}
+
+fn concat<T: Monoid>(xs: [T]) -> T {
+    var acc = T.empty()
+    for x in xs { acc = acc.combine(x) }
+    return acc
+}
+
+fn newest<T: Ord + Show>(xs: [T]) -> str {
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return best.show()
+}
+
+fn main() {
+    let vs = [Version { major: 1, minor: 10 }, Version { major: 0, minor: 9 }, Version { major: 1, minor: 2 }]
+    print(newest(vs), vs[0].shout(), Box { v: vs[1] }.show())
+    print(lists.sorted(vs))
+    print(vs[2] < vs[0], vs[1] == Version { major: 0, minor: 9 }, lists.contains(vs, Version { major: 2, minor: 0 }))
+    print(concat([1, 2, 3, 4]), concat(["neu", "ral", "ese"]))
+}

@@ -1,0 +1,166 @@
+# std.webgpu in jsdom: tests/web/dom.mjs's {"gpu": true} gives the page a fake WebGPU that logs every call.
+=== test_draws_with_a_uniform
+--- src web
+import std.web
+import std.webgpu
+
+fn shader() -> str {
+    return "struct U { t: f32 }; @group(0) @binding(0) var<uniform> u: U; ..."
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        webgpu.open(canvas, fn(r: Result<webgpu.Gpu, str>) {
+            match r {
+                Ok(gpu) => {
+                    let p = gpu.pipeline(shader(), "vs", "fs", [3, 3])
+                    let verts = gpu.vertices([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 1.0])
+                    let u = gpu.uniforms([0.0])
+                    web.frame(fn(dt: float) -> bool {
+                        frames += 1
+                        let _ = gpu.resize()
+                        gpu.write(u, [float(frames)])
+                        gpu.draw_with(p, verts, u, 3, [0.0, 0.0, 0.1, 1.0])
+                        return frames < 2
+                    })
+                }
+                Err(e) => { problem = e }
+            }
+        })
+    }
+    view { <p>{frames} {problem}</p> }
+}
+
+component App() {
+    view {
+        <main>
+            <canvas id="good"></canvas>
+            <Scene canvas="good" />
+            <Scene canvas="none" />
+        </main>
+    }
+}
+--- dom
+[{"gpu": true}, {"wait": 200}, {"html": true}]
+--- out-has
+<canvas id="good" width="1" height="1"></canvas><p>2 </p><p>0 no &lt;canvas&gt; with the id none on the page</p>
+log: gpu context3.configure {"device":"device2","format":"bgra8unorm","alphaMode":"premultiplied"}
+"vertex":{"module":"shadermodule4","entryPoint":"vs","buffers":[{"arrayStride":24,"attributes":[{"shaderLocation":0,"offset":0,"format":"float32x3"},{"shaderLocation":1,"offset":12,"format":"float32x3"}]}]}
+"fragment":{"module":"shadermodule4","entryPoint":"fs","targets":[{"format":"bgra8unorm"}]},"primitive":{"topology":"triangle-list"}
+log: gpu device2.createBuffer {"size":80,"usage":40}
+log: gpu device2.createBuffer {"size":16,"usage":72}
+log: gpu queue1.writeBuffer buffer7 0 Float32Array[1]
+"clearValue":{"r":0,"g":0,"b":0.1,"a":1},"loadOp":"clear","storeOp":"store"
+log: gpu device2.createBindGroup {"layout":"layout0","entries":[{"binding":0,"resource":{"buffer":"buffer7"}}]}
+log: gpu pass11.draw 3
+log: gpu queue1.writeBuffer buffer7 0 Float32Array[2]
+log: gpu pass17.setBindGroup 0 bindgroup12
+log: gpu pass17.draw 3
+log: gpu queue1.submit ["commands18"]
+--- out-not
+Float32Array[3]
+=== test_no_webgpu
+--- src web
+import std.web
+import std.webgpu
+
+fn shader() -> str {
+    return "struct U { t: f32 }; @group(0) @binding(0) var<uniform> u: U; ..."
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        webgpu.open(canvas, fn(r: Result<webgpu.Gpu, str>) {
+            match r {
+                Ok(gpu) => {
+                    let p = gpu.pipeline(shader(), "vs", "fs", [3, 3])
+                    let verts = gpu.vertices([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 1.0])
+                    let u = gpu.uniforms([0.0])
+                    web.frame(fn(dt: float) -> bool {
+                        frames += 1
+                        let _ = gpu.resize()
+                        gpu.write(u, [float(frames)])
+                        gpu.draw_with(p, verts, u, 3, [0.0, 0.0, 0.1, 1.0])
+                        return frames < 2
+                    })
+                }
+                Err(e) => { problem = e }
+            }
+        })
+    }
+    view { <p>{frames} {problem}</p> }
+}
+
+component App() {
+    view {
+        <main>
+            <canvas id="good"></canvas>
+            <Scene canvas="good" />
+            <Scene canvas="none" />
+        </main>
+    }
+}
+--- dom
+[{"wait": 100}, {"html": true}]
+--- out-has
+<p>0 this browser has no WebGPU</p><p>0 no &lt;canvas&gt; with the id none on the page</p>
+=== test_clear_color_is_checked
+--- src web
+import std.web
+import std.webgpu
+
+fn shader() -> str {
+    return "struct U { t: f32 }; @group(0) @binding(0) var<uniform> u: U; ..."
+}
+
+component Scene(canvas: str) {
+    state frames = 0
+    state problem = ""
+    on mount {
+        webgpu.open(canvas, fn(r: Result<webgpu.Gpu, str>) {
+            match r {
+                Ok(gpu) => {
+                    let p = gpu.pipeline(shader(), "vs", "fs", [3, 3])
+                    let verts = gpu.vertices([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 1.0])
+                    let u = gpu.uniforms([0.0])
+                    web.frame(fn(dt: float) -> bool {
+                        frames += 1
+                        let _ = gpu.resize()
+                        gpu.write(u, [float(frames)])
+                        gpu.draw_with(p, verts, u, 3, [0.0, 0.0, 0.1])
+                        return frames < 2
+                    })
+                }
+                Err(e) => { problem = e }
+            }
+        })
+    }
+    view { <p>{frames} {problem}</p> }
+}
+
+component App() {
+    view {
+        <main>
+            <canvas id="good"></canvas>
+            <Scene canvas="good" />
+            <Scene canvas="none" />
+        </main>
+    }
+}
+--- dom
+[{"gpu": true}, {"wait": 100}, {"html": true}]
+--- err-has
+the clear color is 4 floats (red, green, blue, alpha), not 3
+=== test_native_program_refuses_webgpu
+--- src error
+import std.webgpu
+
+fn main() {
+    print(1)
+}
+--- error
+std.webgpu is for web programs

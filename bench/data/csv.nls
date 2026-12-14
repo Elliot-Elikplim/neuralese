@@ -1,0 +1,42 @@
+# Read the benchmark CSV with std.data, as .nld mapped and with pread, and report the best of five in milliseconds.
+import std.data
+import std.os
+import std.time
+
+fn ms(t0: int) -> float { return float(time.monotonic_ns() - t0) / 1000000.0 }
+
+fn check(t: data.Table) -> float {
+    let a = t.floats("a").unwrap()
+    var s = 0.0
+    for x in a { s += x }
+    return s
+}
+
+fn main() {
+    let args = os.args()
+    let csv = args[1]
+    let nld = args[2]
+    var best = 1.0e18
+    var sum = 0.0
+    for i in 0..5 {
+        let t0 = time.monotonic_ns()
+        let t = data.read_csv(csv).unwrap()
+        let e = ms(t0)
+        if e < best { best = e }
+        sum = check(t)
+        if i == 0 { let _ = t.write(nld).unwrap() }
+        t.close()
+    }
+    print("read_csv", best)
+    print("sum_a", sum)
+    var bo = 1.0e18
+    for i in 0..5 {
+        let t0 = time.monotonic_ns()
+        let t = data.open(nld).unwrap()
+        let a = t.floats("a").unwrap()
+        let e = ms(t0)
+        if e < bo { bo = e }
+        t.close()
+    }
+    print("nld_open_column_a", bo)
+}

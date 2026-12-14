@@ -1,0 +1,65 @@
+# neuralese dev (compiler/cli.nls): serves the web build, builds again when a source file changes, tells open pages
+# to load again through /_nls_dev/wait, and shows the error while the program does not build. The server runs for
+# the whole case (serve:); the step talks to it over HTTP and edits app.nls in the case's folder.
+
+=== serves_and_builds_again
+needs: node web
+serve: $NLSC neuralese dev app.nls --port $PORT
+--- file app.nls
+page "/" => Home
+page "/about" => About "About"
+
+component Home() {
+    view { <h1>Home</h1> }
+}
+
+component About() {
+    view { <h1>About</h1> }
+}
+--- src asan
+import std.fs
+import std.http
+import std.os
+
+fn env(name: str) -> str { return os.env(name).unwrap_or("") }
+
+fn get(path: str) -> http.Response { return http.get("http://127.0.0.1:" + env("NLTEST_PORT") + path).unwrap() }
+
+fn check(what: str, ok: bool) {
+    if ok { print("ok " + what) } else { print("FAILED " + what) }
+}
+
+# Saves app.nls with one change and waits until the server has built it again: the wait long-polls with the
+# version the page was built at and answers once there is a newer one.
+fn save(text: str) -> str {
+    let v = get("/_nls_dev/wait?v=").body
+    let _ = fs.write(env("NLTEST_WORK") + "/app.nls", text)
+    return get("/_nls_dev/wait?v=" + v).body
+}
+
+fn main() {
+    let app = fs.read(env("NLTEST_WORK") + "/app.nls").unwrap()
+    let about = get("/about")
+    check("about page", about.status == 200 && about.body.contains("<title>About</title>"))
+    check("reload script in the page", about.body.contains("<script defer src=\"/_nls_dev.js\">"))
+    check("reload script", get("/_nls_dev.js").status == 200)
+    check("missing page", get("/nope").status == 404)
+    let v = get("/_nls_dev/wait?v=").body
+    let v2 = save(app.replace("<h1>About</h1>", "<h1>About us</h1>"))
+    check("open pages load again", v2 != v)
+    let _ = save(app.replace("<h1>About</h1>", "<h1>About</h2>"))
+    let broken = get("/about")
+    check("error page", broken.status == 500 && broken.body.contains("expected &lt;/h1&gt; to close"))
+    check("error page reloads", broken.body.contains("/_nls_dev.js"))
+    let _ = save(app)
+    check("fixed again", get("/about").status == 200)
+}
+--- out
+ok about page
+ok reload script in the page
+ok reload script
+ok missing page
+ok open pages load again
+ok error page
+ok error page reloads
+ok fixed again

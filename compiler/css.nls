@@ -1,0 +1,1078 @@
+# Styling for components (docs/decisions/0006-front-end-programs.md, section 11): the `theme` block of a program and
+# the `style` block of each component, checked and turned into one static stylesheet.
+#
+# A theme block holds design tokens, one a line, `name = value`, with `, dark value` for dark mode:
+#
+#     color.surface = #ffffff, dark #111318
+#     space         = scale 4px              # space.1 = 4px, space.2 = 8px ...
+#     type.body     = 16px / 1.5 "Inter", system-ui, sans-serif
+#     wide          = width >= 768px         # a breakpoint, used as `at wide { }`
+#     motion.quick  = 120ms ease-out
+#
+# Tokens become CSS custom properties on the page root (`color.surface` is `--color-surface`); a token with a dark
+# value is written again under `prefers-color-scheme: dark` and under `data-theme="dark"`. A program without a theme
+# block gets default_theme().
+#
+# A style block holds rules: a selector, then `property: value` lines (or `;` between them) and `at TOKEN { }` or
+# `at container(CONDITION) { }` blocks. Every selector names one of the component's classes, which are renamed to
+# names of their own (`n` and six hex digits of a hash of the module, component and class), so a rule touches its
+# component's markup only. Property names come from a table, token names from the theme, and a length where a color
+# belongs (or a color where a length belongs) is an error; `raw "..."` passes a value through unchecked and is
+# listed in the build's notes. A rule's class that no markup uses is an error; a class in the view with no rule is
+# left unscoped, for a Tailwind utility or a class from the page's stylesheet (decision 0020).
+#
+# The build writes the root tokens, the rules of the components the page uses, in source order, and, when the rules
+# use motion, a `prefers-reduced-motion` block that turns transitions and animations off. Text and background token
+# pairs in one rule are checked for WCAG AA contrast (4.5:1, or 3:1 for large text) in both modes; a pair below it is
+# a note, not an error.
+
+import std.strings
+import std.crypto
+import ast
+import source
+
+# A design token: its name, its light and dark values (dark "" when it has none), what kind of value it is (color,
+# length, time, font, query, scale or other) and its line.
+pub struct Token { name: str, light: str, dark: str, kind: str, line: int }
+
+pub struct Theme { tokens: [Token], by_name: {str: int}, scale: str, scale_num: float, scale_unit: str }
+
+pub struct Decl { prop: str, value: str, raw: bool, line: int }
+pub struct At { cond: str, decls: [Decl], line: int }
+pub struct Rule { sel: str, classes: [str], decls: [Decl], ats: [At], line: int }
+
+# A built stylesheet and its notes (raw values, low contrast), one a line.
+pub struct Sheet { css: str, notes: [str] }
+
+pub fn default_theme() -> str {
+    return ("color.primary = #2563eb\n" +
+            "color.on-primary = #ffffff\n" +
+            "color.surface = #ffffff, dark #111318\n" +
+            "color.text = #111318, dark #f2f3f5\n" +
+            "color.muted = #4b5563, dark #a1a7b0\n" +
+            "color.border = #d1d5db, dark #2f343c\n" +
+            "space = scale 4px\n" +
+            "radius.sm = 6px\n" +
+            "radius.md = 10px\n" +
+            "radius.lg = 16px\n" +
+            "shadow.sm = 0 1px 2px rgb(0 0 0 / 0.08)\n" +
+            "shadow.md = 0 4px 12px rgb(0 0 0 / 0.12)\n" +
+            "type.body = 16px / 1.5 system-ui, sans-serif\n" +
+            "type.small = 14px / 1.4 system-ui, sans-serif\n" +
+            "type.heading.md = 600 24px / 1.25 system-ui, sans-serif\n" +
+            "type.heading.lg = 700 32px / 1.2 system-ui, sans-serif\n" +
+            "wide = width >= 768px\n" +
+            "motion.quick = 120ms ease-out\n" +
+            "motion.slow = 300ms ease-in-out\n")
+}
+
+fn fail(msg: str, line: int) -> source.Diag { return source.diag(msg, line, 0) }
+
+fn is_alpha(c: str) -> bool { return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") }
+fn is_dig(c: str) -> bool { return c >= "0" && c <= "9" }
+fn is_word(c: str) -> bool { return is_alpha(c) || is_dig(c) || c == "-" || c == "_" || c == "." }
+fn is_ident(c: str) -> bool { return is_alpha(c) || is_dig(c) || c == "-" || c == "_" }
+fn is_ws(c: str) -> bool { return c == " " || c == "\t" || c == "\r" }
+
+# A line without its '#' comment (a '#' before a space or the end of the line, outside a string).
+fn uncomment(line: str) -> str {
+    let cs = line.chars()
+    var in_str = false
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if c == "\"" { in_str = !in_str }
+        if !in_str && c == "#" && (i + 1 >= cs.len() || is_ws(cs[i + 1])) { return line.slice(0, i) }
+    }
+    return line
+}
+
+fn token_name_ok(n: str) -> bool {
+    if n == "" || !is_alpha(n.slice(0, 1)) { return false }
+    for part in n.split(".") {
+        if part == "" { return false }
+        for c in part.chars() {
+            if !is_ident(c) { return false }
+        }
+    }
+    return true
+}
+
+# A number at the start of s (digits with at most one point): its text, or "".
+fn lead_number(s: str) -> str {
+    let cs = s.chars()
+    var i = 0
+    if i < cs.len() && cs[i] == "-" { i += 1 }
+    var digits = 0
+    var point = false
+    while i < cs.len() {
+        if is_dig(cs[i]) {
+            digits += 1
+        } else if cs[i] == "." && !point {
+            point = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 { return "" }
+    return s.slice(0, i)
+}
+
+fn to_float(s: str) -> float {
+    var whole = 0.0
+    var frac = 0.0
+    var scale = 1.0
+    var point = false
+    var neg = false
+    for c in s.chars() {
+        if c == "-" {
+            neg = true
+        } else if c == "." {
+            point = true
+        } else if is_dig(c) {
+            let d = float(bytes(c)[0] - 48)
+            if point {
+                scale = scale / 10.0
+                frac = frac + d * scale
+            } else {
+                whole = whole * 10.0 + d
+            }
+        }
+    }
+    if neg { return 0.0 - (whole + frac) }
+    return whole + frac
+}
+
+fn units() -> [str] {
+    return ["px", "rem", "em", "%", "vw", "vh", "vmin", "vmax", "dvh", "svh", "lvh", "ch", "ex", "pt", "cqw", "cqh",
+            "fr", "lh"]
+}
+
+# Whether w is a length: a number with a unit, or 0.
+fn is_length(w: str) -> bool {
+    if w == "0" { return true }
+    let n = lead_number(w)
+    if n == "" { return false }
+    let u = w.slice(n.len(), w.len())
+    for x in units() {
+        if u == x { return true }
+    }
+    return false
+}
+
+fn is_time(w: str) -> bool {
+    let n = lead_number(w)
+    if n == "" { return false }
+    let u = w.slice(n.len(), w.len())
+    return u == "ms" || u == "s"
+}
+
+fn named_colors() -> [str] {
+    return ["black", "white", "red", "green", "blue", "yellow", "orange", "purple", "pink", "gray", "grey", "silver",
+            "maroon", "navy", "teal", "olive", "lime", "aqua", "fuchsia", "brown", "gold", "indigo", "violet",
+            "crimson", "coral", "tomato", "salmon", "khaki", "beige", "ivory", "tan", "transparent", "currentColor",
+            "currentcolor", "rebeccapurple", "whitesmoke", "gainsboro", "lightgray", "darkgray", "dimgray",
+            "slategray", "steelblue", "skyblue", "royalblue", "seagreen", "forestgreen", "darkred", "darkblue",
+            "darkgreen", "hotpink", "orchid", "plum", "turquoise", "cyan", "magenta", "chocolate", "sienna"]
+}
+
+fn is_hex_color(w: str) -> bool {
+    if !w.starts_with("#") { return false }
+    let h = w.slice(1, w.len())
+    if !(h.len() == 3 || h.len() == 4 || h.len() == 6 || h.len() == 8) { return false }
+    for c in h.lower().chars() {
+        if !(is_dig(c) || (c >= "a" && c <= "f")) { return false }
+    }
+    return true
+}
+
+# Whether a whole value is one color: a hex color, a color function or a named color.
+fn is_color(v: str) -> bool {
+    let t = v.trim()
+    if is_hex_color(t) { return true }
+    for f in ["rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(", "color-mix("] {
+        if t.starts_with(f) && t.ends_with(")") { return true }
+    }
+    for n in named_colors() {
+        if t == n { return true }
+    }
+    return false
+}
+
+# The kind of a token's value.
+fn kind_of(name: str, v: str) -> str {
+    if v.starts_with("scale ") { return "scale" }
+    if v.starts_with("width ") || v.starts_with("height ") || v.starts_with("(") { return "query" }
+    if is_color(v) { return "color" }
+    if is_length(v.trim()) { return "length" }
+    if name.starts_with("type.") || name.starts_with("font.") { return "font" }
+    let first = v.trim().split(" ")[0]
+    if is_time(first) { return "time" }
+    return "other"
+}
+
+# A font token's value as CSS: `600 24px / 1.25 "Inter"` is `600 24px/1.25 "Inter"`.
+fn font_css(v: str) -> str { return collapse(v.replace(" / ", "/").replace(" /", "/").replace("/ ", "/")) }
+
+fn collapse(s: str) -> str {
+    var out = ""
+    var gap = false
+    var in_str = false
+    for c in s.trim().chars() {
+        if c == "\"" { in_str = !in_str }
+        if !in_str && (is_ws(c) || c == "\n") {
+            gap = true
+            continue
+        }
+        if gap { out = out + " " }
+        gap = false
+        out = out + c
+    }
+    return out
+}
+
+# A breakpoint's condition as a media feature: `width >= 768px` is `(min-width: 768px)`.
+fn query_css(v: str, line: int) -> Result<str, source.Diag> {
+    let t = collapse(v)
+    if t.starts_with("(") { return Ok(t) }
+    let parts = t.split(" ")
+    if parts.len() != 3 { return Err(fail("a breakpoint is width or height, a comparison and a length, like width >= 768px", line)) }
+    let dim = parts[0]
+    let op = parts[1]
+    let len = parts[2]
+    if !(dim == "width" || dim == "height") || !is_length(len) {
+        return Err(fail("a breakpoint is width or height, a comparison and a length, like width >= 768px", line))
+    }
+    if op == ">=" { return Ok("(min-" + dim + ": " + len + ")") }
+    if op == "<=" { return Ok("(max-" + dim + ": " + len + ")") }
+    if op == ">" || op == "<" { return Ok("(" + dim + " " + op + " " + len + ")") }
+    return Err(fail("a breakpoint compares with >=, <=, > or <, not " + op, line))
+}
+
+fn var_name(token: str) -> str { return "--" + token.replace(".", "-") }
+
+# The theme in a theme block's text, whose '{' is on line `line`.
+pub fn theme(text: str, line: int) -> Result<Theme, source.Diag> {
+    var th = Theme { tokens: [], by_name: {}, scale: "", scale_num: 0.0, scale_unit: "" }
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = line + i
+        let t = uncomment(lines[i]).trim()
+        if t == "" { continue }
+        let eq = index(t, "=")
+        if eq < 0 { return Err(fail("a theme line is a token name, '=' and a value, like color.text = #111318", l)) }
+        let name = t.slice(0, eq).trim()
+        var value = t.slice(eq + 1, t.len()).trim()
+        if !token_name_ok(name) {
+            return Err(fail("a token name is words joined by dots, like color.surface, not " + source.py_repr(name), l))
+        }
+        if th.by_name.has(name) { return Err(fail("token " + name + " is set twice", l)) }
+        if value == "" { return Err(fail("token " + name + " has no value", l)) }
+        var dark = ""
+        let d = index(value, ", dark ")
+        if d >= 0 {
+            dark = value.slice(d + 7, value.len()).trim()
+            value = value.slice(0, d).trim()
+        }
+        let kind = kind_of(name, value)
+        if dark != "" && kind_of(name, dark) != kind {
+            return Err(fail("token " + name + " is " + an(kind) + " in light mode and " + an(kind_of(name, dark)) +
+                            " in dark mode", l))
+        }
+        if kind == "scale" {
+            if dark != "" { return Err(fail("a scale has no dark value", l)) }
+            let step = value.slice(6, value.len()).trim()
+            if !is_length(step) || step == "0" { return Err(fail("a scale is scale and a length, like scale 4px", l)) }
+            if th.scale != "" { return Err(fail("a theme has one scale", l)) }
+            let n = lead_number(step)
+            th.scale = name
+            th.scale_num = to_float(n)
+            th.scale_unit = step.slice(n.len(), step.len())
+        } else if kind == "query" {
+            if dark != "" { return Err(fail("a breakpoint has no dark value", l)) }
+            value = query_css(value, l)?
+        } else if kind == "font" {
+            value = font_css(value)
+            if dark != "" { dark = font_css(dark) }
+        } else {
+            value = collapse(value)
+            if dark != "" { dark = collapse(dark) }
+        }
+        th.by_name[name] = th.tokens.len()
+        th.tokens.push(Token { name: name, light: value, dark: dark, kind: kind, line: l })
+    }
+    return Ok(th)
+}
+
+# The theme's colors, radii, shadows and spacing step as a Tailwind @theme block, so utilities like bg-surface,
+# rounded-md and p-4 use the program's tokens (decision 0020). Only for a program with a theme block; the values
+# here are the light ones, and the program's stylesheet sets the dark ones on the page root after Tailwind's layers.
+pub fn tailwind_theme(themes: [ast.Theme]) -> Result<str, source.Diag> {
+    if themes.len() == 0 { return Ok("") }
+    let th = program_theme(themes)?
+    var lines: [str] = []
+    for t in th.tokens {
+        let n = t.name
+        if n.starts_with("color.") || n.starts_with("radius.") || n.starts_with("shadow.") {
+            lines.push("  " + var_name(n) + ": " + t.light + ";")
+        }
+    }
+    if th.scale != "" { lines.push("  --spacing: " + num_text(th.scale_num) + th.scale_unit + ";") }
+    if lines.len() == 0 { return Ok("") }
+    return Ok("@theme {\n" + strings.join(lines, "\n") + "\n}\n")
+}
+
+# Where sub first starts in s, or -1.
+fn index(s: str, sub: str) -> int {
+    match s.find(sub) {
+        Some(i) => return i
+        None => return -1
+    }
+    return -1
+}
+
+fn an(kind: str) -> str {
+    if kind == "other" { return "another kind of value" }
+    if kind == "length" { return "a length" }
+    if kind == "query" { return "a breakpoint" }
+    return "a " + kind
+}
+
+# The value a scale step stands for: space.4 with scale 4px is 16px.
+fn step_value(th: Theme, n: str) -> str {
+    let v = th.scale_num * to_float(n)
+    return num_text(v) + th.scale_unit
+}
+
+fn num_text(v: float) -> str {
+    let r = int(v * 1000.0 + 0.5)
+    let whole = r / 1000
+    var frac = r % 1000
+    if frac == 0 { return str(whole) }
+    var f = strings.pad_left(str(frac), 3, "0")
+    while f.ends_with("0") { f = f.slice(0, f.len() - 1) }
+    return str(whole) + "." + f
+}
+
+# The token a word names, if any: an exact token, or a step of the scale (space.4).
+fn token_kind(th: Theme, w: str) -> str {
+    if th.by_name.has(w) { return th.tokens[th.by_name[w]].kind }
+    if th.scale != "" && w.starts_with(th.scale + ".") {
+        let n = w.slice(th.scale.len() + 1, w.len())
+        if lead_number(n) == n && !n.starts_with("-") { return "length" }
+    }
+    return ""
+}
+
+# Whether a word looks like a token: a letter first and a dot inside, with a first part that starts a token name.
+fn looks_like_token(th: Theme, w: str) -> bool {
+    if w == "" || !is_alpha(w.slice(0, 1)) || !w.contains(".") || w.ends_with(".") { return false }
+    let head = w.split(".")[0] + "."
+    if th.scale != "" && head == th.scale + "." { return true }
+    for t in th.tokens {
+        if t.name.starts_with(head) { return true }
+    }
+    return false
+}
+
+fn props() -> [str] {
+    # Each property with the kind of value it takes: c a color, l a length, a anything.
+    return ["color:c", "background:a", "background-color:c", "background-image:a", "background-size:a",
+            "background-position:a", "background-repeat:a", "background-clip:a", "background-attachment:a",
+            "border:a", "border-top:a", "border-right:a", "border-bottom:a", "border-left:a", "border-color:c",
+            "border-top-color:c", "border-right-color:c", "border-bottom-color:c", "border-left-color:c",
+            "border-width:l", "border-top-width:l", "border-right-width:l", "border-bottom-width:l",
+            "border-left-width:l", "border-style:a", "border-radius:l", "border-top-left-radius:l",
+            "border-top-right-radius:l", "border-bottom-left-radius:l", "border-bottom-right-radius:l",
+            "border-collapse:a", "border-spacing:l", "border-block:a", "border-inline:a", "border-block-start:a",
+            "border-block-end:a", "border-inline-start:a", "border-inline-end:a",
+            "outline:a", "outline-color:c", "outline-width:l", "outline-style:a", "outline-offset:l",
+            "box-shadow:a", "text-shadow:a", "opacity:a", "filter:a", "backdrop-filter:a", "mix-blend-mode:a",
+            "padding:l", "padding-top:l", "padding-right:l", "padding-bottom:l", "padding-left:l",
+            "padding-block:l", "padding-inline:l", "padding-block-start:l", "padding-block-end:l",
+            "padding-inline-start:l", "padding-inline-end:l",
+            "margin:l", "margin-top:l", "margin-right:l", "margin-bottom:l", "margin-left:l", "margin-block:l",
+            "margin-inline:l", "margin-block-start:l", "margin-block-end:l", "margin-inline-start:l",
+            "margin-inline-end:l",
+            "width:l", "height:l", "min-width:l", "min-height:l", "max-width:l", "max-height:l", "inline-size:l",
+            "block-size:l", "min-inline-size:l", "max-inline-size:l", "min-block-size:l", "max-block-size:l",
+            "aspect-ratio:a", "box-sizing:a",
+            "display:a", "position:a", "top:l", "right:l", "bottom:l", "left:l", "inset:l", "inset-block:l",
+            "inset-inline:l", "z-index:a", "float:a", "clear:a", "overflow:a", "overflow-x:a", "overflow-y:a",
+            "visibility:a", "isolation:a", "contain:a", "container:a", "container-type:a", "container-name:a",
+            "flex:a", "flex-direction:a", "flex-wrap:a", "flex-flow:a", "flex-grow:a", "flex-shrink:a",
+            "flex-basis:l", "justify-content:a", "justify-items:a", "justify-self:a", "align-items:a",
+            "align-content:a", "align-self:a", "place-items:a", "place-content:a", "place-self:a", "order:a",
+            "gap:l", "row-gap:l", "column-gap:l",
+            "grid:a", "grid-template:a", "grid-template-columns:a", "grid-template-rows:a", "grid-template-areas:a",
+            "grid-area:a", "grid-column:a", "grid-row:a", "grid-auto-flow:a", "grid-auto-columns:a",
+            "grid-auto-rows:a", "grid-column-start:a", "grid-column-end:a", "grid-row-start:a", "grid-row-end:a",
+            "font:a", "font-family:a", "font-size:l", "font-weight:a", "font-style:a", "font-variant:a",
+            "font-feature-settings:a", "font-variant-numeric:a", "line-height:a", "letter-spacing:l",
+            "word-spacing:l", "text-align:a", "text-decoration:a", "text-decoration-color:c",
+            "text-decoration-line:a", "text-decoration-thickness:l", "text-underline-offset:l", "text-transform:a",
+            "text-indent:l", "text-overflow:a", "text-wrap:a", "white-space:a", "word-break:a", "overflow-wrap:a",
+            "hyphens:a", "vertical-align:a", "direction:a", "writing-mode:a", "list-style:a", "list-style-type:a",
+            "list-style-position:a", "quotes:a", "content:a", "tab-size:a", "font-display:a",
+            "transition:a", "transition-property:a", "transition-duration:a", "transition-timing-function:a",
+            "transition-delay:a", "animation:a", "animation-name:a", "animation-duration:a",
+            "animation-timing-function:a", "animation-delay:a", "animation-iteration-count:a",
+            "animation-direction:a", "animation-fill-mode:a", "animation-play-state:a",
+            "transform:a", "transform-origin:a", "translate:a", "rotate:a", "scale:a", "perspective:l",
+            "will-change:a", "cursor:a", "pointer-events:a", "user-select:a", "touch-action:a", "resize:a",
+            "scroll-behavior:a", "scroll-margin:l", "scroll-padding:l", "scroll-snap-type:a", "scroll-snap-align:a",
+            "overscroll-behavior:a", "object-fit:a", "object-position:a", "fill:c", "stroke:c", "stroke-width:l",
+            "caret-color:c", "accent-color:c", "color-scheme:a", "appearance:a", "clip-path:a", "mask:a",
+            "table-layout:a", "caption-side:a", "empty-cells:a", "columns:a", "column-count:a", "column-width:l",
+            "column-rule:a", "column-rule-color:c", "line-clamp:a", "-webkit-line-clamp:a", "-webkit-box-orient:a",
+            "-webkit-font-smoothing:a", "content-visibility:a", "all:a"]
+}
+
+fn prop_kind(p: str) -> str {
+    if p.starts_with("--") { return "a" }
+    for e in props() {
+        let i = index(e, ":")
+        if e.slice(0, i) == p { return e.slice(i + 1, e.len()) }
+    }
+    return ""
+}
+
+# Edit distance, for "did you mean".
+fn distance(a: str, b: str) -> int {
+    let x = a.chars()
+    let y = b.chars()
+    var prev: [int] = []
+    for j in 0..y.len() + 1 { prev.push(j) }
+    for i in 1..x.len() + 1 {
+        var cur: [int] = [i]
+        for j in 1..y.len() + 1 {
+            var cost = 1
+            if x[i - 1] == y[j - 1] { cost = 0 }
+            var best = prev[j] + 1
+            if cur[j - 1] + 1 < best { best = cur[j - 1] + 1 }
+            if prev[j - 1] + cost < best { best = prev[j - 1] + cost }
+            cur.push(best)
+        }
+        prev = cur
+    }
+    return prev[y.len()]
+}
+
+fn unknown_prop(p: str, line: int) -> source.Diag {
+    var best = ""
+    var bd = 3
+    for e in props() {
+        let name = e.slice(0, index(e, ":"))
+        let d = distance(p, name)
+        if d < bd {
+            bd = d
+            best = name
+        }
+    }
+    var hint = " (write raw \"...\" values with a custom property, --name, for what the table does not know)"
+    if best != "" { hint = "; did you mean " + best + "?" }
+    return fail("unknown CSS property " + source.py_repr(p) + hint, line)
+}
+
+# A scanner over a style block's text that knows the line of each position.
+struct Sc { cs: [str], pos: int, line: int }
+
+impl Sc {
+    fn at_end(self) -> bool { return self.pos >= self.cs.len() }
+    fn peek(self) -> str {
+        if self.pos >= self.cs.len() { return "" }
+        return self.cs[self.pos]
+    }
+    fn bump(var self) -> str {
+        let c = self.cs[self.pos]
+        if c == "\n" { self.line += 1 }
+        self.pos += 1
+        return c
+    }
+    # Skip spaces, newlines and comments; with stop_nl, stop at a newline.
+    fn skip(var self, stop_nl: bool) {
+        while !self.at_end() {
+            let c = self.peek()
+            if c == "\n" && stop_nl { return }
+            if is_ws(c) || c == "\n" {
+                let _ = self.bump()
+            } else if c == "#" && (self.pos + 1 >= self.cs.len() || is_ws(self.cs[self.pos + 1]) || self.cs[self.pos + 1] == "\n") {
+                while !self.at_end() && self.peek() != "\n" { self.pos += 1 }
+            } else {
+                return
+            }
+        }
+    }
+    # Text up to (not through) the first of the stop characters outside strings and parentheses.
+    fn until(var self, stops: str) -> str {
+        var out = ""
+        var depth = 0
+        while !self.at_end() {
+            let c = self.peek()
+            if depth == 0 && stops.contains(c) { break }
+            if c == "\"" {
+                out = out + self.bump()
+                while !self.at_end() && self.peek() != "\"" && self.peek() != "\n" {
+                    let x = self.bump()
+                    out = out + x
+                    if x == "\\" && !self.at_end() { out = out + self.bump() }
+                }
+                if !self.at_end() && self.peek() == "\"" { out = out + self.bump() }
+                continue
+            }
+            if c == "(" { depth += 1 }
+            if c == ")" && depth > 0 { depth -= 1 }
+            out = out + self.bump()
+        }
+        return out
+    }
+
+    # Declarations (and, with allow_at, at blocks) up to the '}' that ends them; false when the text ends first.
+    fn body(var self, th: Theme, decls: [Decl], ats: [At], allow_at: bool) -> Result<bool, source.Diag> {
+        while true {
+            self.skip(false)
+            if self.at_end() { return Ok(false) }
+            let c = self.peek()
+            if c == "}" {
+                let _ = self.bump()
+                return Ok(true)
+            }
+            if c == ";" {
+                let _ = self.bump()
+                continue
+            }
+            let l = self.line
+            let head = self.until(":{};\n")
+            let h = head.trim()
+            if self.peek() == "{" {
+                if !h.starts_with("at ") {
+                    return Err(fail("rules do not nest; write " + source.py_repr(h) + " as a rule of its own, or use an at block", l))
+                }
+                if !allow_at { return Err(fail("at blocks do not nest", l)) }
+                let _ = self.bump()
+                let cond = condition(h.slice(3, h.len()).trim(), th, l)?
+                var inner: [Decl] = []
+                var none: [At] = []
+                let closed = self.body(th, inner, none, false)?
+                if !closed { return Err(fail("missing '}' at the end of this at block", l)) }
+                ats.push(At { cond: cond, decls: inner, line: l })
+                continue
+            }
+            if self.peek() != ":" { return Err(fail("expected property: value, found " + source.py_repr(h), l)) }
+            let _ = self.bump()
+            let prop = h
+            let value = self.until(";}\n").trim()
+            decls.push(decl(prop, value, th, l)?)
+        }
+        return Ok(false)
+    }
+
+}
+
+# The class names in a selector, in order.
+fn classes_in(sel: str) -> [str] {
+    var out: [str] = []
+    let cs = sel.chars()
+    var i = 0
+    while i < cs.len() {
+        if cs[i] == "." && i + 1 < cs.len() && (is_alpha(cs[i + 1]) || cs[i + 1] == "_" || cs[i + 1] == "-") {
+            var j = i + 1
+            while j < cs.len() && is_ident(cs[j]) { j += 1 }
+            out.push(sel.slice(i + 1, j))
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+# The rules of a style block whose '{' is on line `line`, with every value checked against the theme.
+pub fn rules(text: str, line: int, th: Theme) -> Result<[Rule], source.Diag> {
+    var sc = Sc { cs: text.chars(), pos: 0, line: line }
+    var out: [Rule] = []
+    while true {
+        sc.skip(false)
+        if sc.at_end() { break }
+        let rl = sc.line
+        let sel = collapse(sc.until("{};"))
+        if sc.peek() != "{" { return Err(fail("expected a selector and '{' in the style block", rl)) }
+        if sel == "" { return Err(fail("a rule needs a selector, like .card", rl)) }
+        if sel.starts_with("at ") { return Err(fail("write at blocks inside a rule: .card { at wide { ... } }", rl)) }
+        let _ = sc.bump()
+        for part in sel.split(",") {
+            if classes_in(part).len() == 0 {
+                return Err(fail("selector " + source.py_repr(part.trim()) + " names none of the component's classes; " +
+                                "a style block styles its own markup, like .card h2", rl))
+            }
+        }
+        var decls: [Decl] = []
+        var ats: [At] = []
+        let closed = sc.body(th, decls, ats, true)?
+        if !closed { return Err(fail("missing '}' at the end of rule " + sel, rl)) }
+        out.push(Rule { sel: sel, classes: classes_in(sel), decls: decls, ats: ats, line: rl })
+    }
+    return Ok(out)
+}
+
+# An at block's condition as an at-rule prelude.
+fn condition(c: str, th: Theme, line: int) -> Result<str, source.Diag> {
+    if c.starts_with("container(") && c.ends_with(")") {
+        let inner = c.slice(10, c.len() - 1)
+        return Ok("@container " + query_css(inner, line)?)
+    }
+    if th.by_name.has(c) {
+        let t = th.tokens[th.by_name[c]]
+        if t.kind != "query" { return Err(fail("at " + c + ": " + c + " is " + an(t.kind) + ", not a breakpoint", line)) }
+        return Ok("@media " + t.light)
+    }
+    if c.starts_with("width ") || c.starts_with("height ") { return Ok("@media " + query_css(c, line)?) }
+    return Err(fail("at " + source.py_repr(c) + ": no breakpoint " + c + " in the theme", line))
+}
+
+fn decl(prop: str, value: str, th: Theme, line: int) -> Result<Decl, source.Diag> {
+    if prop == "" { return Err(fail("a declaration needs a property name", line)) }
+    for ch in prop.chars() {
+        if !(is_ident(ch)) { return Err(fail("a property name is letters, digits and dashes, not " + source.py_repr(prop), line)) }
+    }
+    let kind = prop_kind(prop)
+    if kind == "" { return Err(unknown_prop(prop, line)) }
+    if value == "" { return Err(fail(prop + " has no value", line)) }
+    if value.starts_with("raw ") {
+        let r = value.slice(4, value.len()).trim()
+        if !(r.starts_with("\"") && r.ends_with("\"") && r.len() >= 2) {
+            return Err(fail("raw takes a string: raw \"...\"", line))
+        }
+        return Ok(Decl { prop: prop, value: unquote(r), raw: true, line: line })
+    }
+    var out = ""
+    let cs = value.chars()
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == "\"" {
+            var j = i + 1
+            while j < cs.len() && cs[j] != "\"" {
+                if cs[j] == "\\" { j += 1 }
+                j += 1
+            }
+            out = out + value.slice(i, j + 1)
+            i = j + 1
+            continue
+        }
+        if is_word(c) || c == "#" {
+            var j = i + 1
+            while j < cs.len() && is_word(cs[j]) { j += 1 }
+            let w = value.slice(i, j)
+            let tk = token_kind(th, w)
+            if tk != "" {
+                if tk == "query" || tk == "scale" { return Err(fail(w + " is " + an(tk) + " and cannot be a value", line)) }
+                if kind == "c" && tk != "color" && tk != "other" {
+                    return Err(fail(prop + " takes a color, and " + w + " is " + an(tk), line))
+                }
+                if kind == "l" && tk == "color" { return Err(fail(prop + " takes a length, and " + w + " is a color", line)) }
+                if kind == "l" && tk == "font" { return Err(fail(prop + " takes a length, and " + w + " is a font", line)) }
+                out = out + "var(" + var_name(w) + ")"
+            } else {
+                if looks_like_token(th, w) { return Err(fail("no token " + w + " in the theme", line)) }
+                if kind == "c" && is_length(w) && w != "0" {
+                    return Err(fail(prop + " takes a color, and " + w + " is a length", line))
+                }
+                if kind == "l" && (is_hex_color(w) || (is_color(w) && w != "transparent")) {
+                    var named = false
+                    for n in named_colors() {
+                        if w == n { named = true }
+                    }
+                    if is_hex_color(w) || named { return Err(fail(prop + " takes a length, and " + w + " is a color", line)) }
+                }
+                out = out + w
+            }
+            i = j
+            continue
+        }
+        out = out + c
+        i += 1
+    }
+    return Ok(Decl { prop: prop, value: collapse(out), raw: false, line: line })
+}
+
+fn unquote(s: str) -> str {
+    let inner = s.slice(1, s.len() - 1)
+    return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+# The name a class of a component gets in the page: n and six hex digits.
+pub fn class_name(module: str, comp: str, cls: str) -> str {
+    return "n" + crypto.sha256(bytes(module + ":" + comp + "." + cls)).hex().slice(0, 6)
+}
+
+# The class map of a component with a style block: its classes in rule order, each with its page name.
+pub fn class_map(module: str, comp: str, text: str, line: int, th: Theme) -> Result<{str: str}, source.Diag> {
+    var m: {str: str} = {}
+    for r in rules(text, line, th)? {
+        for c in r.classes {
+            if !m.has(c) { m[c] = class_name(module, comp, c) }
+        }
+    }
+    return Ok(m)
+}
+
+# The class words of a class attribute's value: every word of its string literals, and whether the value is made
+# only of literals joined with +.
+pub struct Used { words: [str], lines: [int], dynamic: [int] }
+
+fn class_words(e: ast.Expr, u: Used) {
+    match e {
+        Lit(v, l) => {
+            match v {
+                LStr(s) => {
+                    for w in s.split(" ") {
+                        let t = w.trim()
+                        if t != "" {
+                            u.words.push(t)
+                            u.lines.push(l)
+                        }
+                    }
+                }
+                _ => u.dynamic.push(1)
+            }
+        }
+        Binary(op, parts, _) => {
+            if op == "+" {
+                for p in parts { class_words(p, u) }
+            } else {
+                u.dynamic.push(1)
+            }
+        }
+        _ => u.dynamic.push(1)
+    }
+}
+
+fn markup_classes(ms: [ast.Markup], u: Used) {
+    for m in ms {
+        match m {
+            Element(_, attrs, kids, _) => {
+                for a in attrs {
+                    if a.name == "class" { class_words(a.value, u) }
+                }
+                markup_classes(kids, u)
+            }
+            MIf(_, a, b, _) => {
+                markup_classes(a, u)
+                markup_classes(b, u)
+            }
+            MFor(_, _, _, body, _) => markup_classes(body, u)
+            _ => {}
+        }
+    }
+}
+
+# The theme of a program: its one theme block, or the default.
+pub fn program_theme(themes: [ast.Theme]) -> Result<Theme, source.Diag> {
+    if themes.len() > 1 { return Err(fail("a program has one theme block, and another is on line " + str(themes[0].line), themes[1].line)) }
+    if themes.len() == 1 { return theme(themes[0].text, themes[0].line) }
+    return theme(default_theme(), 1)
+}
+
+# Check every style block of the program against the theme and its component's markup.
+pub fn check(prog: ast.Program) -> Result<int, source.Diag> {
+    var any = false
+    for c in prog.components {
+        if c.style_line > 0 { any = true }
+    }
+    if !any && prog.themes.len() == 0 { return Ok(0) }
+    let th = program_theme(prog.themes)?
+    for c in prog.components {
+        if c.style_line == 0 { continue }
+        let rs = rules(c.style, c.style_line, th)?
+        var ruled: {str: int} = {}
+        for r in rs {
+            for k in r.classes {
+                if !ruled.has(k) { ruled[k] = r.line }
+            }
+        }
+        let u = Used { words: [], lines: [], dynamic: [] }
+        markup_classes(c.view, u)
+        var seen: {str: bool} = {}
+        for i in 0..u.words.len() {
+            let w = u.words[i]
+            seen[w] = true  # a class with no rule here stays as it is: a Tailwind utility or a global class
+        }
+        if u.dynamic.len() == 0 {
+            for k in ruled.keys() {
+                if !seen.has(k) {
+                    return Err(fail("no markup in " + c.name + " uses class " + source.py_repr(k) + ", which this rule styles", ruled[k]))
+                }
+            }
+        }
+    }
+    return Ok(0)
+}
+
+fn minify_sel(sel: str, m: {str: str}) -> str {
+    var out = ""
+    let cs = sel.chars()
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == "." && i + 1 < cs.len() && (is_alpha(cs[i + 1]) || cs[i + 1] == "_" || cs[i + 1] == "-") {
+            var j = i + 1
+            while j < cs.len() && is_ident(cs[j]) { j += 1 }
+            let name = sel.slice(i + 1, j)
+            if m.has(name) { out = out + "." + m[name] } else { out = out + "." + name }
+            i = j
+            continue
+        }
+        out = out + c
+        i += 1
+    }
+    for op in [">", "+", "~", ","] {
+        out = out.replace(" " + op + " ", op).replace(" " + op, op).replace(op + " ", op)
+    }
+    return out
+}
+
+fn decls_css(ds: [Decl]) -> str {
+    # The last declaration of a property wins, as in CSS; earlier ones are left out.
+    var parts: [str] = []
+    for i in 0..ds.len() {
+        var later = false
+        for j in i + 1..ds.len() {
+            if ds[j].prop == ds[i].prop { later = true }
+        }
+        if !later { parts.push(ds[i].prop + ":" + ds[i].value) }
+    }
+    return strings.join(parts, ";")
+}
+
+# A color's sRGB channels (0 to 255), for #hex and rgb(); [] for anything else.
+fn channels(v: str) -> [float] {
+    let t = v.trim()
+    if is_hex_color(t) {
+        var h = t.slice(1, t.len()).lower()
+        if h.len() == 3 || h.len() == 4 {
+            var x = ""
+            for c in h.chars() { x = x + c + c }
+            h = x
+        }
+        var out: [float] = []
+        for k in 0..3 { out.push(float(hexval(h.slice(2 * k, 2 * k + 2)))) }
+        return out
+    }
+    if (t.starts_with("rgb(") || t.starts_with("rgba(")) && t.ends_with(")") {
+        let inner = t.slice(index(t, "(") + 1, t.len() - 1).replace(",", " ").replace("/", " ")
+        var out: [float] = []
+        for w in inner.split(" ") {
+            if w != "" && out.len() < 3 {
+                if w.ends_with("%") {
+                    out.push(to_float(w.slice(0, w.len() - 1)) * 2.55)
+                } else {
+                    out.push(to_float(w))
+                }
+            }
+        }
+        if out.len() == 3 { return out }
+    }
+    var none: [float] = []
+    return none
+}
+
+fn hexval(s: str) -> int {
+    var v = 0
+    for c in s.chars() {
+        var d = 0
+        if is_dig(c) { d = bytes(c)[0] - 48 } else { d = bytes(c)[0] - 87 }
+        v = v * 16 + d
+    }
+    return v
+}
+
+fn luminance(rgb: [float]) -> float {
+    var l: [float] = []
+    for c in rgb {
+        let s = c / 255.0
+        if s <= 0.04045 { l.push(s / 12.92) } else { l.push(pow((s + 0.055) / 1.055, 2.4)) }
+    }
+    return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+}
+
+fn contrast(a: [float], b: [float]) -> float {
+    let x = luminance(a) + 0.05
+    let y = luminance(b) + 0.05
+    if x > y { return x / y }
+    return y / x
+}
+
+fn one_token(th: Theme, ds: [Decl], props: [str]) -> str {
+    var found = ""
+    for d in ds {
+        for p in props {
+            if d.prop == p && !d.raw && d.value.starts_with("var(--") && d.value.ends_with(")") {
+                let v = d.value.slice(6, d.value.len() - 1)
+                for t in th.tokens {
+                    if var_name(t.name) == "--" + v && t.kind == "color" { found = t.name }
+                }
+            }
+        }
+    }
+    return found
+}
+
+fn large_text(th: Theme, ds: [Decl]) -> bool {
+    for d in ds {
+        if (d.prop == "font" || d.prop == "font-size") && d.value.starts_with("var(--") {
+            for t in th.tokens {
+                if "var(" + var_name(t.name) + ")" == d.value {
+                    var size = 0.0
+                    var bold = false
+                    for w in t.light.split(" ") {
+                        if w == "700" || w == "800" || w == "900" || w == "bold" { bold = true }
+                        let n = lead_number(w)
+                        if n != "" && w.slice(n.len(), w.len()).starts_with("px") { size = to_float(n) }
+                    }
+                    if size >= 24.0 || (bold && size >= 18.66) { return true }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn check_contrast(th: Theme, comp: str, sel: str, ds: [Decl], notes: [str]) {
+    let fg = one_token(th, ds, ["color"])
+    let bg = one_token(th, ds, ["background", "background-color"])
+    if fg == "" || bg == "" { return }
+    let need = pick_f(large_text(th, ds), 3.0, 4.5)
+    let f = th.tokens[th.by_name[fg]]
+    let b = th.tokens[th.by_name[bg]]
+    for mode in ["light", "dark"] {
+        var fv = f.light
+        var bv = b.light
+        if mode == "dark" {
+            if f.dark == "" && b.dark == "" { continue }
+            if f.dark != "" { fv = f.dark }
+            if b.dark != "" { bv = b.dark }
+        }
+        let a = channels(fv)
+        let c = channels(bv)
+        if a.len() == 3 && c.len() == 3 {
+            let r = contrast(a, c)
+            if r < need {
+                notes.push("contrast: " + comp + " " + sel + ": " + fg + " on " + bg + " is " + num_text(round2(r)) +
+                           ":1 in " + mode + " mode, below " + num_text(need) + ":1 (WCAG AA)")
+            }
+        }
+    }
+}
+
+fn round2(v: float) -> float { return float(int(v * 100.0 + 0.5)) / 100.0 }
+
+fn pick_f(c: bool, a: float, b: float) -> float {
+    if c { return a }
+    return b
+}
+
+fn uses_motion(th: Theme, ds: [Decl]) -> bool {
+    for d in ds {
+        if d.prop.starts_with("transition") || d.prop.starts_with("animation") { return true }
+        for t in th.tokens {
+            if t.kind == "time" && d.value.contains("var(" + var_name(t.name) + ")") { return true }
+        }
+    }
+    return false
+}
+
+# A component's style block, for sheet().
+pub struct Styled { module: str, name: str, text: str, line: int }
+
+# The stylesheet of a page: the theme's tokens, then the rules of each component, in the order given.
+pub fn sheet(themes: [ast.Theme], comps: [Styled]) -> Result<Sheet, source.Diag> {
+    let th = program_theme(themes)?
+    var notes: [str] = []
+    var body: [str] = []
+    var motion = false
+    var steps: [str] = []
+    for c in comps {
+        let rs = rules(c.text, c.line, th)?
+        let m = class_map(c.module, c.name, c.text, c.line, th)?
+        for r in rs {
+            let sel = minify_sel(r.sel, m)
+            if r.decls.len() > 0 { body.push(sel + "{" + decls_css(r.decls) + "}") }
+            for a in r.ats {
+                if a.decls.len() > 0 { body.push(a.cond + "{" + sel + "{" + decls_css(a.decls) + "}}") }
+                if uses_motion(th, a.decls) { motion = true }
+                note_raw(c.name, a.decls, notes)
+                scale_steps(th, a.decls, steps)
+            }
+            if uses_motion(th, r.decls) { motion = true }
+            note_raw(c.name, r.decls, notes)
+            scale_steps(th, r.decls, steps)
+            check_contrast(th, c.name, r.sel, r.decls, notes)
+        }
+    }
+    var root: [str] = []
+    var dark: [str] = []
+    for t in th.tokens {
+        if t.kind == "query" || t.kind == "scale" { continue }
+        root.push(var_name(t.name) + ":" + t.light)
+        if t.dark != "" { dark.push(var_name(t.name) + ":" + t.dark) }
+    }
+    for s in sorted_steps(steps) { root.push(var_name(th.scale + "." + s) + ":" + step_value(th, s)) }
+    var out: [str] = []
+    if dark.len() > 0 { root.push("color-scheme:light") }
+    if root.len() > 0 { out.push(":root{" + strings.join(root, ";") + "}") }
+    if dark.len() > 0 {
+        let d = strings.join(dark, ";") + ";color-scheme:dark"
+        out.push("@media (prefers-color-scheme:dark){:root:not([data-theme=light]){" + d + "}}")
+        out.push(":root[data-theme=dark]{" + d + "}")
+    }
+    for b in body { out.push(b) }
+    if motion {
+        out.push("@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;" +
+                 "animation-iteration-count:1!important;transition-duration:.01ms!important;" +
+                 "scroll-behavior:auto!important}}")
+    }
+    return Ok(Sheet { css: strings.join(out, "\n") + "\n", notes: notes })
+}
+
+fn note_raw(comp: str, ds: [Decl], notes: [str]) {
+    for d in ds {
+        if d.raw { notes.push("raw: " + comp + " line " + str(d.line) + ": " + d.prop + ": " + d.value) }
+    }
+}
+
+fn scale_steps(th: Theme, ds: [Decl], steps: [str]) {
+    if th.scale == "" { return }
+    let key = "var(" + var_name(th.scale) + "-"
+    for d in ds {
+        var rest = d.value
+        while rest.contains(key) {
+            let i = index(rest, key) + key.len()
+            var j = i
+            let cs = rest.chars()
+            while j < cs.len() && (is_dig(cs[j]) || cs[j] == "-") { j += 1 }
+            let s = rest.slice(i, j).replace("-", ".")
+            var have = false
+            for x in steps {
+                if x == s { have = true }
+            }
+            if !have { steps.push(s) }
+            rest = rest.slice(j, rest.len())
+        }
+    }
+}
+
+fn sorted_steps(xs: [str]) -> [str] {
+    var out: [str] = []
+    for x in xs { out.push(x) }
+    for i in 1..out.len() {
+        var j = i
+        while j > 0 && to_float(out[j]) < to_float(out[j - 1]) {
+            let t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+        }
+    }
+    return out
+}

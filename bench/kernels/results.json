@@ -1,0 +1,24 @@
+{
+ "machine": "x86_64, 4 threads, Linux",
+ "numpy": "2.5.3",
+ "rows": [
+  {
+   "program": "mlp_train 32x4->16->3, 200 steps",
+   "nlz_interpreter_s": 0.015380452999977479,
+   "numpy_s": 0.0028736790000039036,
+   "native_c_s": 0.0006608300000152667
+  },
+  {
+   "program": "mlp_train 256x64->128->10, 50 steps",
+   "nlz_interpreter_s": 0.011258542999996735,
+   "numpy_s": 0.0072656290000168156,
+   "native_c_s": 0.009683381999991525
+  },
+  {
+   "program": "matmul 512x512x512",
+   "nlz_interpreter_s": 0.0004939540000066245,
+   "numpy_s": 0.00047688700001913276,
+   "native_c_s": 0.0005398329999763973
+  }
+ ]
+}

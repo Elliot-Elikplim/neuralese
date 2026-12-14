@@ -1,0 +1,149 @@
+# Output checked with a tolerance on its numbers (the "out-close" section): the text between the numbers must be the
+# same, and each number must be within atol + rtol * |expected| of the expected one, which is what
+# numpy.testing.assert_allclose checks. nan matches nan, and inf matches inf of the same sign.
+
+import std.json
+import std.strings
+
+struct Token { number: bool, text: str, line: int }
+
+fn digit(s: str, i: int) -> bool { return i < s.len() && strings.is_digit(s.slice(i, i + 1)) }
+
+fn word_char(s: str, i: int) -> bool {
+    if i < 0 || i >= s.len() { return false }
+    let c = s.slice(i, i + 1)
+    return strings.is_digit(c) || c == "_" || c.lower() != c.upper()
+}
+
+fn at(s: str, i: int, w: str) -> bool { return i + w.len() <= s.len() && s.slice(i, i + w.len()) == w }
+
+# The length of the number that starts at i, or 0 when none does. A number is an optional minus sign, then digits with
+# an optional fraction and exponent, or inf, or nan; it does not start inside a word, so the 32 of f32 is text.
+fn number_at(s: str, i: int) -> int {
+    if word_char(s, i - 1) { return 0 }
+    var j = i
+    if at(s, j, "-") { j = j + 1 }
+    if at(s, j, "inf") || at(s, j, "nan") {
+        if word_char(s, j + 3) { return 0 }
+        return j + 3 - i
+    }
+    if !digit(s, j) { return 0 }
+    while digit(s, j) { j = j + 1 }
+    if at(s, j, ".") && digit(s, j + 1) {
+        j = j + 1
+        while digit(s, j) { j = j + 1 }
+    }
+    if at(s, j, "e") || at(s, j, "E") {
+        var k = j + 1
+        if at(s, k, "-") || at(s, k, "+") { k = k + 1 }
+        if digit(s, k) {
+            while digit(s, k) { k = k + 1 }
+            j = k
+        }
+    }
+    if word_char(s, j) { return 0 }
+    return j - i
+}
+
+fn tokens(s: str) -> [Token] {
+    var out: [Token] = []
+    var line = 1
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        let n = number_at(s, i)
+        if n > 0 {
+            if i > start { out.push(Token { number: false, text: s.slice(start, i), line: line }) }
+            out.push(Token { number: true, text: s.slice(i, i + n), line: line })
+            i = i + n
+            start = i
+        } else {
+            if s.slice(i, i + 1) == "\n" {
+                out.push(Token { number: false, text: s.slice(start, i + 1), line: line })
+                line = line + 1
+                start = i + 1
+            }
+            i = i + 1
+        }
+    }
+    if start < s.len() { out.push(Token { number: false, text: s.slice(start, s.len()), line: line }) }
+    return out
+}
+
+fn value(t: str) -> float {
+    var text = t
+    if text == "inf" { return 1.0 / 0.0 }
+    if text == "-inf" { return -1.0 / 0.0 }
+    if text == "nan" || text == "-nan" { return 0.0 / 0.0 }
+    match json.parse(text) {
+        Ok(j) => match j.as_float() {
+            Some(f) => return f
+            None => return 0.0 / 0.0
+        }
+        Err(_) => return 0.0 / 0.0
+    }
+}
+
+# A tolerance as a section header writes it, such as 2e-6 or 0.
+pub fn tolerance(t: str) -> Option<float> {
+    if number_at(t, 0) != t.len() || t.starts_with("-") || t == "nan" || t == "inf" { return None }
+    return Some(value(t))
+}
+
+fn absf(x: float) -> float {
+    if x < 0.0 { return -x }
+    return x
+}
+
+fn close_enough(want: str, got: str, rtol: float, atol: float) -> bool {
+    let w = value(want)
+    let g = value(got)
+    if w != w { return g != g }
+    if g != g { return false }
+    if w == g { return true }
+    let inf = 1.0 / 0.0
+    if absf(w) == inf || absf(g) == inf { return false }
+    return absf(g - w) <= atol + rtol * absf(w)
+}
+
+fn line_of(s: str, n: int) -> str {
+    let lines = s.split("\n")
+    if n - 1 < lines.len() { return lines[n - 1] }
+    return ""
+}
+
+# What differs, or "" when got matches want within the tolerance.
+pub fn mismatch(want: str, got: str, rtol: float, atol: float) -> str {
+    let a = tokens(want)
+    let b = tokens(got)
+    var i = 0
+    var count = 0
+    var first = ""
+    while i < a.len() && i < b.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.number != y.number || (!x.number && x.text != y.text) {
+            return ("the output differs in its text at line " + str(y.line) + "\n  expected: " + line_of(want, x.line)
+                + "\n  got:      " + line_of(got, y.line))
+        }
+        if x.number && !close_enough(x.text, y.text, rtol, atol) {
+            count = count + 1
+            if first == "" {
+                first = ("line " + str(y.line) + ": expected " + x.text + ", got " + y.text + " (allowed: " + str(atol)
+                    + " + " + str(rtol) + " * |expected|)")
+            }
+        }
+        i = i + 1
+    }
+    if a.len() != b.len() {
+        var line = 1
+        if i < b.len() { line = b[i].line } else if i < a.len() { line = a[i].line }
+        var more = "less"
+        if b.len() > a.len() { more = "more" }
+        return ("the output has " + more + " than expected from line " + str(line) + "\n  expected: "
+            + line_of(want, line) + "\n  got:      " + line_of(got, line))
+    }
+    if count == 1 { return "a number out of tolerance at " + first }
+    if count > 1 { return str(count) + " numbers out of tolerance; the first at " + first }
+    return ""
+}

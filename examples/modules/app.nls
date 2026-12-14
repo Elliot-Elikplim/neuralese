@@ -1,0 +1,19 @@
+import shapes.geometry
+import std.strings
+import std.lists as L
+
+fn sq(n: int) -> int { return n * n }
+
+fn main() {
+    let p = geometry.Point { x: 3.0, y: 4.0 }
+    print(p, p.dist(geometry.Point.origin()))
+    let shapes = [geometry.unit_circle(), geometry.Shape.Rect(geometry.Point.origin(), p)]
+    for s in shapes { print(s, s.area()) }
+    print(strings.join(["a", "b", "c"], "-"), strings.pad_left("7", 3, "0"), strings.reverse("héllo"))
+    print(strings.parse_int(" -42 "), strings.parse_int("4x"), strings.words("  the  quick\tfox \n"))
+    print(L.sorted([5, 3, 9, 1, 4, 1]), L.sorted(["pear", "fig", "apple"]), L.reverse([1, 2, 3]))
+    print(L.contains(["a", "b"], "b"), L.index_of([4, 5, 6], 6), L.sum([1.5, 2.5]), L.max([3, 8, 2]), L.min([1.0]))
+    print("héllo".find("llo"), "abc".find("z"), "héllo".slice(0, 3), "héllo".chars(), "hé".bytes(), ord("é"), chr(955))
+    print(sq(3))
+    print(geometry.check(5))
+}

@@ -1,0 +1,311 @@
+# String methods and map lookups of the core runtime, written in Neuralese (decisions 0018 and 0019).
+#
+# Compiled to C by `nlsc rt` into the generated part at the end of nls_core.h; `make regen` rewrites that part after
+# a change here. A function named nls_x is the C function nls_x that both compilers call for a method of str
+# (s.trim() is nls_str_trim(s)), with the same arguments: the str, then the method's arguments, then the line of the
+# call for an error. The results, and the errors with their messages, are the same as the C these replaced.
+
+extern fn nls_byte_at(s: str, i: int) -> int
+extern fn nls_find_from(s: str, sub: str, from: int) -> int
+extern fn nls_panic_at(line: int, msg: str)
+extern fn nls_bytes_text(b: bytes, a: int, c: int) -> str
+extern fn nls_bytes_add(b: bytes, s: str, a: int, c: int)
+extern fn nls_bits_wrapping_add(a: int, b: int) -> int
+extern fn nls_bits_wrapping_mul(a: int, b: int) -> int
+extern fn nls_str_hash_get(s: str) -> int
+extern fn nls_str_hash_put(s: str, h: int)
+extern fn nls_str_blank(n: int) -> str
+extern fn nls_str_put(s: str, i: int, b: int)
+extern fn nls_map_scap(m: {str: int}) -> int
+extern fn nls_map_slot_get(m: {str: int}, h: int) -> int
+extern fn nls_map_slot_set(m: {str: int}, h: int, v: int)
+extern fn nls_map_key_is(m: {str: int}, e: int, k: str) -> bool
+extern fn nls_map_key_int(m: {str: int}, e: int) -> int
+
+fn space(c: int) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+
+# s without spaces, tabs, carriage returns and newlines at either end.
+fn nls_str_trim(s: str) -> str {
+    var a = 0
+    var b = s.len()
+    while a < b && space(nls_byte_at(s, a)) { a += 1 }
+    while b > a && space(nls_byte_at(s, b - 1)) { b -= 1 }
+    return s.slice(a, b)
+}
+
+# The parts of s between the occurrences of sep, from the left; s itself when sep does not occur.
+fn nls_str_split(s: str, sep: str, line: int) -> [str] {
+    var out: [str] = []
+    if sep.len() == 0 {
+        nls_panic_at(line, "split: the separator is empty")
+        return out
+    }
+    var i = 0
+    while true {
+        let j = nls_find_from(s, sep, i)
+        if j < 0 { break }
+        out.push(s.slice(i, j))
+        i = j + sep.len()
+    }
+    out.push(s.slice(i, s.len()))
+    return out
+}
+
+# The length of the UTF-8 sequence that starts with byte c; 1 for a byte that cannot start one.
+fn nls_utf8_len(c: int) -> int {
+    if c < 128 { return 1 }
+    if (c >> 5) == 6 { return 2 }
+    if (c >> 4) == 14 { return 3 }
+    if (c >> 3) == 30 { return 4 }
+    return 1
+}
+
+# One str per character (UTF-8 sequence) of s; a sequence cut short by the end of s is one character.
+fn nls_str_chars(s: str) -> [str] {
+    var out: [str] = []
+    let n = s.len()
+    var i = 0
+    while i < n {
+        var k = nls_utf8_len(nls_byte_at(s, i))
+        if i + k > n { k = n - i }
+        out.push(s.slice(i, i + k))
+        i += k
+    }
+    return out
+}
+
+# The code point of the first character of s.
+fn nls_ord(s: str, line: int) -> int {
+    if s.len() == 0 {
+        nls_panic_at(line, "ord of an empty str")
+        return 0
+    }
+    let c0 = nls_byte_at(s, 0)
+    var n = nls_utf8_len(c0)
+    if n > s.len() { n = 1 }
+    if n == 1 { return c0 }
+    let c1 = nls_byte_at(s, 1) & 63
+    if n == 2 { return ((c0 & 31) << 6) | c1 }
+    let c2 = nls_byte_at(s, 2) & 63
+    if n == 3 { return ((c0 & 15) << 12) | (c1 << 6) | c2 }
+    return ((c0 & 7) << 18) | (c1 << 12) | (c2 << 6) | (nls_byte_at(s, 3) & 63)
+}
+
+# The escape for byte c inside quotes, or "" when c stands for itself.
+fn escape(c: int) -> str {
+    if c == 34 { return "\\\"" }
+    if c == 92 { return "\\\\" }
+    if c == 10 { return "\\n" }
+    if c == 9 { return "\\t" }
+    return ""
+}
+
+# s in double quotes, the way it appears inside a list or struct: quotes, backslashes, newlines and tabs escaped.
+fn nls_str_quote(s: str) -> str {
+    var out = "\""
+    let n = s.len()
+    var a = 0
+    for i in 0..n {
+        let c = nls_byte_at(s, i)
+        if c == 34 || c == 92 || c == 10 || c == 9 {
+            if i > a { out += s.slice(a, i) }
+            out += escape(c)
+            a = i + 1
+        }
+    }
+    out += s.slice(a, n)
+    out += "\""
+    return out
+}
+
+# The ASCII code of hex digit d (0 to 15), in lower case.
+fn hex_digit(d: int) -> int {
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+# b as b"...": printable ASCII as itself, quotes, backslashes, newlines, tabs and carriage returns escaped, and any
+# other byte as \xNN.
+fn nls_bytes_repr(b: bytes) -> str {
+    let n = b.len()
+    var out = bytes.with_capacity(n + 3)
+    out.push(98)
+    out.push(34)
+    for i in 0..n {
+        let c = b[i]
+        if c >= 32 && c < 127 && c != 34 && c != 92 {
+            out.push(c)
+        } else {
+            out.push(92)
+            if c == 34 || c == 92 {
+                out.push(c)
+            } else if c == 10 {
+                out.push(110)
+            } else if c == 9 {
+                out.push(116)
+            } else if c == 13 {
+                out.push(114)
+            } else {
+                out.push(120)
+                out.push(hex_digit(c >> 4))
+                out.push(hex_digit(c & 15))
+            }
+        }
+    }
+    out.push(34)
+    return nls_bytes_text(out, 0, out.len())
+}
+
+# s with every occurrence of old replaced by to, from the left; s itself when old does not occur.
+fn nls_str_replace(s: str, old: str, to: str, line: int) -> str {
+    if old.len() == 0 {
+        nls_panic_at(line, "replace: the text to replace is empty")
+        return s
+    }
+    var j = nls_find_from(s, old, 0)
+    if j < 0 { return s }
+    var out = bytes.with_capacity(s.len() + to.len())
+    var i = 0
+    while j >= 0 {
+        nls_bytes_add(out, s, i, j)
+        out.extend_str(to)
+        i = j + old.len()
+        j = nls_find_from(s, old, i)
+    }
+    nls_bytes_add(out, s, i, s.len())
+    return nls_bytes_text(out, 0, out.len())
+}
+
+# The hash of s for maps: FNV-1a over the bytes, then a mix, never 0. Strings never change, so the hash is kept in
+# the str after the first call. Arithmetic here wraps, as hashing needs.
+fn nls_str_hash(s: str) -> int {
+    let kept = nls_str_hash_get(s)
+    if kept != 0 { return kept }
+    var h = 1469598103934665603
+    for i in 0..s.len() { h = nls_bits_wrapping_mul(h ^ nls_byte_at(s, i), 1099511628211) }
+    h = h ^ (h >>> 29)
+    h = nls_bits_wrapping_mul(h, -4658895280553007687)
+    h = (h ^ (h >>> 32)) | 1
+    nls_str_hash_put(s, h)
+    return h
+}
+
+# The hash of an int key for maps (splitmix64's finaliser).
+fn nls_int_hash(k: int) -> int {
+    var z = nls_bits_wrapping_add(k, -7046029254386353131)
+    z = nls_bits_wrapping_mul(z ^ (z >>> 30), -4658895280553007687)
+    z = nls_bits_wrapping_mul(z ^ (z >>> 27), -7723592293110705685)
+    return z ^ (z >>> 31)
+}
+
+# A space strtoll skips before the number (C's isspace), and one int() allows after it.
+fn lead_space(c: int) -> bool { return c == 32 || (c >= 9 && c <= 13) }
+fn trail_space(c: int) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+
+# int(s): an optional sign and decimal digits, with spaces around them. The digits are added up below zero, so the
+# smallest int reads back too, and a number too big for an int is an error like any other.
+fn nls_str_to_int(s: str, line: int) -> int {
+    let n = s.len()
+    var i = 0
+    while lead_space(nls_byte_at(s, i)) { i += 1 }
+    let sign = nls_byte_at(s, i)
+    if sign == 45 || sign == 43 { i += 1 }
+    let start = i
+    var v = 0
+    var over = false
+    while i < n {
+        let d = nls_byte_at(s, i) - 48
+        if d < 0 || d > 9 { break }
+        if v < -922337203685477580 || (v == -922337203685477580 && d > 8) { over = true } else { v = v * 10 - d }
+        i += 1
+    }
+    let digits = i - start
+    while trail_space(nls_byte_at(s, i)) { i += 1 }
+    if digits == 0 || i != n || over || (sign != 45 && v == -9223372036854775807 - 1) {
+        var k = n
+        if k > 40 { k = 40 }
+        nls_panic_at(line, "cannot convert \"" + s.slice(0, k) + "\" to int")
+        return 0
+    }
+    if sign == 45 { return v }
+    return -v
+}
+
+# chr(c): the character with code point c, as UTF-8.
+fn nls_chr(c: int, line: int) -> str {
+    if c < 0 || c > 1114111 || (c >= 55296 && c <= 57343) {
+        nls_panic_at(line, "chr(" + str(c) + ") is not a Unicode character")
+        return ""
+    }
+    if c < 128 {
+        let r = nls_str_blank(1)
+        nls_str_put(r, 0, c)
+        return r
+    }
+    if c < 2048 {
+        let r = nls_str_blank(2)
+        nls_str_put(r, 0, 192 | (c >> 6))
+        nls_str_put(r, 1, 128 | (c & 63))
+        return r
+    }
+    if c < 65536 {
+        let r = nls_str_blank(3)
+        nls_str_put(r, 0, 224 | (c >> 12))
+        nls_str_put(r, 1, 128 | ((c >> 6) & 63))
+        nls_str_put(r, 2, 128 | (c & 63))
+        return r
+    }
+    let r = nls_str_blank(4)
+    nls_str_put(r, 0, 240 | (c >> 18))
+    nls_str_put(r, 1, 128 | ((c >> 12) & 63))
+    nls_str_put(r, 2, 128 | ((c >> 6) & 63))
+    nls_str_put(r, 3, 128 | (c & 63))
+    return r
+}
+
+# Maps (the C in nls_core.h holds the layout). A map has scap slots, a power of two: 0 is empty, -1 a removed
+# entry, anything else (23 bits of the key's hash << 40) | (entry + 1). These take a map of any key and value type;
+# {str: int} only names the C type they all share.
+
+# The 23 hash bits a slot keeps, in place.
+fn slot_tag(hv: int) -> int { return ((hv >>> 40) & 8388607) << 40 }
+
+# The slot holding str key k, or -1.
+fn nls_map_slot_str(m: {str: int}, k: str) -> int {
+    let mask = nls_map_scap(m) - 1
+    if mask < 0 { return -1 }
+    let hv = nls_str_hash(k)
+    let tag = slot_tag(hv)
+    var h = hv & mask
+    while true {
+        let v = nls_map_slot_get(m, h)
+        if v == 0 { return -1 }
+        if v > 0 && (v & -1099511627776) == tag && nls_map_key_is(m, (v & 1099511627775) - 1, k) { return h }
+        h = (h + 1) & mask
+    }
+    return -1
+}
+
+# The slot holding int key k, or -1.
+fn nls_map_slot_int(m: {str: int}, k: int) -> int {
+    let mask = nls_map_scap(m) - 1
+    if mask < 0 { return -1 }
+    let hv = nls_int_hash(k)
+    let tag = slot_tag(hv)
+    var h = hv & mask
+    while true {
+        let v = nls_map_slot_get(m, h)
+        if v == 0 { return -1 }
+        if v > 0 && (v & -1099511627776) == tag && nls_map_key_int(m, (v & 1099511627775) - 1) == k { return h }
+        h = (h + 1) & mask
+    }
+    return -1
+}
+
+# Put entry e, whose key hashes to hv, in the first free slot from its home.
+fn nls_map_place_at(m: {str: int}, hv: int, e: int) {
+    let mask = nls_map_scap(m) - 1
+    var h = hv & mask
+    while nls_map_slot_get(m, h) > 0 { h = (h + 1) & mask }
+    nls_map_slot_set(m, h, slot_tag(hv) | (e + 1))
+}

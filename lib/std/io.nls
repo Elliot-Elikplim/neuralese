@@ -1,0 +1,164 @@
+# std.io: buffered files and the standard streams.
+#   import std.io
+#   let f = io.open("data.txt")?
+#   var line = f.read_line()?
+#   while line.is_some() { ... line = f.read_line()? }
+#   let out = io.create("out.bin")?
+#   out.write(b"\x00\x01")?
+#   out.close()?
+#
+# Reads and writes go through a 64 KiB buffer, so many small writes cost one system call per 64 KiB. Files open for
+# writing are flushed when the program ends (returning from main, exit() or a panic); close() flushes earlier and
+# reports a write error that would otherwise be lost. A File is a small handle: copies refer to the same open file,
+# and using one after close() is an error ("file is closed"), never another file. stdout() and stderr() write through
+# the same buffers as print(), so their output keeps its order. stdin() has its own buffer: read standard input with
+# either std.io or input(), not both.
+
+extern fn nls_sys_error() -> str
+extern fn nls_file_open(path: str, mode: int) -> int
+extern fn nls_file_write(h: int, data: bytes) -> int
+extern fn nls_file_write_str(h: int, data: str) -> int
+extern fn nls_file_flush(h: int) -> int
+extern fn nls_file_read(h: int, n: int) -> bytes
+extern fn nls_file_read_full(h: int, n: int) -> bytes
+extern fn nls_file_read_all(h: int) -> bytes
+extern fn nls_file_read_line(h: int) -> str
+extern fn nls_file_state() -> int
+extern fn nls_file_seek(h: int, pos: int, whence: int) -> int
+extern fn nls_file_close(h: int) -> int
+
+pub struct File {
+    h: int
+}
+
+fn done(n: int) -> Result<int, str> {
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(n)
+}
+
+fn got(b: bytes) -> Result<bytes, str> {
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(b)
+}
+
+fn opened(mode: int, path: str) -> Result<File, str> {
+    let h = nls_file_open(path, mode)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(File { h: h })
+}
+
+# Open a file for reading.
+pub fn open(path: str) -> Result<File, str> { return opened(0, path) }
+
+# Open a file for writing, creating it or emptying it.
+pub fn create(path: str) -> Result<File, str> { return opened(1, path) }
+
+# Open a file for writing at its end, creating it if needed.
+pub fn append(path: str) -> Result<File, str> { return opened(2, path) }
+
+pub fn stdin() -> File { return File { h: 0 } }
+pub fn stdout() -> File { return File { h: 1 } }
+pub fn stderr() -> File { return File { h: 2 } }
+
+# Copy everything left in one file to another; the number of bytes copied.
+pub fn copy(src: File, dst: File) -> Result<int, str> {
+    var total = 0
+    var chunk = src.read(65536)?
+    while len(chunk) > 0 {
+        let _ = dst.write(chunk)?
+        total += len(chunk)
+        chunk = src.read(65536)?
+    }
+    return Ok(total)
+}
+
+impl File {
+    # Up to n bytes. Fewer than n does not mean the end of the file; an empty result does.
+    pub fn read(self, n: int) -> Result<bytes, str> { return got(nls_file_read(self.h, n)) }
+
+    # Exactly n bytes; an error if the file ends first.
+    pub fn read_exact(self, n: int) -> Result<bytes, str> {
+        let b = got(nls_file_read_full(self.h, n))?
+        if len(b) < n { return Err("the file ended after " + str(len(b)) + " of " + str(n) + " bytes") }
+        return Ok(b)
+    }
+
+    # Everything left in the file.
+    pub fn read_all(self) -> Result<bytes, str> { return got(nls_file_read_all(self.h)) }
+
+    # Everything left in the file as text; an error unless it is valid UTF-8.
+    pub fn read_str(self) -> Result<str, str> {
+        let b = self.read_all()?
+        match b.to_str() {
+            Some(s) => { return Ok(s) }
+            None => { return Err("the file is not valid UTF-8") }
+        }
+    }
+
+    # The next line without its "\n" or "\r\n", or None at the end of the file. A last line with no "\n" is still a
+    # line. Lines are returned as read, without a UTF-8 check (like fs.read).
+    pub fn read_line(self) -> Result<Option<str>, str> {
+        let s = nls_file_read_line(self.h)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        if nls_file_state() == 2 { return Ok(None) }
+        return Ok(Some(s))
+    }
+
+    # Every line left in the file, as read_line gives them.
+    pub fn lines(self) -> Result<[str], str> {
+        var out: [str] = []
+        var line = nls_file_read_line(self.h)
+        while nls_file_state() == 0 {
+            out.push(line)
+            line = nls_file_read_line(self.h)
+        }
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(out)
+    }
+
+    # Call f with each line left in the file, without keeping them all.
+    pub fn each_line(self, f: fn(str)) -> Result<int, str> {
+        var n = 0
+        var line = nls_file_read_line(self.h)
+        while nls_file_state() == 0 {
+            f(line)
+            n += 1
+            line = nls_file_read_line(self.h)
+        }
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(n)
+    }
+
+    # Write the bytes; the number written.
+    pub fn write(self, data: bytes) -> Result<int, str> { return done(nls_file_write(self.h, data)) }
+
+    # Write the text as UTF-8; the number of bytes written.
+    pub fn write_str(self, s: str) -> Result<int, str> { return done(nls_file_write_str(self.h, s)) }
+
+    # Write the text and a "\n".
+    pub fn write_line(self, s: str) -> Result<int, str> {
+        let n = done(nls_file_write_str(self.h, s))?
+        return done(n + nls_file_write_str(self.h, "\n"))
+    }
+
+    # Send what waits in the buffer to the operating system.
+    pub fn flush(self) -> Result<int, str> { return done(nls_file_flush(self.h)) }
+
+    # Move to byte pos from the start; the new position. A writer is flushed first.
+    pub fn seek(self, pos: int) -> Result<int, str> { return done(nls_file_seek(self.h, pos, 0)) }
+
+    # Move by delta bytes from the current position; seek_by(0) is the current position.
+    pub fn seek_by(self, delta: int) -> Result<int, str> { return done(nls_file_seek(self.h, delta, 1)) }
+
+    # Move to delta bytes from the end (0 is the end).
+    pub fn seek_end(self, delta: int) -> Result<int, str> { return done(nls_file_seek(self.h, delta, 2)) }
+
+    # Flush and close. The standard streams are flushed and stay open.
+    pub fn close(self) -> Result<int, str> { return done(nls_file_close(self.h)) }
+}

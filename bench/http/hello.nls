@@ -1,0 +1,21 @@
+# The Neuralese side of bench/http: GET /hello answers "hello\n". Arguments: port, mode (tasks or loop), workers.
+import std.http
+import std.os
+import std.strings
+
+fn route(req: http.Request) -> http.Response {
+    if req.path == "/hello" { return http.text(200, "hello\n") }
+    return http.not_found()
+}
+
+fn main() {
+    let args = os.args()
+    let port = strings.parse_int(args[1]).unwrap()
+    var r: Result<int, str> = Ok(0)
+    if args[2] == "loop" { r = http.serve_loop(port, fn(req) => route(req)) }
+    else { r = http.serve_workers(port, strings.parse_int(args[3]).unwrap(), fn(req) => route(req)) }
+    match r {
+        Ok(_) => print("done")
+        Err(e) => print("error:", e)
+    }
+}

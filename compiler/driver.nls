@@ -1,0 +1,150 @@
+# nlsc build and nlsc run: C from the compiler, then the system C compiler, the way `neuralese build` and
+# `neuralese run` do it in src/neuralese/compiler/__init__.py. The cache is shared with the Python compiler: the
+# same C and flags give the same key, so a program built by either is found by both.
+
+import std.os
+import std.fs
+import std.io
+import std.crypto
+
+# The program's C flags (RELEASE in __init__.py), with -pthread when the runtime starts threads.
+pub fn flags(c: str) -> [str] {
+    var fl: [str] = ["-O2", "-std=c11", "-w"]
+    let threads = c.starts_with("#define NLS_THREADS") || c.contains("#define NLS_DATA_RUNTIME")
+    let tensors = c.contains("\n#define NLS_TENSOR_RUNTIME 1\n")  # tensors keep worker threads
+    if threads || tensors { fl.push("-pthread") }
+    return fl
+}
+
+# -ldl for a program that opens the GPU driver (nls_gpu.h), a std.dist plugin (nls_dist.h) or a kernel program
+# (nls_kernels.h, which comes with nls_dist.h); newer C libraries have dlopen built in, older ones need it.
+pub fn gpu_libs(c: str) -> str {
+    if c.contains("\n#define NLS_GPU_RUNTIME 1\n") || c.contains("\n#define NLS_DIST_RUNTIME 1\n") { return " -ldl" }
+    return ""
+}
+
+pub fn cache_dir() -> str {
+    match os.env("NEURALESE_CACHE") {
+        Some(d) => return d
+        None => {}
+    }
+    var tmp = "/tmp"  # as Python's tempfile.gettempdir()
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        match os.env(name) {
+            Some(d) => {
+                if d != "" && fs.is_dir(d) { return fs.join(d, "neuralese-cache") }
+            }
+            None => {}
+        }
+    }
+    return fs.join(tmp, "neuralese-cache")
+}
+
+# The cache key: the first 16 hex digits of sha256(C + flags joined by spaces).
+pub fn key(c: str, fl: [str]) -> str {
+    var text = c
+    for i in 0..fl.len() {
+        if i > 0 { text = text + " " }
+        text = text + fl[i]
+    }
+    return crypto.sha256(bytes(text)).hex().slice(0, 16)
+}
+
+pub fn quote(s: str) -> str {
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+# FILE without its extension, as os.path.splitext.
+pub fn stem(path: str) -> str {
+    var slash = -1
+    var dot = -1
+    for i in 0..path.len() {
+        let ch = path.slice(i, i + 1)
+        if ch == "/" { slash = i }
+        if ch == "." { dot = i }
+    }
+    if dot <= slash + 1 { return path }
+    var lead = true  # a name made only of dots before the last one has no extension (".bashrc")
+    for i in slash + 1..dot {
+        if path.slice(i, i + 1) != "." { lead = false }
+    }
+    if lead { return path }
+    return path.slice(0, dot)
+}
+
+# Compile C to an executable; returns its path. With out = "" it goes in the cache, and a cached one is reused.
+pub fn build(c: str, out: str) -> Result<str, str> { return build_with(c, out, []) }
+
+# build with the C files of a project's packages compiled in too (the c_sources of their manifests). They join the
+# cache key as in __init__.py: each path, a zero byte and the file's text, after the C and the flags.
+pub fn build_with(c: str, out: str, c_sources: [str]) -> Result<str, str> {
+    let fl = flags(c)
+    var k = key(c, fl)
+    if c_sources.len() > 0 {
+        var text = c
+        for i in 0..fl.len() {
+            if i > 0 { text = text + " " }
+            text = text + fl[i]
+        }
+        for f in c_sources {
+            match fs.read(f) {
+                Ok(t) => { text = text + f + "\0" + t }
+                Err(e) => return Err("cannot read C source " + f + ": " + e)
+            }
+        }
+        k = crypto.sha256(bytes(text)).hex().slice(0, 16)
+    }
+    let dir = cache_dir()
+    if !fs.is_dir(dir) {
+        let r = os.run("mkdir -p " + quote(dir))?
+        if r.code != 0 { return Err("cannot make the cache folder " + dir) }
+    }
+    var exe = out
+    if exe == "" {
+        exe = fs.join(dir, "prog_" + k)
+        if fs.exists(exe) {
+            # Mark the hit, so a cache kept between runs (CI) can drop what no run uses any more.
+            match fs.touch(exe) {
+                Ok(_) => {}
+                Err(_) => {}
+            }
+            return Ok(exe)
+        }
+    }
+    # Several processes can build the same program at once: each writes and compiles under its own temporary
+    # names, and a rename puts finished files in place whole.
+    let tmp = "." + str(os.pid()) + ".tmp"
+    let cfile = fs.join(dir, "prog_" + k + ".c")
+    let _ = fs.write(cfile + tmp, c)?
+    let _ = fs.rename(cfile + tmp, cfile)?
+    var cmd = "cc"
+    for f in fl { cmd = cmd + " " + f }
+    cmd = cmd + " " + quote(cfile)
+    for f in c_sources { cmd = cmd + " " + quote(f) }
+    cmd = cmd + " -o " + quote(exe + tmp) + " -lm" + gpu_libs(c) + " 2>&1"
+    let r = os.run(cmd)?
+    if r.code != 0 {
+        var msg = r.out
+        if msg.len() > 4000 { msg = msg.slice(0, 4000) }
+        if c_sources.len() > 0 { return Err("C compiler failed:\n" + msg) }
+        return Err("C compiler failed (a compiler bug, please report):\n" + msg)
+    }
+    let _ = fs.rename(exe + tmp, exe)?
+    return Ok(exe)
+}
+
+# Run an executable with arguments on this process's standard input, output and error, so what it prints appears
+# as it prints it; returns its exit code.
+pub fn run(exe: str, args: [str]) -> Result<int, str> {
+    var cmd = quote(exe)
+    for a in args { cmd = cmd + " " + quote(a) }
+    return os.call(cmd)
+}
+
+pub fn fail(msg: str) -> int {
+    match io.stderr().write_line(msg) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    return 1
+}

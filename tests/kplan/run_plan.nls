@@ -1,0 +1,40 @@
+# Run a plan (`neuralese plan`) with std.kplan for the tests: run_plan PLAN DEVICE OUT_DIR [name=file.npy ...].
+# Writes OUT_DIR/<output>.npy, or prints "error: ..." and stops with 1. DEVICE "gpu" is the rank's own GPU. In the
+# folder and the file names, {rank} stands for the rank, so every rank of a run can read and write its own.
+
+import std.dist
+import std.fs
+import std.kplan
+import std.npy
+import std.os
+
+fn go() -> Result<int, str> {
+    let a = os.args()
+    if a.len() < 4 { return Err("usage: run_plan PLAN DEVICE OUT_DIR [name=file.npy ...]") }
+    let g = dist.init()?
+    let r = str(g.rank())
+    var dev = a[2]
+    if dev == "gpu" { dev = g.gpu() }
+    var p = kplan.load(fs.read(a[1])?, dev, g)?
+    var ins: {str: Tensor<f32>} = {}
+    for k in 4..a.len() {
+        let at = a[k].find("=").unwrap_or(-1)
+        if at < 0 { return Err("an input is name=file.npy, not " + a[k]) }
+        ins[a[k].slice(0, at)] = npy.read_f32(a[k].slice(at + 1, a[k].len()).replace("{rank}", r))?
+    }
+    let outs = p.run(ins)?
+    let dir = a[3].replace("{rank}", r)
+    if !fs.is_dir(dir) { let _ = fs.mkdir(dir)? }
+    for o in p.outputs { let _ = npy.write_f32(fs.join(dir, o.name + ".npy"), outs[o.name])? }
+    return Ok(0)
+}
+
+fn main() -> int {
+    match go() {
+        Ok(_) => return 0
+        Err(e) => {
+            print("error: " + e)
+            return 1
+        }
+    }
+}

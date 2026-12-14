@@ -1,0 +1,284 @@
+# Moved from tests/compiler/test_web_extern.py. Format: tests/runner/README.md.
+# extern component (decision 0020): React components from npm or the project's own .tsx files, such as shadcn/ui's.
+=== test_module_imports_the_component
+--- file tsconfig.json
+{"compilerOptions": {"jsx": "react-jsx", "paths": {"@/*": ["./*"]}}}
+--- file lib/utils.ts
+import { clsx, type ClassValue } from "clsx"
+import { twMerge } from "tailwind-merge"
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs))
+}
+--- file components/ui/button.tsx
+import * as React from "react"
+import { Slot } from "@radix-ui/react-slot"
+import { cva, type VariantProps } from "class-variance-authority"
+
+import { cn } from "@/lib/utils"
+
+const buttonVariants = cva("inline-flex items-center rounded-md text-sm font-medium disabled:opacity-50", {
+  variants: {
+    variant: { default: "bg-primary text-primary-foreground", outline: "border bg-background" },
+    size: { default: "h-9 px-4 py-2", lg: "h-10 px-6" },
+  },
+  defaultVariants: { variant: "default", size: "default" },
+})
+
+function Button({ className, variant, size, asChild = false, ...props }:
+  React.ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
+  const Comp = asChild ? Slot : "button"
+  return <Comp data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...props} />
+}
+
+export { Button, buttonVariants }
+--- file components/toggle.tsx
+import * as React from "react"
+
+export function Toggle({ label, onPressedChange }: { label: string, onPressedChange?: (p: boolean) => void }) {
+  const [on, setOn] = React.useState(false)
+  return <button id="t" onClick={() => { setOn(!on); onPressedChange?.(!on) }}>{label}</button>
+}
+--- file app.css
+@import "tailwindcss";
+@theme { --color-primary: #18181b; }
+--- src web
+extern component Button(variant: str, size: str, disabled: bool, as_child: bool, children: View) from "@/components/ui/button"
+extern component Toggle(label: str, on_pressed_change: fn(bool)) from "./components/toggle"
+
+component App() {
+    state n = 0
+    state pressed = false
+    view {
+        <main class="flex gap-4">
+            <Button variant="outline" size="lg" on:click={fn() { n += 1 }}>Clicked {n}</Button>
+            <Button class="w-40" disabled={n > 1} aria-label="second">Second</Button>
+            <Toggle label="Café" on_pressed_change={fn(p: bool) { pressed = p }} />
+            <p id="state">{n} {str(pressed)}</p>
+        </main>
+    }
+}
+--- js-has
+import { Button as C_Button } from "@/components/ui/button";
+import { Toggle as C_Toggle } from "./components/toggle";
+variant:
+onPressedChange: nls_arg_bool(
+className: "w-40"
+--- js-not
+asChild
+=== test_shadcn_button_in_the_page
+--- file tsconfig.json
+{"compilerOptions": {"jsx": "react-jsx", "paths": {"@/*": ["./*"]}}}
+--- file lib/utils.ts
+import { clsx, type ClassValue } from "clsx"
+import { twMerge } from "tailwind-merge"
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs))
+}
+--- file components/ui/button.tsx
+import * as React from "react"
+import { Slot } from "@radix-ui/react-slot"
+import { cva, type VariantProps } from "class-variance-authority"
+
+import { cn } from "@/lib/utils"
+
+const buttonVariants = cva("inline-flex items-center rounded-md text-sm font-medium disabled:opacity-50", {
+  variants: {
+    variant: { default: "bg-primary text-primary-foreground", outline: "border bg-background" },
+    size: { default: "h-9 px-4 py-2", lg: "h-10 px-6" },
+  },
+  defaultVariants: { variant: "default", size: "default" },
+})
+
+function Button({ className, variant, size, asChild = false, ...props }:
+  React.ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
+  const Comp = asChild ? Slot : "button"
+  return <Comp data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...props} />
+}
+
+export { Button, buttonVariants }
+--- file components/toggle.tsx
+import * as React from "react"
+
+export function Toggle({ label, onPressedChange }: { label: string, onPressedChange?: (p: boolean) => void }) {
+  const [on, setOn] = React.useState(false)
+  return <button id="t" onClick={() => { setOn(!on); onPressedChange?.(!on) }}>{label}</button>
+}
+--- file app.css
+@import "tailwindcss";
+@theme { --color-primary: #18181b; }
+--- src web
+extern component Button(variant: str, size: str, disabled: bool, as_child: bool, children: View) from "@/components/ui/button"
+extern component Toggle(label: str, on_pressed_change: fn(bool)) from "./components/toggle"
+
+component App() {
+    state n = 0
+    state pressed = false
+    view {
+        <main class="flex gap-4">
+            <Button variant="outline" size="lg" on:click={fn() { n += 1 }}>Clicked {n}</Button>
+            <Button class="w-40" disabled={n > 1} aria-label="second">Second</Button>
+            <Toggle label="Café" on_pressed_change={fn(p: bool) { pressed = p }} />
+            <p id="state">{n} {str(pressed)}</p>
+        </main>
+    }
+}
+--- dom
+[{"html": true}, {"click": "button"}, {"click": "button"}, {"click": "#t"}, {"html": true}]
+--- built app.*.css
+.bg-primary{background-color:var(--color-primary)}
+.w-40{
+--- out-has
+<button data-slot="button" class="inline-flex
+border bg-background h-10 px-6
+class="inline-flex items-center rounded-md text-sm font-medium disabled:opacity-50 bg-primary
+aria-label="second"
+>Café</button>
+Clicked 2</button>
+disabled=""
+<p id="state">2 true</p>
+=== test_declaration_errors[0]
+--- src error
+extern component X(n: bytes) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a prop of an extern component is str, int, float, bool
+=== test_declaration_errors[1]
+--- src error
+extern component X(n: {int: str}) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a map with str keys
+=== test_declaration_errors[2]
+--- src error
+extern component X(n: [View]) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a prop of an extern component
+=== test_declaration_errors[3]
+--- src error
+extern component X(n: int = 1) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+has no default here
+=== test_declaration_errors[4]
+--- src error
+extern component X(f: fn(int) -> int) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+returning nothing
+=== test_declaration_errors[5]
+--- src error
+extern component X(f: fn([int])) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+taking nothing or one str, int, float or bool
+=== test_declaration_errors[6]
+--- src error
+extern component X(n: int)
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+says where it comes from
+=== test_declaration_errors[7]
+--- src error
+extern component X(n: int) from 4
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+expected the module as a string
+=== test_declaration_errors[8]
+--- src error
+extern component X(n: int) from "x" as "a..b"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+expected the export as a string after as
+=== test_declaration_errors[9]
+--- src error
+extern component X(n: int) tag "Mesh"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+expected the element's name as a string after tag
+=== test_declaration_errors[10]
+--- src error
+extern component X(n: int) tag "a b"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+expected the element's name
+=== test_declaration_errors[11]
+--- src error
+extern component x(n: int) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+starts with a capital letter
+=== test_use_errors[0]
+--- src error
+extern component X(n: int) from "x"
+
+component App() {
+    view { <X size="s" /> }
+}
+--- error type
+X has no prop 'size'
+=== test_use_errors[1]
+--- src error
+extern component X(n: int) from "x"
+
+component App() {
+    view { <X n={true} /> }
+}
+--- error type
+expected an int
+=== test_use_errors[2]
+--- src error
+extern component X(n: int) from "x"
+
+component App() {
+    view { <X class={4} /> }
+}
+--- error type
+class takes a str
+=== test_use_errors[3]
+--- src error
+extern component X(n: int) from "x"
+
+component App() {
+    view { <X on:click={4} /> }
+}
+--- error type
+on:click takes fn()

@@ -1,0 +1,602 @@
+# std.crypto: cryptographic building blocks on bytes.
+#   import std.crypto
+#   let key = crypto.random_bytes(32)
+#   let digest = crypto.sha3_256(b"message")
+#
+# Each function is checked against published test vectors. They run in time that depends only on the lengths of
+# their inputs, not on the bytes, so they are safe to use on secrets.
+
+extern fn nls_crypto_random(n: int) -> bytes
+extern fn nls_crypto_sha3(data: bytes, bits: int) -> bytes
+extern fn nls_crypto_shake(data: bytes, strength: int, n: int) -> bytes
+extern fn nls_crypto_sha2(data: bytes, bits: int) -> bytes
+extern fn nls_crypto_aead(alg: int, key: bytes, nonce: bytes, aad: bytes, input: bytes, open: int) -> bytes
+extern fn nls_crypto_aes_hw() -> int
+extern fn nls_crypto_x25519(scalar: bytes, point: bytes) -> bytes
+extern fn nls_crypto_mlkem768_keygen(d: bytes, z: bytes) -> bytes
+extern fn nls_crypto_mlkem768_encaps(ek: bytes, m: bytes) -> bytes
+extern fn nls_crypto_mlkem768_decaps(dk: bytes, c: bytes) -> bytes
+extern fn nls_crypto_mlkem768_ek_ok(ek: bytes) -> int
+extern fn nls_crypto_mlkem768_dk_ok(dk: bytes) -> int
+extern fn nls_crypto_rsa_public(n: bytes, e: bytes, s: bytes) -> bytes
+extern fn nls_crypto_ecdsa_verify(bits: int, public: bytes, hash: bytes, r: bytes, s: bytes) -> int
+extern fn nls_crypto_ed25519_verify(public: bytes, message: bytes, signature: bytes) -> int
+extern fn nls_crypto_p256_public(private: bytes) -> bytes
+extern fn nls_crypto_p256_sign(private: bytes, k: bytes, digest: bytes) -> bytes
+extern fn nls_crypto_p256_ecdh(private: bytes, public: bytes) -> bytes
+extern fn nls_sys_error() -> str
+
+# n bytes from the operating system's cryptographic random source (getrandom on Linux). If the system has none, the
+# program stops: nothing that needs secret randomness can go on without it.
+pub fn random_bytes(n: int) -> bytes {
+    if n < 0 { panic("random_bytes(" + str(n) + "): the count is negative") }
+    return nls_crypto_random(n)
+}
+
+# SHA-3 (FIPS 202): fixed-length digests.
+pub fn sha3_224(data: bytes) -> bytes { return nls_crypto_sha3(data, 224) }
+pub fn sha3_256(data: bytes) -> bytes { return nls_crypto_sha3(data, 256) }
+pub fn sha3_384(data: bytes) -> bytes { return nls_crypto_sha3(data, 384) }
+pub fn sha3_512(data: bytes) -> bytes { return nls_crypto_sha3(data, 512) }
+
+# SHAKE128 and SHAKE256 (FIPS 202): n bytes of output, any length.
+pub fn shake128(data: bytes, n: int) -> bytes {
+    if n < 0 { panic("shake128: the output length " + str(n) + " is negative") }
+    return nls_crypto_shake(data, 128, n)
+}
+pub fn shake256(data: bytes, n: int) -> bytes {
+    if n < 0 { panic("shake256: the output length " + str(n) + " is negative") }
+    return nls_crypto_shake(data, 256, n)
+}
+
+# SHA-2 (FIPS 180-4).
+pub fn sha256(data: bytes) -> bytes { return nls_crypto_sha2(data, 256) }
+pub fn sha384(data: bytes) -> bytes { return nls_crypto_sha2(data, 384) }
+pub fn sha512(data: bytes) -> bytes { return nls_crypto_sha2(data, 512) }
+
+# A hash function, for HMAC, HKDF and protocols that choose one.
+pub enum Hash { Sha256, Sha384, Sha512 }
+
+impl Hash {
+    # The digest of data.
+    pub fn digest(self, data: bytes) -> bytes {
+        match self {
+            Sha256 => return sha256(data)
+            Sha384 => return sha384(data)
+            Sha512 => return sha512(data)
+        }
+    }
+
+    # The digest length and the block length in bytes.
+    pub fn size(self) -> int {
+        match self {
+            Sha256 => return 32
+            Sha384 => return 48
+            Sha512 => return 64
+        }
+    }
+
+    pub fn block_size(self) -> int {
+        match self {
+            Sha256 => return 64
+            Sha384 => return 128
+            Sha512 => return 128
+        }
+    }
+}
+
+# HMAC (RFC 2104) of message under key with hash h. Its time depends only on the lengths.
+pub fn hmac(h: Hash, key: bytes, message: bytes) -> bytes {
+    let block = h.block_size()
+    var k = key
+    if len(k) > block { k = h.digest(k) }
+    let inner = bytes.with_capacity(block + len(message))
+    let outer = bytes.with_capacity(block + h.size())
+    for i in 0..block {
+        let x = if_less(i, len(k), k)
+        inner.push(x ^ 0x36)
+        outer.push(x ^ 0x5c)
+    }
+    inner.extend(message)
+    outer.extend(h.digest(inner))
+    inner.fill(0)
+    return h.digest(outer)
+}
+
+fn if_less(i: int, n: int, k: bytes) -> int {
+    if i < n { return k[i] }
+    return 0
+}
+
+# Whether tag is the HMAC of message under key, compared in constant time.
+pub fn hmac_verify(h: Hash, key: bytes, message: bytes, tag: bytes) -> bool {
+    return hmac(h, key, message).ct_eq(tag)
+}
+
+# PBKDF2 (RFC 8018) with HMAC-h: n bytes derived from password and salt by `iterations` rounds. Used for stored
+# password checks such as SCRAM; for new password storage prefer a memory-hard function.
+pub fn pbkdf2(h: Hash, password: bytes, salt: bytes, iterations: int, n: int) -> Result<bytes, str> {
+    if iterations < 1 { return Err("PBKDF2 needs at least 1 iteration, not " + str(iterations)) }
+    if n < 1 || n > 1048576 { return Err("PBKDF2 makes 1 to 1048576 bytes, not " + str(n)) }
+    let out = bytes.with_capacity(n + h.size())
+    var block = 1
+    while len(out) < n {
+        let first = salt.copy()
+        first.push_uint_be(4, block)
+        var u = hmac(h, password, first)
+        let acc = u.copy()
+        for _ in 1..iterations {
+            u = hmac(h, password, u)
+            for j in 0..len(acc) { acc[j] = acc[j] ^ u[j] }
+        }
+        out.extend(acc)
+        block += 1
+    }
+    out.resize(n)
+    return Ok(out)
+}
+
+# HKDF (RFC 5869). extract makes a pseudorandom key from input keying material and a salt (an empty salt means
+# h.size() zero bytes); expand makes n bytes of output keying material from it, n at most 255 * h.size().
+pub fn hkdf_extract(h: Hash, salt: bytes, ikm: bytes) -> bytes {
+    if len(salt) == 0 { return hmac(h, bytes.zeros(h.size()), ikm) }
+    return hmac(h, salt, ikm)
+}
+
+pub fn hkdf_expand(h: Hash, prk: bytes, info: bytes, n: int) -> Result<bytes, str> {
+    if n < 0 || n > 255 * h.size() { return Err("HKDF can make 0 to " + str(255 * h.size()) + " bytes, not " + str(n)) }
+    let out = bytes.with_capacity(n + h.size())
+    var t = b""
+    var counter = 1
+    while len(out) < n {
+        let m = t.copy()
+        m.extend(info)
+        m.push(counter)
+        t = hmac(h, prk, m)
+        out.extend(t)
+        counter += 1
+    }
+    out.resize(n)
+    return Ok(out)
+}
+
+# Authenticated encryption with associated data: AES-128-GCM and AES-256-GCM (NIST SP 800-38D, 12-byte nonces) and
+# ChaCha20-Poly1305 (RFC 8439). seal encrypts plaintext and appends a 16-byte tag that also covers aad; open checks
+# the tag and returns the plaintext, or an error that reveals nothing about it. A nonce must never be used twice
+# with the same key.
+pub enum Aead { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305 }
+
+impl Aead {
+    pub fn key_size(self) -> int {
+        match self {
+            Aes128Gcm => return 16
+            Aes256Gcm => return 32
+            ChaCha20Poly1305 => return 32
+        }
+    }
+
+    pub fn nonce_size(self) -> int { return 12 }
+    pub fn tag_size(self) -> int { return 16 }
+
+    fn id(self) -> int {
+        match self {
+            Aes128Gcm => return 1
+            Aes256Gcm => return 2
+            ChaCha20Poly1305 => return 3
+        }
+    }
+
+    fn check(self, key: bytes, nonce: bytes) -> Result<int, str> {
+        if len(key) != self.key_size() { return Err("the key is " + str(self.key_size()) + " bytes, not " + str(len(key))) }
+        if len(nonce) != 12 { return Err("the nonce is 12 bytes, not " + str(len(nonce))) }
+        return Ok(0)
+    }
+
+    pub fn seal(self, key: bytes, nonce: bytes, aad: bytes, plaintext: bytes) -> Result<bytes, str> {
+        let _ = self.check(key, nonce)?
+        return Ok(nls_crypto_aead(self.id(), key, nonce, aad, plaintext, 0))
+    }
+
+    pub fn open(self, key: bytes, nonce: bytes, aad: bytes, sealed: bytes) -> Result<bytes, str> {
+        let _ = self.check(key, nonce)?
+        let out = nls_crypto_aead(self.id(), key, nonce, aad, sealed, 1)
+        let e = nls_sys_error()
+        if e != "" { return Err(e) }
+        return Ok(out)
+    }
+}
+
+# True when AES-GCM runs on the CPU's AES instructions (AES-NI and PCLMULQDQ on x86-64). On the portable path
+# AES-GCM is about 100 times slower than ChaCha20-Poly1305, so a protocol should prefer ChaCha20-Poly1305 then.
+pub fn aes_hardware() -> bool { return nls_crypto_aes_hw() == 1 }
+
+# X25519 (RFC 7748). A private key is 32 random bytes; its public key is x25519_public(private).
+pub fn x25519_private() -> bytes { return nls_crypto_random(32) }
+
+pub fn x25519_public(private: bytes) -> Result<bytes, str> {
+    if len(private) != 32 { return Err("an X25519 private key is 32 bytes, not " + str(len(private))) }
+    var base = bytes.zeros(32)
+    base[0] = 9
+    return Ok(nls_crypto_x25519(private, base))
+}
+
+# The secret shared with the owner of public. An error if either key is not 32 bytes, or if the result is all zeros,
+# which happens only for a public key of small order and must be refused (RFC 7748 section 6.1, RFC 8446 7.4.2).
+pub fn x25519(private: bytes, public: bytes) -> Result<bytes, str> {
+    if len(private) != 32 { return Err("an X25519 private key is 32 bytes, not " + str(len(private))) }
+    if len(public) != 32 { return Err("an X25519 public key is 32 bytes, not " + str(len(public))) }
+    let shared = nls_crypto_x25519(private, public)
+    if shared.ct_eq(bytes.zeros(32)) { return Err("the X25519 shared secret is zero: the public key has small order") }
+    return Ok(shared)
+}
+
+# The raw RFC 7748 function X25519(k, u), with no checks on the output: for test vectors and protocols that need it.
+pub fn x25519_raw(scalar: bytes, u: bytes) -> bytes {
+    if len(scalar) != 32 || len(u) != 32 { panic("x25519_raw takes two 32-byte values") }
+    return nls_crypto_x25519(scalar, u)
+}
+
+# ML-KEM-768 (FIPS 203), the post-quantum half of X25519MLKEM768. The encapsulation key (1184 bytes) is public; the
+# decapsulation key (2400 bytes) is secret and holds a copy of the encapsulation key.
+pub struct MlKemKeys {
+    encaps: bytes
+    decaps: bytes
+}
+
+# The ciphertext (1088 bytes) to send to the owner of the encapsulation key, and the 32-byte shared secret.
+pub struct MlKemSent {
+    ciphertext: bytes
+    shared: bytes
+}
+
+# A new ML-KEM-768 key pair.
+pub fn mlkem768_keygen() -> MlKemKeys {
+    return mlkem768_keygen_from(nls_crypto_random(32), nls_crypto_random(32)).unwrap()
+}
+
+# The key pair from the seeds d and z (32 bytes each), as FIPS 203 ML-KEM.KeyGen_internal: for test vectors and
+# keys derived from a stored seed.
+pub fn mlkem768_keygen_from(d: bytes, z: bytes) -> Result<MlKemKeys, str> {
+    if len(d) != 32 || len(z) != 32 { return Err("ML-KEM-768 key generation takes two 32-byte seeds") }
+    let dk = nls_crypto_mlkem768_keygen(d, z)
+    return Ok(MlKemKeys { encaps: dk.slice(1152, 2336), decaps: dk })
+}
+
+# A fresh shared secret for the owner of encaps. An error if encaps is not a valid ML-KEM-768 encapsulation key.
+pub fn mlkem768_encaps(encaps: bytes) -> Result<MlKemSent, str> {
+    return mlkem768_encaps_from(encaps, nls_crypto_random(32))
+}
+
+# Encapsulation with the 32-byte randomness m given, as FIPS 203 ML-KEM.Encaps_internal: for test vectors only.
+pub fn mlkem768_encaps_from(encaps: bytes, m: bytes) -> Result<MlKemSent, str> {
+    if len(encaps) != 1184 { return Err("an ML-KEM-768 encapsulation key is 1184 bytes, not " + str(len(encaps))) }
+    if len(m) != 32 { return Err("ML-KEM-768 encapsulation randomness is 32 bytes") }
+    let out = nls_crypto_mlkem768_encaps(encaps, m)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(MlKemSent { ciphertext: out.slice(0, 1088), shared: out.slice(1088, 1120) })
+}
+
+# The shared secret in a ciphertext. A ciphertext that was tampered with gives a different, unpredictable secret
+# rather than an error (implicit rejection), so the two sides simply fail to agree. An error for wrong sizes or a
+# decapsulation key whose stored hash does not match.
+pub fn mlkem768_decaps(decaps: bytes, ciphertext: bytes) -> Result<bytes, str> {
+    if len(decaps) != 2400 { return Err("an ML-KEM-768 decapsulation key is 2400 bytes, not " + str(len(decaps))) }
+    if len(ciphertext) != 1088 { return Err("an ML-KEM-768 ciphertext is 1088 bytes, not " + str(len(ciphertext))) }
+    let key = nls_crypto_mlkem768_decaps(decaps, ciphertext)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(key)
+}
+
+# The input checks of FIPS 203 sections 7.2 and 7.3 on their own.
+pub fn mlkem768_encaps_key_ok(encaps: bytes) -> bool { return len(encaps) == 1184 && nls_crypto_mlkem768_ek_ok(encaps) == 1 }
+pub fn mlkem768_decaps_key_ok(decaps: bytes) -> bool { return len(decaps) == 2400 && nls_crypto_mlkem768_dk_ok(decaps) == 1 }
+
+# -- signature checks ------------------------------------------------------------------------------------------------
+# Verification only, for certificates and TLS handshakes. The arithmetic is in the C runtime; the RSA padding checks
+# and the DER signature format are here. Inputs are public, so these take variable time.
+
+# Ed25519 (RFC 8032): whether signature (64 bytes) is public's (32 bytes) signature on message. Cofactorless, with S
+# below the group order, as in Go and BoringSSL.
+pub fn ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool {
+    return nls_crypto_ed25519_verify(public, message, signature) == 1
+}
+
+# The NIST curves offered for ECDSA.
+pub enum Curve { P256, P384 }
+
+impl Curve {
+    fn bits(self) -> int {
+        match self {
+            P256 => return 256
+            P384 => return 384
+        }
+    }
+
+    # Bytes in one coordinate or scalar.
+    pub fn size(self) -> int { return self.bits() / 8 }
+}
+
+# ECDSA (FIPS 186-5): whether r and s (big-endian) sign digest under public, an uncompressed point 04 || x || y.
+# digest is the hash of the message; only its leftmost curve.size() bytes are used.
+pub fn ecdsa_verify_rs(curve: Curve, public: bytes, digest: bytes, r: bytes, s: bytes) -> bool {
+    return nls_crypto_ecdsa_verify(curve.bits(), public, digest, r, s) == 1
+}
+
+# The same with the signature in its DER form, SEQUENCE { INTEGER r, INTEGER s }, as TLS and X.509 carry it.
+pub fn ecdsa_verify(curve: Curve, public: bytes, digest: bytes, signature: bytes) -> bool {
+    match der_signature(signature) {
+        Some(rs) => return ecdsa_verify_rs(curve, public, digest, rs[0], rs[1])
+        None => return false
+    }
+}
+
+# The public key 04 || x || y for an ECDSA private key (a big-endian scalar of curve.size() bytes, 1 <= d < q).
+# Only P-256 is supported for signing so far.
+pub fn ecdsa_public(curve: Curve, private: bytes) -> Result<bytes, str> {
+    match curve {
+        P256 => {}
+        P384 => return Err("ECDSA private-key operations support only P-256 so far")
+    }
+    let out = nls_crypto_p256_public(private)
+    if len(out) == 0 { return Err("not a P-256 private key: it must be 32 bytes and between 1 and the group order") }
+    return Ok(out)
+}
+
+# A fresh P-256 private key: 32 random bytes, drawn again in the rare case they are not between 1 and the order.
+pub fn p256_private() -> bytes {
+    while true {
+        let d = nls_crypto_random(32)
+        if len(nls_crypto_p256_public(d)) == 65 { return d }
+    }
+    return b""
+}
+
+# ECDH on P-256 (secp256r1): the shared secret, the 32-byte x coordinate of private times public, where public is
+# the peer's uncompressed point (65 bytes, 04 || x || y). Points not on the curve are refused. Constant time in
+# private.
+pub fn p256_ecdh(private: bytes, public: bytes) -> Result<bytes, str> {
+    if len(public) != 65 || public[0] != 4 { return Err("not an uncompressed P-256 point (65 bytes starting 04)") }
+    let out = nls_crypto_p256_ecdh(private, public)
+    if len(out) == 0 { return Err("P-256 ECDH: the private key is out of range or the public key is not on the curve") }
+    return Ok(out)
+}
+
+# An ECDSA signature r || s over digest with private. The nonce comes from RFC 6979 with 32 fresh random bytes
+# mixed in (section 3.6), so a weak random source alone cannot leak the key and a fault cannot repeat a nonce.
+# The arithmetic on the key and the nonce runs in constant time.
+pub fn ecdsa_sign_rs(curve: Curve, private: bytes, digest: bytes) -> Result<bytes, str> {
+    return sign_p256(curve, private, digest, nls_crypto_random(32))
+}
+
+# The same with the signature in DER form, as TLS and X.509 carry it.
+pub fn ecdsa_sign(curve: Curve, private: bytes, digest: bytes) -> Result<bytes, str> {
+    let rs = ecdsa_sign_rs(curve, private, digest)?
+    return Ok(der_encode_signature(rs.slice(0, 32), rs.slice(32, 64)))
+}
+
+# The deterministic signature of RFC 6979, with nothing random mixed in; r || s like ecdsa_sign_rs. The generator uses
+# HMAC with SHA-256, SHA-384 or SHA-512 for a digest of 32, 48 or 64 bytes. Useful for test vectors; prefer ecdsa_sign.
+pub fn ecdsa_sign_deterministic(curve: Curve, private: bytes, digest: bytes) -> Result<bytes, str> {
+    return sign_p256(curve, private, digest, b"")
+}
+
+# The P-256 group order q, big-endian.
+fn p256_order() -> bytes {
+    return bytes.from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap()
+}
+
+# a - q if a >= q, else a, on 32-byte big-endian values. Used only on the digest, which is public.
+fn reduce_order(a: bytes) -> bytes {
+    let q = p256_order()
+    var ge = true
+    for i in 0..32 {
+        if a[i] != q[i] {
+            ge = a[i] > q[i]
+            break
+        }
+    }
+    if !ge { return a }
+    var out = bytes.zeros(32)
+    var borrow = 0
+    var i = 31
+    while i >= 0 {
+        var d = a[i] - q[i] - borrow
+        borrow = 0
+        if d < 0 {
+            d += 256
+            borrow = 1
+        }
+        out[i] = d
+        i -= 1
+    }
+    return out
+}
+
+fn sign_p256(curve: Curve, private: bytes, digest: bytes, extra: bytes) -> Result<bytes, str> {
+    let _ = ecdsa_public(curve, private)?
+    if len(digest) == 0 { return Err("the digest is empty") }
+    # bits2octets: the leftmost 256 bits of the digest, reduced mod q (RFC 6979 section 2.3.4)
+    var e = bytes.zeros(32)
+    let n = min(len(digest), 32)
+    for i in 0..n { e[32 - n + i] = digest[i] }
+    let h1 = reduce_order(e)
+    # The generator uses HMAC with the hash that made the digest, told apart by length (RFC 6979 section 3.2).
+    var hf = Hash.Sha256
+    if len(digest) == 48 { hf = Hash.Sha384 }
+    if len(digest) == 64 { hf = Hash.Sha512 }
+    let hl = hf.size()
+    var k = bytes.zeros(hl)
+    var v = bytes.zeros(hl)
+    for i in 0..hl { v[i] = 1 }
+    for round in 0..2 {
+        var m = bytes.with_capacity(hl + 65 + len(extra))
+        m.extend(v)
+        m.push(round)
+        m.extend(private)
+        m.extend(h1)
+        m.extend(extra)
+        k = hmac(hf, k, m)
+        v = hmac(hf, k, v)
+    }
+    for _ in 0..64 {
+        v = hmac(hf, k, v)
+        # the leftmost 256 bits of V are the candidate nonce
+        let rs = nls_crypto_p256_sign(private, v.slice(0, 32), digest)
+        if len(rs) == 64 { return Ok(rs) }
+        # v was not in [1, q), or r or s came out 0: step the generator and try again (RFC 6979 section 3.2 h.3)
+        var m = bytes.with_capacity(hl + 1)
+        m.extend(v)
+        m.push(0)
+        k = hmac(hf, k, m)
+        v = hmac(hf, k, v)
+    }
+    return Err("ECDSA signing found no usable nonce")
+}
+
+# SEQUENCE { INTEGER r, INTEGER s } from 32-byte big-endian r and s.
+fn der_encode_signature(r: bytes, s: bytes) -> bytes {
+    let ri = der_uint(r)
+    let si = der_uint(s)
+    var out = bytes.with_capacity(2 + len(ri) + len(si))
+    out.push(0x30)
+    out.push(len(ri) + len(si))
+    out.extend(ri)
+    out.extend(si)
+    return out
+}
+
+fn der_uint(a: bytes) -> bytes {
+    var at = 0
+    while at < len(a) - 1 && a[at] == 0 { at += 1 }
+    let body = a.slice(at, len(a))
+    var out = bytes.with_capacity(3 + len(body))
+    out.push(0x02)
+    if body[0] >= 0x80 {
+        out.push(len(body) + 1)
+        out.push(0)
+    } else {
+        out.push(len(body))
+    }
+    out.extend(body)
+    return out
+}
+
+# r and s from a DER ECDSA signature, or None if it is not exactly one well-formed SEQUENCE of two positive INTEGERs.
+fn der_signature(d: bytes) -> Option<[bytes]> {
+    if len(d) < 8 || d[0] != 0x30 { return None }
+    var at = 2
+    var n = d[1]
+    if n == 0x81 {
+        if d[2] < 0x80 { return None }
+        n = d[2]
+        at = 3
+    } else if n > 0x7f {
+        return None
+    }
+    if at + n != len(d) { return None }
+    var out: [bytes] = []
+    for _ in 0..2 {
+        if at + 2 > len(d) || d[at] != 0x02 { return None }
+        let k = d[at + 1]
+        at += 2
+        if k == 0 || k > 0x7f || at + k > len(d) { return None }
+        if d[at] >= 0x80 { return None }
+        if k > 1 && d[at] == 0 && d[at + 1] < 0x80 { return None }
+        out.push(d.slice(at, at + k))
+        at += k
+    }
+    if at != len(d) { return None }
+    return Some(out)
+}
+
+# RSA public keys are the modulus n and exponent e as big-endian bytes. Moduli from 512 to 4096 bits are accepted;
+# callers decide what size they trust (TLS code in this library asks for at least 2048).
+
+# The bit length of a big-endian number.
+pub fn bit_length(n: bytes) -> int {
+    for i in 0..len(n) {
+        if n[i] != 0 {
+            var b = n[i]
+            var bits = 0
+            while b > 0 {
+                b >>= 1
+                bits += 1
+            }
+            return (len(n) - i - 1) * 8 + bits
+        }
+    }
+    return 0
+}
+
+fn digest_info(h: Hash) -> bytes {
+    match h {
+        Sha256 => return bytes.from_hex("3031300d060960864801650304020105000420").unwrap()
+        Sha384 => return bytes.from_hex("3041300d060960864801650304020205000430").unwrap()
+        Sha512 => return bytes.from_hex("3051300d060960864801650304020305000440").unwrap()
+    }
+}
+
+# RSASSA-PKCS1-v1_5 (RFC 8017 section 8.2): whether signature is the signature on message under (n, e) with hash h.
+pub fn rsa_pkcs1_verify(h: Hash, n: bytes, e: bytes, message: bytes, signature: bytes) -> bool {
+    let em = nls_crypto_rsa_public(n, e, signature)
+    let k = len(em)
+    if k == 0 || len(signature) != k { return false }
+    let expected = bytes.with_capacity(k)
+    expected.push(0)
+    expected.push(1)
+    let t = digest_info(h)
+    t.extend(h.digest(message))
+    if k < len(t) + 11 { return false }
+    for _ in 0..k - len(t) - 3 { expected.push(0xff) }
+    expected.push(0)
+    expected.extend(t)
+    return em == expected
+}
+
+# MGF1 (RFC 8017 appendix B.2.1): n bytes of mask from seed.
+pub fn mgf1(h: Hash, seed: bytes, n: int) -> bytes {
+    let out = bytes.with_capacity(n + h.size())
+    var counter = 0
+    while len(out) < n {
+        let m = seed.copy()
+        m.push_uint_be(4, counter)
+        out.extend(h.digest(m))
+        counter += 1
+    }
+    out.resize(n)
+    return out
+}
+
+# RSASSA-PSS (RFC 8017 section 8.1) with MGF1 over the same hash and a salt as long as the digest, the parameters TLS
+# 1.3 uses: whether signature is the signature on message under (n, e).
+pub fn rsa_pss_verify(h: Hash, n: bytes, e: bytes, message: bytes, signature: bytes) -> bool {
+    var em = nls_crypto_rsa_public(n, e, signature)
+    if len(em) == 0 || len(signature) != len(em) { return false }
+    let em_bits = bit_length(n) - 1
+    let em_len = (em_bits + 7) / 8
+    if len(em) > em_len {
+        if em[0] != 0 { return false }
+        em = em.slice(1, len(em))
+    }
+    let hlen = h.size()
+    let slen = hlen
+    if em_len < hlen + slen + 2 || em[em_len - 1] != 0xbc { return false }
+    let masked = em.slice(0, em_len - hlen - 1)
+    let hh = em.slice(em_len - hlen - 1, em_len - 1)
+    let top_mask = 0xff >> (8 * em_len - em_bits)
+    if masked[0] & ~top_mask != 0 { return false }
+    let db = mgf1(h, hh, len(masked))
+    for i in 0..len(db) { db[i] = db[i] ^ masked[i] }
+    db[0] = db[0] & top_mask
+    let zeros = em_len - hlen - slen - 2
+    for i in 0..zeros {
+        if db[i] != 0 { return false }
+    }
+    if db[zeros] != 1 { return false }
+    let m2 = bytes.zeros(8)
+    m2.extend(h.digest(message))
+    m2.extend(db.slice(len(db) - slen, len(db)))
+    return h.digest(m2) == hh
+}

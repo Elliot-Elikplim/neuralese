@@ -1,0 +1,391 @@
+# The part of TOML that neuralese.toml and neuralese.lock use, ported from src/neuralese/pkg/toml.py: comments,
+# [tables], [[arrays of tables]], and keys whose values are strings, integers, booleans, arrays of those, or inline
+# tables of them. Anything outside the subset is an error naming the file and line.
+
+import std.strings
+import std.json
+
+# A value. Tables keep their keys in the order they were read; tables and arrays are shared, so a table reached
+# again (a header after its keys, the last [[entry]]) is changed in place.
+pub enum Val {
+    Str(str)
+    Int(int)
+    Bool(bool)
+    Arr([Val])
+    Table({str: Val})
+}
+
+struct R {
+    s: str
+    b: bytes
+    n: int
+    i: int
+    name: str
+    line: int
+}
+
+fn is_key_byte(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+fn is_digit(c: int) -> bool { return c >= 48 && c <= 57 }
+
+fn is_hex(c: int) -> bool { return is_digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+fn hex_value(c: int) -> int {
+    if is_digit(c) { return c - 48 }
+    if c >= 97 { return c - 87 }
+    return c - 55
+}
+
+impl R {
+    fn fail(self, msg: str) -> str { return self.name + ", line " + str(self.line) + ": " + msg }
+
+    fn peek(self) -> int {
+        if self.i < self.n { return self.b[self.i] }
+        return -1
+    }
+
+    fn at(self, text: str) -> bool {
+        let t = bytes(text)
+        if self.i + t.len() > self.n { return false }
+        for k in 0..t.len() {
+            if self.b[self.i + k] != t[k] { return false }
+        }
+        return true
+    }
+
+    fn blank(var self, newlines: bool) {
+        while self.i < self.n {
+            let c = self.b[self.i]
+            if c == 32 || c == 9 || (newlines && (c == 13 || c == 10)) {
+                if c == 10 { self.line += 1 }
+                self.i += 1
+            } else if c == 35 {
+                while self.i < self.n && self.b[self.i] != 10 { self.i += 1 }
+            } else {
+                return
+            }
+        }
+    }
+
+    fn key(var self) -> Result<str, str> {
+        if self.peek() == 34 { return self.string() }
+        let start = self.i
+        while self.i < self.n && is_key_byte(self.b[self.i]) { self.i += 1 }
+        if self.i == start { return Err(self.fail("expected a key")) }
+        return Ok(self.s.slice(start, self.i))
+    }
+
+    fn dotted(var self) -> Result<[str], str> {
+        var parts: [str] = [self.key()?]
+        self.blank(false)
+        while self.peek() == 46 {
+            self.i += 1
+            self.blank(false)
+            parts.push(self.key()?)
+            self.blank(false)
+        }
+        return Ok(parts)
+    }
+
+    fn string(var self) -> Result<str, str> {
+        self.i += 1
+        var out: [str] = []
+        var run = self.i
+        while true {
+            let c = self.peek()
+            if c == -1 || c == 10 { return Err(self.fail("a string is not closed on its line")) }
+            if c == 34 {
+                out.push(self.s.slice(run, self.i))
+                self.i += 1
+                return Ok(strings.join(out, ""))
+            }
+            if c != 92 {
+                self.i += 1
+                continue
+            }
+            out.push(self.s.slice(run, self.i))
+            self.i += 1
+            let e = self.peek()
+            self.i += 1
+            if e == 34 {
+                out.push("\"")
+            } else if e == 92 {
+                out.push("\\")
+            } else if e == 110 {
+                out.push("\n")
+            } else if e == 116 {
+                out.push("\t")
+            } else if e == 114 {
+                out.push("\r")
+            } else if e == 117 {
+                var cp = 0
+                for k in 0..4 {
+                    let j = self.i + k
+                    if j >= self.n || !is_hex(self.b[j]) { return Err(self.fail("expected four hex digits after \\u")) }
+                    cp = cp * 16 + hex_value(self.b[j])
+                }
+                if cp >= 55296 && cp <= 57343 { return Err(self.fail("\\u names a surrogate, not a character")) }
+                out.push(chr(cp))
+                self.i += 4
+            } else {
+                var shown = ""
+                if e >= 128 {
+                    shown = self.s.slice(self.i - 1, self.i - 1 + utf8_width(e))
+                } else if e != -1 {
+                    shown = chr(e)
+                }
+                return Err(self.fail("unknown escape \\" + shown))
+            }
+            run = self.i
+        }
+        return Err(self.fail("a string is not closed on its line"))
+    }
+
+    fn value(var self) -> Result<Val, str> {
+        let c = self.peek()
+        if c == 34 { return Ok(Val.Str(self.string()?)) }
+        if c == 91 {
+            self.i += 1
+            var items: [Val] = []
+            while true {
+                self.blank(true)
+                if self.peek() == 93 {
+                    self.i += 1
+                    return Ok(Val.Arr(items))
+                }
+                items.push(self.value()?)
+                self.blank(true)
+                if self.peek() == 44 {
+                    self.i += 1
+                } else if self.peek() != 93 {
+                    return Err(self.fail("expected , or ] in an array"))
+                }
+            }
+        }
+        if c == 123 {
+            self.i += 1
+            var table: {str: Val} = {}
+            self.blank(false)
+            if self.peek() == 125 {
+                self.i += 1
+                return Ok(Val.Table(table))
+            }
+            while true {
+                self.blank(false)
+                let path = self.dotted()?
+                if self.peek() != 61 { return Err(self.fail("expected = after a key")) }
+                self.i += 1
+                self.blank(false)
+                let v = self.value()?
+                let _ = self.put(table, path, v)?
+                self.blank(false)
+                if self.peek() == 44 {
+                    self.i += 1
+                } else if self.peek() == 125 {
+                    self.i += 1
+                    return Ok(Val.Table(table))
+                } else {
+                    return Err(self.fail("expected , or } in an inline table"))
+                }
+            }
+        }
+        if self.at("true") {
+            self.i += 4
+            return Ok(Val.Bool(true))
+        }
+        if self.at("false") {
+            self.i += 5
+            return Ok(Val.Bool(false))
+        }
+        var j = self.i
+        var neg = false
+        if j < self.n && (self.b[j] == 43 || self.b[j] == 45) {
+            neg = self.b[j] == 45
+            j += 1
+        }
+        if j < self.n && is_digit(self.b[j]) {
+            var v = 0
+            while j < self.n && (is_digit(self.b[j]) || self.b[j] == 95) {
+                if self.b[j] != 95 {
+                    let d = self.b[j] - 48
+                    if v > (9223372036854775807 - d) / 10 { return Err(self.fail("a number too large for 64 bits")) }
+                    v = v * 10 + d
+                }
+                j += 1
+            }
+            self.i = j
+            if neg { v = -v }
+            return Ok(Val.Int(v))
+        }
+        return Err(self.fail("expected a string, number, true, false, array or inline table"))
+    }
+
+    fn put(self, table: {str: Val}, path: [str], v: Val) -> Result<int, str> {
+        var t = table
+        for k in 0..path.len() - 1 {
+            let key = path[k]
+            if !t.has(key) { t[key] = Val.Table({}) }
+            match t[key] {
+                Table(inner) => { t = inner }
+                _ => return Err(self.fail(key + " is already a value, not a table"))
+            }
+        }
+        let last = path[path.len() - 1]
+        if t.has(last) { return Err(self.fail(strings.join(path, ".") + " is set twice")) }
+        t[last] = v
+        return Ok(0)
+    }
+}
+
+fn utf8_width(lead: int) -> int {
+    if lead >= 240 { return 4 }
+    if lead >= 224 { return 3 }
+    if lead >= 192 { return 2 }
+    return 1
+}
+
+# The table at path under root, made where missing; an error when a part is already something else.
+fn table_at(r: R, root: {str: Val}, path: [str]) -> Result<{str: Val}, str> {
+    var t = root
+    for key in path {
+        if !t.has(key) { t[key] = Val.Table({}) }
+        match t[key] {
+            Table(inner) => { t = inner }
+            _ => return Err(r.fail(key + " is already a value, not a table"))
+        }
+    }
+    return Ok(t)
+}
+
+# Read a document; name is the file named in errors.
+pub fn loads(text: str, name: str) -> Result<{str: Val}, str> {
+    var r = R { s: text, b: bytes(text), n: text.len(), i: 0, name: name, line: 1 }
+    var root: {str: Val} = {}
+    var cur = root
+    var headers: {str: bool} = {}
+    while true {
+        r.blank(true)
+        if r.i >= r.n { return Ok(root) }
+        if r.at("[[") {
+            r.i += 2
+            r.blank(false)
+            let path = r.dotted()?
+            if !r.at("]]") { return Err(r.fail("expected ]] after the table name")) }
+            r.i += 2
+            var parent: [str] = []
+            for k in 0..path.len() - 1 { parent.push(path[k]) }
+            let p = table_at(r, root, parent)?
+            let last = path[path.len() - 1]
+            if !p.has(last) { p[last] = Val.Arr([]) }
+            cur = {}
+            match p[last] {
+                Arr(items) => { items.push(Val.Table(cur)) }
+                _ => return Err(r.fail(strings.join(path, ".") + " is already a table"))
+            }
+        } else if r.peek() == 91 {
+            r.i += 1
+            r.blank(false)
+            let path = r.dotted()?
+            if r.peek() != 93 { return Err(r.fail("expected ] after the table name")) }
+            r.i += 1
+            # The same key as Python's tuple of parts: parts joined by a byte no key can hold.
+            let hk = strings.join(path, "\n")
+            if headers.has(hk) { return Err(r.fail("[" + strings.join(path, ".") + "] appears twice")) }
+            headers[hk] = true
+            cur = table_at(r, root, path)?
+        } else {
+            let path = r.dotted()?
+            if r.peek() != 61 { return Err(r.fail("expected = after a key")) }
+            r.i += 1
+            r.blank(false)
+            let v = r.value()?
+            let _ = r.put(cur, path, v)?
+        }
+        r.blank(false)
+        let c = r.peek()
+        if c != -1 && c != 10 && c != 13 { return Err(r.fail("expected the end of the line")) }
+    }
+    return Ok(root)
+}
+
+# A string as TOML writes it.
+pub fn quote(s: str) -> str {
+    var out: [str] = ["\""]
+    let b = bytes(s)
+    var run = 0
+    for k in 0..b.len() {
+        let c = b[k]
+        if c == 34 || c == 92 || c < 32 {
+            out.push(s.slice(run, k))
+            if c == 34 || c == 92 {
+                out.push("\\" + chr(c))
+            } else if c == 10 {
+                out.push("\\n")
+            } else {
+                out.push("\\u00" + hex2(c))
+            }
+            run = k + 1
+        }
+    }
+    out.push(s.slice(run, b.len()))
+    out.push("\"")
+    return strings.join(out, "")
+}
+
+fn hex2(c: int) -> str {
+    let digits = "0123456789abcdef"
+    return digits.slice(c / 16, c / 16 + 1) + digits.slice(c % 16, c % 16 + 1)
+}
+
+# A value as TOML writes it; tables inline.
+pub fn value(v: Val) -> str {
+    match v {
+        Str(s) => return quote(s)
+        Int(n) => return str(n)
+        Bool(x) => return if_else(x, "true", "false")
+        Arr(items) => {
+            var parts: [str] = []
+            for x in items { parts.push(value(x)) }
+            return "[" + strings.join(parts, ", ") + "]"
+        }
+        Table(t) => {
+            var parts: [str] = []
+            for k in t.keys() { parts.push(k + " = " + value(t[k])) }
+            return "{ " + strings.join(parts, ", ") + " }"
+        }
+    }
+}
+
+fn if_else(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}
+
+# A value as JSON, for comparing with the Python reader.
+pub fn to_json(v: Val) -> json.Json {
+    match v {
+        Str(s) => return json.Json.Str(s)
+        Int(n) => return json.Json.Int(n)
+        Bool(x) => return json.Json.Bool(x)
+        Arr(items) => {
+            var out: [json.Json] = []
+            for x in items { out.push(to_json(x)) }
+            return json.Json.Arr(out)
+        }
+        Table(t) => {
+            var out: {str: json.Json} = {}
+            for k in t.keys() { out[k] = to_json(t[k]) }
+            return json.Json.Obj(out)
+        }
+    }
+}
+
+# For nlsc toml: the document as JSON on one line and as one inline table on the next, or error TAB message.
+pub fn dump(text: str, name: str) -> str {
+    match loads(text, name) {
+        Err(e) => return "error\t" + e
+        Ok(root) => return json.stringify(to_json(Val.Table(root))) + "\n" + value(Val.Table(root))
+    }
+}

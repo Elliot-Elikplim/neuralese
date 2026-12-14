@@ -1,0 +1,1422 @@
+# Parser: tokens to the syntax tree of a program.
+#
+# The same tree as src/neuralese/compiler/syntax/parser.py, with the same lines and error messages. Statements end
+# at a newline or ";". Inside ( ) and [ ] newlines are skipped (depth > 0).
+
+import source
+import lexer
+import ast
+import std.strings
+
+# The binding level of a binary operator, loosest first; -1 when the token is not one.
+fn op_level(op: str) -> int {
+    match op {
+        "||" => return 0
+        "&&" => return 1
+        "==" => return 2
+        "!=" => return 2
+        "<" => return 3
+        ">" => return 3
+        "<=" => return 3
+        ">=" => return 3
+        "|" => return 4
+        "^" => return 5
+        "&" => return 6
+        "<<" => return 7
+        ">>" => return 7
+        ">>>" => return 7
+        "+" => return 8
+        "-" => return 8
+        "*" => return 9
+        "/" => return 9
+        "%" => return 9
+        "@" => return 9
+        _ => return -1
+    }
+}
+
+fn levels() -> int { return 10 }
+
+fn is_assign_op(op: str) -> bool {
+    match op {
+        "=" => return true
+        "+=" => return true
+        "-=" => return true
+        "*=" => return true
+        "/=" => return true
+        "%=" => return true
+        "&=" => return true
+        "|=" => return true
+        "^=" => return true
+        "<<=" => return true
+        ">>=" => return true
+        ">>>=" => return true
+        _ => return false
+    }
+}
+
+# How a token is named in an error message.
+fn show(t: lexer.Tok) -> str {
+    if t.kind == "nl" { return "the end of the line" }
+    if t.kind == "eof" { return "the end of the file" }
+    return source.py_repr(t.text)
+}
+
+# d[name] = attrs for Python's attribute dicts: a name given twice keeps its first place and takes the new value.
+fn put_attrs(d: [ast.NamedAttrs], name: str, attrs: [ast.Attr]) {
+    for i in 0..d.len() {
+        if d[i].name == name {
+            d[i] = ast.NamedAttrs { name: name, attrs: attrs }
+            return
+        }
+    }
+    d.push(ast.NamedAttrs { name: name, attrs: attrs })
+}
+
+fn fail(msg: str, t: lexer.Tok) -> source.Diag { return source.diag(msg, t.line, t.col) }
+
+fn is_upper_start(s: str) -> bool {
+    if len(s) == 0 { return false }
+    let c = s.bytes()[0]
+    return c >= 65 && c <= 90
+}
+
+# The negative of an integer kept as decimal text.
+fn neg_int(s: str) -> str {
+    if s.starts_with("-") { return s.slice(1, len(s)) }
+    if s == "0" { return s }
+    return "-" + s
+}
+
+fn name_of(e: ast.Expr) -> str {
+    match e {
+        Name(id, _) => return id
+        _ => return ""
+    }
+}
+
+fn is_name(e: ast.Expr) -> bool {
+    match e {
+        Name(_, _) => return true
+        _ => return false
+    }
+}
+
+fn assignable(e: ast.Expr) -> bool {
+    match e {
+        Name(_, _) => return true
+        Field(_, _, _) => return true
+        Index(_, _) => return true
+        _ => return false
+    }
+}
+
+fn lit_of(t: lexer.Tok) -> ast.LitVal {
+    match t.val {
+        IntV(s) => return ast.LitVal.LInt(s)
+        FloatV(f) => return ast.LitVal.LFloat(f)
+        StrV(s) => return ast.LitVal.LStr(s)
+        BytesV(b) => return ast.LitVal.LBytes(b)
+        NoVal => return ast.LitVal.LInt("0")
+    }
+}
+
+# Sets the traits of a type parameter: a parameter named twice keeps its first place and its last traits, as a
+# Python dict does.
+fn set_bound(bs: [ast.Bound], name: str, traits: [str]) -> [ast.Bound] {
+    var i = 0
+    while i < bs.len() {
+        if bs[i].param == name {
+            bs[i] = ast.Bound { param: name, traits: traits }
+            return bs
+        }
+        i += 1
+    }
+    bs.push(ast.Bound { param: name, traits: traits })
+    return bs
+}
+
+# The text of a markup token: a tag or attribute name, or text.
+fn tok_str(t: lexer.Tok) -> str {
+    match t.val {
+        StrV(s) => return s
+        _ => return t.text
+    }
+}
+
+# Python's str.isspace for the spaces markup text can hold.
+fn space_char(c: str) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{b}" || c == "\u{c}"
+}
+
+fn trim_start(s: str) -> str {
+    var i = 0
+    while i < len(s) && space_char(s.slice(i, i + 1)) { i += 1 }
+    return s.slice(i, len(s))
+}
+
+fn trim_end(s: str) -> str {
+    var j = len(s)
+    while j > 0 && space_char(s.slice(j - 1, j)) { j -= 1 }
+    return s.slice(0, j)
+}
+
+struct TParams { names: [str], bounds: [ast.Bound] }
+
+# What an impl block gives: a trait impl (trait_impl has one element) or plain methods.
+struct Impl { trait_impl: [ast.TraitImpl], methods: [ast.Func] }
+
+fn func_node(name: str, params: [ast.Param], ret: [ast.Type], body: [ast.Stmt], has_body: bool, self_mode: str,
+             tparams: [str], is_ext: bool, bounds: [ast.Bound], line: int) -> ast.Func {
+    return ast.Func {
+        name: name, params: params, ret: ret, body: body, has_body: has_body, self_mode: self_mode, owner: "",
+        tparams: tparams, owner_params: [], public: false, is_extern: is_ext, bounds: bounds, owner_bounds: [],
+        trait_name: "", line: line, module: [], kernel: false, device: false, js_from: "" }
+}
+
+pub struct Parser { toks: [lexer.Tok], i: int, depth: int, trait_sig: bool }
+
+impl Parser {
+    fn peek(self) -> lexer.Tok { return self.peek_at(0) }
+
+    fn peek_at(self, k: int) -> lexer.Tok {
+        var j = self.i
+        var seen = 0
+        while true {
+            while self.depth > 0 && self.toks[j].kind == "nl" { j += 1 }
+            if seen == k { return self.toks[j] }
+            j += 1
+            seen += 1
+        }
+    }
+
+    fn next(var self) -> lexer.Tok {
+        while self.depth > 0 && self.toks[self.i].kind == "nl" { self.i += 1 }
+        let t = self.toks[self.i]
+        self.i += 1
+        return t
+    }
+
+    fn at(self, text: str) -> bool {
+        let t = self.peek()
+        return (t.kind == "op" || t.kind == "kw") && t.text == text
+    }
+
+    fn at_k(self, text: str, k: int) -> bool {
+        let t = self.peek_at(k)
+        return (t.kind == "op" || t.kind == "kw") && t.text == text
+    }
+
+    fn here(self, msg: str) -> source.Diag { return fail(msg, self.peek()) }
+
+    fn expect(var self, text: str) -> Result<lexer.Tok, source.Diag> {
+        let t = self.next()
+        if t.text != text || (t.kind != "op" && t.kind != "kw") {
+            return Err(fail("expected " + source.py_repr(text) + ", found " + show(t), t))
+        }
+        return Ok(t)
+    }
+
+    # Takes the > that ends type arguments, if it is next. In Option<Option<int>> the lexer sees >> (and in
+    # Option<int>= it sees >=), so the first > is split off and the rest stays as the next token.
+    fn close_angle(var self) -> bool {
+        var j = self.i
+        while self.depth > 0 && self.toks[j].kind == "nl" { j += 1 }
+        let t = self.toks[j]
+        if t.kind != "op" { return false }
+        if t.text == ">" {
+            self.i = j + 1
+            return true
+        }
+        if t.text == ">>" || t.text == ">>>" || t.text == ">=" || t.text == ">>=" || t.text == ">>>=" {
+            self.toks[j] = lexer.Tok { kind: "op", text: t.text.slice(1, len(t.text)), line: t.line, col: t.col + 1, val: lexer.Val.NoVal }
+            self.i = j
+            return true
+        }
+        return false
+    }
+
+    fn name(var self) -> Result<str, source.Diag> {
+        let t = self.next()
+        if t.kind != "name" { return Err(fail("expected a name, found " + show(t), t)) }
+        return Ok(t.text)
+    }
+
+    fn skip_nl(var self) {
+        while self.toks[self.i].kind == "nl" || (self.toks[self.i].kind == "op" && self.toks[self.i].text == ";") {
+            self.i += 1
+        }
+    }
+
+    fn open(var self, text: str) -> Result<int, source.Diag> {
+        let _t = self.expect(text)?
+        self.depth += 1
+        return Ok(0)
+    }
+
+    fn close(var self, text: str) -> Result<int, source.Diag> {
+        let _t = self.expect(text)?  # read while still inside, so a bracket on its own line is found
+        self.depth -= 1
+        return Ok(0)
+    }
+
+    # declarations
+    fn program(var self) -> Result<ast.Program, source.Diag> {
+        var structs: [ast.StructDecl] = []
+        var funcs: [ast.Func] = []
+        var enums: [ast.EnumDecl] = []
+        var methods: [ast.Func] = []
+        var imports: [ast.Import] = []
+        var traits: [ast.TraitDecl] = []
+        var trait_impls: [ast.TraitImpl] = []
+        var components: [ast.Component] = []
+        var themes: [ast.Theme] = []
+        var sites: [ast.Theme] = []
+        var routes: [ast.Route] = []
+        self.skip_nl()
+        while self.peek().kind != "eof" {
+            let t = self.peek()
+            if self.at("import") {
+                self.next()
+                var path: [str] = [self.name()?]
+                while self.at(".") {
+                    self.next()
+                    path.push(self.name()?)
+                }
+                var alias = path[path.len() - 1]
+                if self.at("as") {
+                    self.next()
+                    alias = self.name()?
+                }
+                imports.push(ast.Import { path: strings.join(path, "."), alias: alias, line: t.line })
+                self.skip_nl()
+                continue
+            }
+            let attrs = self.attrs()?
+            var public = false
+            if self.at("pub") {
+                self.next()
+                public = true
+            }
+            var kernel = false
+            var device = false
+            # @kernel fn: a kernel (docs/decisions/0012-gpu.md); @device fn: a function kernels call (decision 0014).
+            # Any other attribute keeps the message below.
+            if attrs.len() == 1 && attrs[0].name == "kernel" && attrs[0].args.len() == 0 && self.at("fn") {
+                kernel = true
+            } else if attrs.len() == 1 && attrs[0].name == "device" && attrs[0].args.len() == 0 && self.at("fn") {
+                device = true
+            } else if attrs.len() > 0 && !(self.at("struct") || self.at("enum")) {
+                return Err(source.diag("an attribute such as @derive(...) goes before a struct, an enum, a field or a variant", attrs[0].line, 0))
+            }
+            if self.at("struct") {
+                var s = self.struct_decl()?
+                s.public = public
+                s.attrs = attrs
+                structs.push(s)
+            } else if self.at("enum") {
+                var e = self.enum_decl()?
+                e.public = public
+                e.attrs = attrs
+                enums.push(e)
+            } else if self.at("trait") {
+                var tr = self.trait_decl()?
+                tr.public = public
+                traits.push(tr)
+            } else if self.at("impl") && !public {
+                let got = self.impl_block()?
+                if got.trait_impl.len() > 0 {
+                    trait_impls.push(got.trait_impl[0])
+                } else {
+                    for m in got.methods { methods.push(m) }
+                }
+            } else if self.at("fn") {
+                var f = self.func(false, false)?
+                f.public = public
+                f.kernel = kernel
+                f.device = device
+                funcs.push(f)
+            } else if self.peek().kind == "name" && self.peek().text == "theme" && self.peek_at(1).kind == "raw" {
+                if public { return Err(self.here("a theme block is the program's own; it takes no pub")) }
+                self.next()
+                let r = self.next()
+                themes.push(ast.Theme { text: r.text, line: r.line, module: [] })
+            } else if self.peek().kind == "name" && self.peek().text == "page" && self.peek_at(1).kind == "str" {
+                if public { return Err(self.here("a page is the program's own; it takes no pub")) }
+                routes.push(self.route()?)
+            } else if self.peek().kind == "name" && self.peek().text == "site" && self.peek_at(1).kind == "raw" {
+                if public { return Err(self.here("a site block is the program's own; it takes no pub")) }
+                self.next()
+                let r = self.next()
+                sites.push(ast.Theme { text: r.text, line: r.line, module: [] })
+            } else if self.peek().kind == "name" && self.peek().text == "component" && self.peek_at(1).kind == "name" {
+                var c = self.component()?
+                c.public = public
+                components.push(c)
+            } else if self.at("extern") {
+                self.next()
+                if self.peek().kind == "name" && self.peek().text == "component" && self.peek_at(1).kind == "name" {
+                    var c = self.extern_component()?
+                    c.public = public
+                    components.push(c)
+                    self.skip_nl()
+                    continue
+                }
+                if !self.at("fn") { return Err(self.here("expected 'fn' after extern")) }
+                var f = self.func(false, true)?
+                f.public = public
+                f.js_from = self.js_from(f.name)?
+                funcs.push(f)
+            } else if public {
+                return Err(self.here("pub goes before fn, struct, enum, trait or component (mark methods pub inside the impl)"))
+            } else {
+                return Err(self.here("expected 'fn', 'struct', 'enum', 'trait', 'impl', 'component' or 'import', found " + show(self.peek())))
+            }
+            self.skip_nl()
+        }
+        return Ok(ast.Program {
+            structs: structs, funcs: funcs, enums: enums, methods: methods, imports: imports, traits: traits,
+            trait_impls: trait_impls, components: components, themes: themes, routes: routes, sites: sites })
+    }
+
+    # Any number of @name or @name(args), each followed by an optional newline.
+    fn attrs(var self) -> Result<[ast.Attr], source.Diag> {
+        var out: [ast.Attr] = []
+        while self.at("@") {
+            let line = self.next().line
+            let name = self.name()?
+            var args: [ast.AttrArg] = []
+            if self.at("(") {
+                let _o = self.open("(")?
+                while !self.at(")") {
+                    var key: [str] = []
+                    if self.peek().kind == "name" && self.at_k("=", 1) {
+                        key.push(self.name()?)
+                        self.next()
+                    }
+                    let t = self.peek()
+                    if t.kind == "str" || t.kind == "int" || t.kind == "float" {
+                        self.next()
+                        match t.val {
+                            IntV(d) => args.push(ast.AttrArg { key: key, kind: "int", val: ast.AttrVal.AInt(d) })
+                            FloatV(f) => args.push(ast.AttrArg { key: key, kind: "float", val: ast.AttrVal.AFloat(f) })
+                            StrV(v) => args.push(ast.AttrArg { key: key, kind: "str", val: ast.AttrVal.AText(v) })
+                            _ => args.push(ast.AttrArg { key: key, kind: t.kind, val: ast.AttrVal.AText(t.text) })
+                        }
+                    } else if t.kind == "kw" && (t.text == "true" || t.text == "false") {
+                        self.next()
+                        args.push(ast.AttrArg { key: key, kind: "bool", val: ast.AttrVal.ABool(t.text == "true") })
+                    } else if t.kind == "name" {
+                        args.push(ast.AttrArg { key: key, kind: "name", val: ast.AttrVal.AText(self.dotted()?) })
+                    } else {
+                        return Err(self.here("expected a name, a string or a number in @" + name + "(...), found " + show(t)))
+                    }
+                    if !self.at(")") { let _c = self.expect(",")? }
+                }
+                let _cl = self.close(")")?
+            }
+            out.push(ast.Attr { name: name, args: args, line: line })
+            self.skip_nl()
+        }
+        return Ok(out)
+    }
+
+    # <T, U: Ord + Eq> after a declared name: the names, and the traits each one must implement.
+    fn tparams(var self) -> Result<TParams, source.Diag> {
+        var out: [str] = []
+        var bounds: [ast.Bound] = []
+        if self.at("<") {
+            self.next()
+            while true {
+                let name = self.name()?
+                out.push(name)
+                if self.at(":") {
+                    self.next()
+                    var traits: [str] = [self.dotted()?]
+                    while self.at("+") {
+                        self.next()
+                        traits.push(self.dotted()?)
+                    }
+                    bounds = set_bound(bounds, name, traits)
+                }
+                if self.close_angle() { break }
+                let _c = self.expect(",")?
+            }
+        }
+        return Ok(TParams { names: out, bounds: bounds })
+    }
+
+    # Name or module.Name.
+    fn dotted(var self) -> Result<str, source.Diag> {
+        var name = self.name()?
+        while self.at(".") {
+            self.next()
+            name = name + "." + self.name()?
+        }
+        return Ok(name)
+    }
+
+    fn enum_decl(var self) -> Result<ast.EnumDecl, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        let tp = self.tparams()?
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var variants: [ast.Variant] = []
+        var vattrs: [ast.NamedAttrs] = []
+        self.skip_nl()
+        while !self.at("}") {
+            let got = self.attrs()?
+            let vl = self.peek().line
+            let vname = self.name()?
+            if got.len() > 0 { put_attrs(vattrs, vname, got) }
+            var types: [ast.Type] = []
+            if self.at("(") {
+                let _o = self.open("(")?
+                while !self.at(")") {
+                    types.push(self.ty()?)
+                    if !self.at(")") { let _c = self.expect(",")? }
+                }
+                let _cl = self.close(")")?
+            }
+            variants.push(ast.Variant { name: vname, types: types, line: vl })
+            if self.at(",") { self.next() }
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        return Ok(ast.EnumDecl { name: name, variants: variants, tparams: tp.names, public: false, bounds: tp.bounds, line: line, attrs: [], variant_attrs: vattrs })
+    }
+
+    # impl Type { ... } gives its methods; impl Trait for Type { ... } gives a TraitImpl.
+    fn impl_block(var self) -> Result<Impl, source.Diag> {
+        let line = self.next().line
+        var owner = self.dotted()?
+        var tp = self.tparams()?
+        var trait_name = ""
+        var is_trait = false
+        if self.at("for") {
+            self.next()
+            if tp.names.len() > 0 {
+                return Err(self.here("a trait takes no type arguments; put them on the type: impl Show for Stack<T>"))
+            }
+            trait_name = owner
+            is_trait = true
+            owner = self.dotted()?
+            tp = self.tparams()?
+        }
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var out: [ast.Func] = []
+        self.skip_nl()
+        while !self.at("}") {
+            var public = false
+            if self.at("pub") {
+                self.next()
+                public = true
+            }
+            if !self.at("fn") { return Err(self.here("expected 'fn' inside impl, found " + show(self.peek()))) }
+            var f = self.func(true, false)?
+            f.public = public || is_trait
+            f.owner = owner
+            f.owner_params = tp.names
+            f.owner_bounds = tp.bounds
+            f.trait_name = trait_name
+            if f.tparams.len() > 0 {
+                return Err(self.here("method " + f.name + " cannot have type parameters of its own yet; put them on the impl"))
+            }
+            out.push(f)
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        if is_trait {
+            let ti = ast.TraitImpl { trait_name: trait_name, owner: owner, owner_params: tp.names, owner_bounds: tp.bounds, methods: out, line: line }
+            return Ok(Impl { trait_impl: [ti], methods: [] })
+        }
+        return Ok(Impl { trait_impl: [], methods: out })
+    }
+
+    fn trait_decl(var self) -> Result<ast.TraitDecl, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        if self.at("<") {
+            return Err(self.here("a trait takes no type parameters; put them on the types that implement it"))
+        }
+        var supers: [str] = []
+        if self.at(":") {  # trait Ord: Eq + Show
+            self.next()
+            supers.push(self.dotted()?)
+            while self.at("+") {
+                self.next()
+                supers.push(self.dotted()?)
+            }
+        }
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var methods: [ast.Func] = []
+        self.skip_nl()
+        while !self.at("}") {
+            if !self.at("fn") { return Err(self.here("expected 'fn' inside trait, found " + show(self.peek()))) }
+            self.trait_sig = true
+            let got = self.func(true, false)
+            self.trait_sig = false
+            var f = got?
+            if f.tparams.len() > 0 {
+                return Err(self.here("trait method " + f.name + " takes no type parameters of its own; use Self or a bounded type"))
+            }
+            f.trait_name = name
+            f.public = true
+            methods.push(f)
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        return Ok(ast.TraitDecl { name: name, methods: methods, public: false, supers: supers, line: line })
+    }
+
+    fn struct_decl(var self) -> Result<ast.StructDecl, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        let tp = self.tparams()?
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var fields: [ast.FieldDecl] = []
+        var fattrs: [ast.NamedAttrs] = []
+        self.skip_nl()
+        while !self.at("}") {
+            let got = self.attrs()?
+            let fl = self.peek().line
+            let fname = self.name()?
+            if got.len() > 0 { put_attrs(fattrs, fname, got) }
+            let _c = self.expect(":")?
+            fields.push(ast.FieldDecl { name: fname, ty: self.ty()?, line: fl })
+            if self.at(",") { self.next() }
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        return Ok(ast.StructDecl { name: name, fields: fields, tparams: tp.names, public: false, bounds: tp.bounds, line: line, attrs: [], field_attrs: fattrs })
+    }
+
+    fn func(var self, method: bool, is_ext: bool) -> Result<ast.Func, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        let tp = self.tparams()?
+        let _o = self.open("(")?
+        var params: [ast.Param] = []
+        var self_mode = ""
+        if method && self.at("var") && self.peek_at(1).kind == "name" && self.peek_at(1).text == "self" {
+            self.next()
+            self.next()
+            self_mode = "var"
+        } else if method && self.peek().kind == "name" && self.peek().text == "self" {
+            self.next()
+            self_mode = "let"
+        }
+        if self_mode != "" && !self.at(")") { let _c = self.expect(",")? }
+        while !self.at(")") {
+            let pname = self.name()?
+            let _c = self.expect(":")?
+            params.push(ast.Param { name: pname, ty: [self.ty()?] })
+            if !self.at(")") { let _c2 = self.expect(",")? }
+        }
+        let _cl = self.close(")")?
+        var ret: [ast.Type] = []
+        if self.at("->") {
+            self.next()
+            ret.push(self.ty()?)
+        }
+        if is_ext {
+            if tp.names.len() > 0 { return Err(self.here("an extern function cannot be generic")) }
+            return Ok(func_node(name, params, ret, [], true, "", tp.names, true, [], line))
+        }
+        if method && self.trait_sig && !self.at("{") {  # a trait method without a default body
+            return Ok(func_node(name, params, ret, [], false, self_mode, tp.names, false, tp.bounds, line))
+        }
+        let body = self.block()?
+        return Ok(func_node(name, params, ret, body, true, self_mode, tp.names, false, tp.bounds, line))
+    }
+
+    # components
+    # component Name(prop: T, size: int = 16) { state, let, fn, on ..., view { markup } }
+    fn component(var self) -> Result<ast.Component, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        let first = name.slice(0, 1)
+        if first.upper() != first || first.lower() == first {
+            return Err(self.here("a component's name starts with a capital letter, like " + first.upper() + name.slice(1, len(name))))
+        }
+        let params = self.cparams()?
+        var states: [ast.State] = []
+        var lets: [ast.Stmt] = []
+        var fns: [ast.Func] = []
+        var handlers: [ast.Handler] = []
+        var view: [ast.Markup] = []
+        var has_view = false
+        var style = ""
+        var style_line = 0
+        self.skip_nl()
+        let _b = self.expect("{")?
+        self.skip_nl()
+        while !self.at("}") {
+            let t = self.peek()
+            if t.kind == "eof" { return Err(self.here("missing '}' at the end of the component")) }
+            if t.kind == "name" && t.text == "state" && self.peek_at(1).kind == "name" {
+                self.next()
+                let sname = self.name()?
+                var sty: [ast.Type] = []
+                if self.at(":") {
+                    self.next()
+                    sty.push(self.ty()?)
+                }
+                let _e = self.expect("=")?
+                states.push(ast.State { name: sname, ty: sty, value: self.expr(false)?, line: t.line })
+            } else if self.at("let") {
+                lets.push(self.stmt()?)
+            } else if self.at("var") {
+                return Err(self.here("a component keeps changing values in 'state', not 'var'"))
+            } else if self.at("fn") {
+                fns.push(self.func(false, false)?)
+            } else if t.kind == "name" && t.text == "on" {
+                handlers.push(self.handler()?)
+            } else if t.kind == "name" && t.text == "style" && self.peek_at(1).kind == "raw" {
+                if style_line > 0 { return Err(self.here("a component has one style block")) }
+                self.next()
+                let r = self.next()
+                style = r.text
+                style_line = r.line
+            } else if t.kind == "name" && t.text == "view" {
+                if has_view { return Err(self.here("a component has one view")) }
+                self.next()
+                if !self.at("{") { return Err(self.here("expected '{' after view")) }
+                self.next()
+                view = self.children(t)?
+                has_view = true
+                let _e = self.expect("}")?
+            } else {
+                return Err(self.here("expected state, let, fn, on or view in a component, found " + show(t)))
+            }
+            let nt = self.peek()
+            if !(nt.kind == "nl" || (nt.kind == "op" && (nt.text == ";" || nt.text == "}"))) {
+                return Err(fail("expected the end of the line, found " + show(nt), nt))
+            }
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        if !has_view {
+            return Err(source.diag("component " + name + " has no view", line, 1))
+        }
+        return Ok(ast.Component {
+            name: name, params: params, states: states, lets: lets, funcs: fns, handlers: handlers, view: view,
+            style: style, style_line: style_line, public: false, line: line, module: [], extern_from: "" })
+    }
+
+    # page "/path" => Component ["title"]
+    fn route(var self) -> Result<ast.Route, source.Diag> {
+        let line = self.next().line
+        let p = self.next()
+        var path = ""
+        match lit_of(p) {
+            LStr(text) => { path = text }
+            _ => {}
+        }
+        if !(path == "*" || path.starts_with("/")) {
+            return Err(fail("a page's path starts with /, like \"/about\", or is \"*\" for the page shown when no path matches", p))
+        }
+        let _a = self.expect("=>")?
+        var comp = self.name()?
+        while self.at(".") {
+            self.next()
+            comp = comp + "." + self.name()?
+        }
+        var title = ""
+        if self.peek().kind == "str" {
+            match lit_of(self.next()) {
+                LStr(text) => { title = text }
+                _ => {}
+            }
+        }
+        return Ok(ast.Route { path: path, comp: comp, title: title, line: line })
+    }
+
+    # A component's props: (name: T = default, ...).
+    fn cparams(var self) -> Result<[ast.CParam], source.Diag> {
+        let _o = self.open("(")?
+        var params: [ast.CParam] = []
+        while !self.at(")") {
+            let pt = self.peek()
+            let pname = self.name()?
+            let _c = self.expect(":")?
+            let ptype = self.ty()?
+            var default: [ast.Expr] = []
+            if self.at("=") {
+                self.next()
+                default.push(self.expr(false)?)
+            }
+            params.push(ast.CParam { name: pname, ty: ptype, default: default, line: pt.line })
+            if !self.at(")") { let _c2 = self.expect(",")? }
+        }
+        let _cl = self.close(")")?
+        return Ok(params)
+    }
+
+    # extern component Name(props) from "module": a React component from npm or a file of the project (decision
+    # 0020), used in markup like any other. `from "module" as "motion.div"` takes a member of an export, and
+    # `tag "mesh"` an element the renderer knows by name (react-three-fiber's objects, a custom element). The
+    # component keeps where it comes from in extern_from: the module, the module and a newline and the member path,
+    # or "<" and the tag.
+    fn extern_component(var self) -> Result<ast.Component, source.Diag> {
+        let line = self.next().line
+        let name = self.name()?
+        let first = name.slice(0, 1)
+        if first.upper() != first || first.lower() == first {
+            return Err(self.here("a component's name starts with a capital letter, like " + first.upper() + name.slice(1, len(name))))
+        }
+        let params = self.cparams()?
+        let f = self.peek()
+        let is_from = f.kind == "name" && f.text == "from"
+        let is_tag = f.kind == "name" && f.text == "tag"
+        if !is_from && !is_tag {
+            return Err(self.here("an extern component says where it comes from: extern component " + name + "(...) from \"module\", or tag \"name\""))
+        }
+        self.next()
+        let m = self.next()
+        var from = ""
+        if m.kind == "str" {
+            match lit_of(m) {
+                LStr(text) => { from = text }
+                _ => {}
+            }
+        }
+        if is_tag {
+            if !tag_name_ok(from) {
+                return Err(fail("expected the element's name as a string after tag, like \"mesh\" or \"model-viewer\"", m))
+            }
+            from = "<" + from
+        } else {
+            if from == "" || from.contains("\n") || from.starts_with("<") {
+                return Err(fail("expected the module as a string after from, like \"@/components/ui/button\"", m))
+            }
+            if self.at("as") {
+                self.next()
+                let p = self.next()
+                var path = ""
+                if p.kind == "str" {
+                    match lit_of(p) {
+                        LStr(text) => { path = text }
+                        _ => {}
+                    }
+                }
+                if !member_path_ok(path) {
+                    return Err(fail("expected the export as a string after as, like \"motion.div\"", p))
+                }
+                from = from + "\n" + path
+            }
+        }
+        return Ok(ast.Component {
+            name: name, params: params, states: [], lets: [], funcs: [], handlers: [], view: [], style: "",
+            style_line: 0, public: false, line: line, module: [], extern_from: from })
+    }
+
+    # After an extern fn's signature, `from "module"` and `as "member.path"`: a JavaScript function a web program
+    # calls (decision 0020). The module, a newline and the export's path; "" when there is no from.
+    fn js_from(var self, name: str) -> Result<str, source.Diag> {
+        let f = self.peek()
+        if !(f.kind == "name" && f.text == "from") { return Ok("") }
+        self.next()
+        let m = self.next()
+        var from = ""
+        if m.kind == "str" {
+            match lit_of(m) {
+                LStr(text) => { from = text }
+                _ => {}
+            }
+        }
+        if from == "" || from.contains("\n") || from.starts_with("<") {
+            return Err(fail("expected the module as a string after from, like \"./lib/analytics\"", m))
+        }
+        var path = name
+        if self.at("as") {
+            self.next()
+            let p = self.next()
+            path = ""
+            if p.kind == "str" {
+                match lit_of(p) {
+                    LStr(text) => { path = text }
+                    _ => {}
+                }
+            }
+            if !member_path_ok(path) { return Err(fail("expected the export as a string after as, like \"gsap.to\"", p)) }
+        }
+        return Ok(from + "\n" + path)
+    }
+
+    fn handler(var self) -> Result<ast.Handler, source.Diag> {
+        let line = self.next().line
+        let t = self.next()
+        if t.kind != "name" || !(t.text == "mount" || t.text == "unmount" || t.text == "change") {
+            return Err(fail("expected mount, unmount or change after 'on', found " + show(t), t))
+        }
+        var target: [str] = []
+        if t.text == "change" {
+            let _o = self.open("(")?
+            target.push(self.name()?)
+            let _c = self.close(")")?
+        }
+        return Ok(ast.Handler { event: t.text, target: target, body: self.block()?, line: line })
+    }
+
+    # Markup up to a '}' or a closing tag, which are left for the caller.
+    fn children(var self, opened: lexer.Tok) -> Result<[ast.Markup], source.Diag> {
+        var out: [ast.Markup] = []
+        while true {
+            let t = self.peek()
+            if t.kind == "eof" { return Err(fail("missing '}' at the end of the markup", opened)) }
+            if t.kind == "tag_close" || (t.kind == "op" && t.text == "}") { return Ok(out) }
+            if t.kind == "tag_open" {
+                out.push(self.element()?)
+            } else if t.kind == "text" {
+                self.next()
+                out.push(ast.Markup.Text(tok_str(t), t.line))
+            } else if t.kind == "op" && t.text == "{" {
+                self.next()
+                if self.peek().kind == "op" && self.peek().text == "<" {
+                    return Err(self.here("markup cannot go inside { }; to show markup conditionally or in a loop, start a line with if or for"))
+                }
+                self.depth += 1
+                let e = self.expr(false)?
+                let _c = self.close("}")?
+                out.push(ast.Markup.Embed(e, t.line))
+            } else if t.kind == "kw" && t.text == "if" {
+                out.push(self.markup_if()?)
+            } else if t.kind == "kw" && t.text == "for" {
+                self.next()
+                let v = self.name()?
+                let _i = self.expect("in")?
+                let a = self.expr(true)?
+                var hi: [ast.Expr] = []
+                if self.at("..") {
+                    self.next()
+                    hi.push(self.expr(true)?)
+                }
+                out.push(ast.Markup.MFor(v, a, hi, self.markup_block()?, t.line))
+            } else {
+                return Err(fail("expected markup, found " + show(t), t))
+            }
+        }
+        return Ok(out)
+    }
+
+    # Spaces next to the braces of a markup block are not text, and text left empty is dropped.
+    fn markup_block(var self) -> Result<[ast.Markup], source.Diag> {
+        let t = self.expect("{")?
+        let body = self.children(t)?
+        let _e = self.expect("}")?
+        var out: [ast.Markup] = []
+        for i in 0..body.len() {
+            match body[i] {
+                Text(v, l) => {
+                    var s = v
+                    if i == 0 { s = trim_start(s) }
+                    if i == body.len() - 1 { s = trim_end(s) }
+                    if s != "" { out.push(ast.Markup.Text(s, l)) }
+                }
+                _ => out.push(body[i])
+            }
+        }
+        return Ok(out)
+    }
+
+    fn markup_if(var self) -> Result<ast.Markup, source.Diag> {
+        let line = self.next().line
+        let cond = self.expr(true)?
+        let then = self.markup_block()?
+        var other: [ast.Markup] = []
+        if self.at("else") {
+            self.next()
+            if self.at("if") {
+                other.push(self.markup_if()?)
+            } else {
+                other = self.markup_block()?
+            }
+        }
+        return Ok(ast.Markup.MIf(cond, then, other, line))
+    }
+
+    fn element(var self) -> Result<ast.Markup, source.Diag> {
+        let t = self.next()
+        let tag = tok_str(t)
+        var attrs: [ast.MAttr] = []
+        var seen: [str] = []
+        while self.peek().kind == "attr" {
+            let a = self.next()
+            let an = tok_str(a)
+            for s in seen {
+                if s == an { return Err(fail("<" + tag + "> has " + an + " twice", a)) }
+            }
+            seen.push(an)
+            if !self.at("=") {  # <input disabled />
+                attrs.push(ast.MAttr { name: an, value: ast.Expr.Lit(ast.LitVal.LBool(true), a.line), line: a.line })
+                continue
+            }
+            self.next()
+            let v = self.next()
+            if v.kind == "str" {
+                attrs.push(ast.MAttr { name: an, value: ast.Expr.Lit(lit_of(v), v.line), line: a.line })
+            } else {  # '{'
+                self.depth += 1
+                attrs.push(ast.MAttr { name: an, value: self.expr(false)?, line: a.line })
+                let _c = self.close("}")?
+            }
+        }
+        let end = self.next()
+        if end.kind != "mk" { return Err(fail("expected '>' or '/>', found " + show(end), end)) }
+        if end.text == "/>" { return Ok(ast.Markup.Element(tag, attrs, [], t.line)) }
+        let children = self.children(t)?
+        let c = self.next()
+        let at_line = str(t.line % source.stride())
+        if c.kind != "tag_close" {
+            return Err(fail("<" + tag + "> on line " + at_line + " is not closed (expected </" + tag + ">)", c))
+        }
+        if tok_str(c) != tag {
+            return Err(fail("expected </" + tag + "> to close <" + tag + "> on line " + at_line + ", found </" + tok_str(c) + ">", c))
+        }
+        return Ok(ast.Markup.Element(tag, attrs, children, t.line))
+    }
+
+    fn ty(var self) -> Result<ast.Type, source.Diag> {
+        let t = self.peek()
+        if self.at("fn") {
+            self.next()
+            let _o = self.open("(")?
+            var ps: [ast.Type] = []
+            while !self.at(")") {
+                ps.push(self.ty()?)
+                if !self.at(")") { let _c = self.expect(",")? }
+            }
+            let _cl = self.close(")")?
+            var ret: [ast.Type] = []
+            if self.at("->") {
+                self.next()
+                ret.push(self.ty()?)
+            }
+            return Ok(ast.Type.TFn(ps, ret, t.line))
+        }
+        if self.at("{") {
+            let _o = self.open("{")?
+            let k = self.ty()?
+            let _c = self.expect(":")?
+            let v = self.ty()?
+            let _cl = self.close("}")?
+            return Ok(ast.Type.TMap([k, v], t.line))
+        }
+        if self.at("[") {
+            let _o = self.open("[")?
+            let elem = self.ty()?
+            let _cl = self.close("]")?
+            return Ok(ast.Type.TList([elem], t.line))
+        }
+        var name = self.name()?
+        while self.at(".") {  # geometry.Point: a type from another module
+            self.next()
+            name = name + "." + self.name()?
+        }
+        var args: [ast.Type] = []
+        if self.at("<") {
+            self.next()
+            while true {
+                args.push(self.ty()?)
+                if self.close_angle() { break }
+                let _c = self.expect(",")?
+            }
+        }
+        return Ok(ast.Type.TName(name, args, t.line))
+    }
+
+    # statements
+    fn block(var self) -> Result<[ast.Stmt], source.Diag> {
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var body: [ast.Stmt] = []
+        self.skip_nl()
+        while !self.at("}") {
+            if self.peek().kind == "eof" { return Err(self.here("missing '}'")) }
+            body.push(self.stmt()?)
+            let t = self.peek()
+            if !(t.kind == "nl" || (t.kind == "op" && (t.text == ";" || t.text == "}"))) {
+                return Err(fail("expected the end of the statement, found " + show(t), t))
+            }
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        return Ok(body)
+    }
+
+    fn stmt(var self) -> Result<ast.Stmt, source.Diag> {
+        let t = self.peek()
+        let line = t.line
+        if self.at("let") || self.at("var") {
+            let mutable = self.next().text == "var"
+            let name = self.name()?
+            var ty: [ast.Type] = []
+            if self.at(":") {
+                self.next()
+                ty.push(self.ty()?)
+            }
+            let _eq = self.expect("=")?
+            let value = self.expr(false)?
+            return Ok(ast.Stmt.Let(name, mutable, ty, value, line))
+        }
+        if self.at("if") { return self.if_stmt() }
+        if self.at("match") { return self.match_stmt() }
+        if self.at("while") {
+            self.next()
+            let cond = self.expr(true)?
+            let body = self.block()?
+            return Ok(ast.Stmt.While(cond, body, line))
+        }
+        if self.at("for") {
+            self.next()
+            let var_name = self.name()?
+            let _in = self.expect("in")?
+            let a = self.expr(true)?
+            if self.at("..") {
+                self.next()
+                let hi = self.expr(true)?
+                let body = self.block()?
+                return Ok(ast.Stmt.ForRange(var_name, a, hi, body, line))
+            }
+            let body = self.block()?
+            return Ok(ast.Stmt.ForEach(var_name, a, body, line))
+        }
+        if self.at("return") {
+            self.next()
+            let nt = self.peek()
+            if nt.kind == "nl" || nt.kind == "eof" || (nt.kind == "op" && (nt.text == ";" || nt.text == "}")) {
+                return Ok(ast.Stmt.Return([], line))
+            }
+            let value = self.expr(false)?
+            return Ok(ast.Stmt.Return([value], line))
+        }
+        if self.at("break") {
+            self.next()
+            return Ok(ast.Stmt.Break(line))
+        }
+        if self.at("continue") {
+            self.next()
+            return Ok(ast.Stmt.Continue(line))
+        }
+        let e = self.expr(false)?
+        let p = self.peek()
+        if p.kind == "op" && is_assign_op(p.text) {
+            let op = self.next().text
+            if !assignable(e) { return Err(fail("only a name, a field or a list element can be assigned to", t)) }
+            let value = self.expr(false)?
+            return Ok(ast.Stmt.Assign(e, op, value, line))
+        }
+        return Ok(ast.Stmt.ExprStmt(e, line))
+    }
+
+    fn match_stmt(var self) -> Result<ast.Stmt, source.Diag> {
+        let line = self.next().line
+        let subject = self.expr(true)?
+        self.skip_nl()
+        let _b = self.expect("{")?
+        var arms: [ast.Arm] = []
+        self.skip_nl()
+        while !self.at("}") {
+            if self.peek().kind == "eof" { return Err(self.here("missing '}'")) }
+            let pat = self.pattern()?
+            let _arrow = self.expect("=>")?
+            var body: [ast.Stmt] = []
+            if self.at("{") {
+                body = self.block()?
+            } else {
+                body.push(self.stmt()?)
+            }
+            arms.push(ast.Arm { pat: pat, body: body })
+            if self.at(",") { self.next() }
+            self.skip_nl()
+        }
+        let _e = self.expect("}")?
+        return Ok(ast.Stmt.Match(subject, arms, line))
+    }
+
+    fn pattern(var self) -> Result<ast.Pattern, source.Diag> {
+        let t = self.peek()
+        if t.kind == "int" || t.kind == "float" || t.kind == "str" || (t.kind == "kw" && (t.text == "true" || t.text == "false")) || self.at("-") {
+            let e = self.unary(true)?
+            match e {
+                Lit(_, _) => return Ok(ast.Pattern.PLit(e, t.line))
+                _ => return Err(fail("a pattern is a variant, a literal or _", t))
+            }
+        }
+        var name = self.name()?
+        if name == "_" { return Ok(ast.Pattern.PWild(t.line)) }
+        if self.at(".") {  # Shape.Circle(r) is the same as Circle(r)
+            self.next()
+            name = self.name()?
+        }
+        var binds: [str] = []
+        if self.at("(") {
+            let _o = self.open("(")?
+            while !self.at(")") {
+                binds.push(self.name()?)
+                if !self.at(")") { let _c = self.expect(",")? }
+            }
+            let _cl = self.close(")")?
+        }
+        return Ok(ast.Pattern.PVariant(name, binds, t.line))
+    }
+
+    fn if_stmt(var self) -> Result<ast.Stmt, source.Diag> {
+        let line = self.next().line
+        let cond = self.expr(true)?
+        let then_body = self.block()?
+        var other: [ast.Stmt] = []
+        var j = self.i
+        while self.toks[j].kind == "nl" { j += 1 }
+        if self.toks[j].kind == "kw" && self.toks[j].text == "else" {
+            self.i = j + 1
+            if self.at("if") {
+                other.push(self.if_stmt()?)
+            } else {
+                other = self.block()?
+            }
+        }
+        return Ok(ast.Stmt.If(cond, then_body, other, line))
+    }
+
+    # expressions
+    fn expr(var self, ns: bool) -> Result<ast.Expr, source.Diag> { return self.binary(0, ns) }
+
+    fn binary(var self, level: int, ns: bool) -> Result<ast.Expr, source.Diag> {
+        if level == levels() { return self.unary(ns) }
+        var a = self.binary(level + 1, ns)?
+        while true {
+            let p = self.peek()
+            if p.kind != "op" || op_level(p.text) != level { break }
+            let t = self.next()
+            let b = self.binary(level + 1, ns)?
+            a = ast.Expr.Binary(t.text, [a, b], t.line)
+        }
+        return Ok(a)
+    }
+
+    fn unary(var self, ns: bool) -> Result<ast.Expr, source.Diag> {
+        if self.at("-") || self.at("!") || self.at("~") {
+            let t = self.next()
+            let a = self.unary(ns)?
+            if t.text == "-" {
+                match a {
+                    Lit(v, _) => {
+                        match v {
+                            LInt(s) => {
+                                if s != "-9223372036854775808" { return Ok(ast.Expr.Lit(ast.LitVal.LInt(neg_int(s)), t.line)) }
+                            }
+                            LFloat(f) => {
+                                if f != -9223372036854775808.0 { return Ok(ast.Expr.Lit(ast.LitVal.LFloat(-f), t.line)) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(ast.Expr.Unary(t.text, [a], t.line))
+        }
+        return self.postfix(ns)
+    }
+
+    fn postfix(var self, ns: bool) -> Result<ast.Expr, source.Diag> {
+        var e = self.atom(ns)?
+        while true {
+            if self.at(".") {
+                let t = self.next()
+                let name = self.name()?
+                if self.at("(") {
+                    let args = self.args()?
+                    e = ast.Expr.Method([e], name, args, t.line)
+                } else if !ns && self.at("{") && is_upper_start(name) && is_name(e) {
+                    e = self.struct_lit(name_of(e) + "." + name, t.line)?  # geometry.Point { ... }
+                } else {
+                    e = ast.Expr.Field([e], name, t.line)
+                }
+            } else if self.at("[") {
+                let t = self.peek()
+                let _o = self.open("[")?
+                let idx = self.expr(false)?
+                let _cl = self.close("]")?
+                e = ast.Expr.Index([e, idx], t.line)
+            } else if self.at("?") {
+                let t = self.next()
+                e = ast.Expr.Try([e], t.line)
+            } else if self.at("(") && !is_name(e) {  # make_adder(2)(3), handlers[0](x)
+                let t = self.peek()
+                let args = self.args()?
+                e = ast.Expr.Invoke([e], args, t.line)
+            } else {
+                return Ok(e)
+            }
+        }
+    }
+
+    fn args(var self) -> Result<[ast.Expr], source.Diag> {
+        let _o = self.open("(")?
+        var out: [ast.Expr] = []
+        while !self.at(")") {
+            out.push(self.expr(false)?)
+            if !self.at(")") { let _c = self.expect(",")? }
+        }
+        let _cl = self.close(")")?
+        return Ok(out)
+    }
+
+    fn atom(var self, ns: bool) -> Result<ast.Expr, source.Diag> {
+        let t = self.next()
+        if t.kind == "int" || t.kind == "float" || t.kind == "str" || t.kind == "bytes" {
+            return Ok(ast.Expr.Lit(lit_of(t), t.line))
+        }
+        if t.kind == "kw" && (t.text == "true" || t.text == "false") {
+            return Ok(ast.Expr.Lit(ast.LitVal.LBool(t.text == "true"), t.line))
+        }
+        if t.kind == "kw" && t.text == "fn" { return self.lambda_expr(t) }
+        if t.kind == "op" && t.text == "(" {
+            self.depth += 1
+            let e = self.expr(false)?
+            let _cl = self.close(")")?
+            return Ok(e)
+        }
+        if t.kind == "op" && t.text == "[" {
+            self.depth += 1
+            var items: [ast.Expr] = []
+            while !self.at("]") {
+                items.push(self.expr(false)?)
+                if !self.at("]") { let _c = self.expect(",")? }
+            }
+            let _cl = self.close("]")?
+            return Ok(ast.Expr.ListLit(items, t.line))
+        }
+        if t.kind == "op" && t.text == "{" && !ns {
+            self.depth += 1
+            var keys: [ast.Expr] = []
+            var values: [ast.Expr] = []
+            while !self.at("}") {
+                keys.push(self.expr(false)?)
+                let _c = self.expect(":")?
+                values.push(self.expr(false)?)
+                if !self.at("}") { let _c2 = self.expect(",")? }
+            }
+            let _cl = self.close("}")?
+            return Ok(ast.Expr.MapLit(keys, values, t.line))
+        }
+        if t.kind == "name" {
+            if self.at("(") {
+                let args = self.args()?
+                return Ok(ast.Expr.Call(t.text, args, t.line))
+            }
+            if !ns && self.at("{") && is_upper_start(t.text) { return self.struct_lit(t.text, t.line) }
+            return Ok(ast.Expr.Name(t.text, t.line))
+        }
+        return Err(fail("expected a value, found " + show(t), t))
+    }
+
+    # fn(x: int, y) -> int { ... }   or   fn(x) => x * 2
+    fn lambda_expr(var self, t: lexer.Tok) -> Result<ast.Expr, source.Diag> {
+        let _o = self.open("(")?
+        var params: [ast.Param] = []
+        while !self.at(")") {
+            let pname = self.name()?
+            var ptype: [ast.Type] = []
+            if self.at(":") {
+                self.next()
+                ptype.push(self.ty()?)
+            }
+            params.push(ast.Param { name: pname, ty: ptype })
+            if !self.at(")") { let _c = self.expect(",")? }
+        }
+        let _cl = self.close(")")?
+        var ret: [ast.Type] = []
+        if self.at("->") {
+            self.next()
+            ret.push(self.ty()?)
+        }
+        if self.at("=>") {
+            self.next()
+            let e = self.expr(false)?
+            let pt = self.peek()
+            if pt.kind == "op" && (pt.text == "=" || pt.text == "+=" || pt.text == "-=" || pt.text == "*=" || pt.text == "/=" || pt.text == "%=") {
+                let op = self.next().text  # fn(v) => draft = v: one assignment as the body
+                if !assignable(e) { return Err(fail("only a name, a field or a list element can be assigned to", t)) }
+                let value = self.expr(false)?
+                let one = ast.LambdaE { params: params, ret: ret, body: [ast.Stmt.Assign(e, op, value, ast.expr_line(e))], short: false }
+                return Ok(ast.Expr.Lambda(one, t.line))
+            }
+            let short = ast.LambdaE { params: params, ret: ret, body: [ast.Stmt.ExprStmt(e, ast.expr_line(e))], short: true }
+            return Ok(ast.Expr.Lambda(short, t.line))
+        }
+        let saved = self.depth  # a block inside ( ) still has statements
+        self.depth = 0
+        let body = self.block()?
+        self.depth = saved
+        return Ok(ast.Expr.Lambda(ast.LambdaE { params: params, ret: ret, body: body, short: false }, t.line))
+    }
+
+    fn struct_lit(var self, name: str, line: int) -> Result<ast.Expr, source.Diag> {
+        let _o = self.open("{")?
+        var names: [str] = []
+        var values: [ast.Expr] = []
+        while !self.at("}") {
+            names.push(self.name()?)
+            let _c = self.expect(":")?
+            values.push(self.expr(false)?)
+            if !self.at("}") { let _c2 = self.expect(",")? }
+        }
+        let _cl = self.close("}")?
+        return Ok(ast.Expr.StructLit(name, names, values, line))
+    }
+}
+
+# The syntax tree of src. base is added to every line, as in lexer.lex.
+pub fn parse(src: str, base: int) -> Result<ast.Program, source.Diag> {
+    let toks = lexer.lex(src, base)?
+    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false }
+    return p.program()
+}
+
+# The syntax tree of generated source whose line i (from 1) stands for source line origins[i - 1], as @derive writes.
+pub fn parse_mapped(src: str, origins: [int]) -> Result<ast.Program, source.Diag> {
+    var toks = lexer.lex(src, 0)?
+    for i in 0..toks.len() {
+        let l = toks[i].line
+        if l > 0 && l <= origins.len() { toks[i].line = origins[l - 1] }
+    }
+    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false }
+    return p.program()
+}
+
+# An element name for `extern component ... tag "..."`: a letter and then letters, digits and dashes, starting in
+# lower case (meshStandardMaterial, model-viewer).
+fn tag_name_ok(t: str) -> bool {
+    if t == "" { return false }
+    let first = t.slice(0, 1)
+    if !(first >= "a" && first <= "z") { return false }
+    for i in 0..t.len() {
+        let c = t.slice(i, i + 1)
+        let ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "-"
+        if !ok { return false }
+    }
+    return true
+}
+
+# An export and its members for `from "module" as "..."`: names joined by dots (motion.div, default).
+fn member_path_ok(p: str) -> bool {
+    if p == "" { return false }
+    for part in p.split(".") {
+        if part == "" { return false }
+        for i in 0..part.len() {
+            let c = part.slice(i, i + 1)
+            var ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" || c == "$"
+            if i > 0 { ok = ok || (c >= "0" && c <= "9") }
+            if !ok { return false }
+        }
+    }
+    return true
+}

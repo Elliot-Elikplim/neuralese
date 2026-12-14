@@ -1,0 +1,21 @@
+# Moved from tests/std/test_bits.py. Format: tests/runner/README.md.
+=== test_bits
+--- src
+import std.bits
+fn main() {
+    print(bits.rotl32(0x8000_0001, 1), bits.rotr32(1, 1), bits.rotl32(0x1234_5678, 32), bits.rotl32(-1, 5), bits.rotr32(0x1_0000_0001, 1))
+    print(bits.rotl64(1 << 63, 1), bits.rotr64(1, 1) == 1 << 63, bits.rotl64(0x0123, 64), bits.rotl64(0xf, 62), bits.rotr64(-2, 65))
+    print(bits.wrapping_add(0x7fff_ffff_ffff_ffff, 1) == 1 << 63, bits.wrapping_sub(1 << 63, 1), bits.wrapping_mul(0x1_0000_0000, 0x1_0000_0000), bits.wrapping_mul(-1, -1))
+    print(bits.popcount(0xff), bits.popcount(-1), bits.popcount(0), bits.leading_zeros(1), bits.leading_zeros(-1), bits.leading_zeros(0), bits.trailing_zeros(8), bits.trailing_zeros(1 << 63), bits.trailing_zeros(0))
+    print(bits.ult(1, -1), bits.ult(-1, 1), bits.ult(3, 3), bits.ucmp(-2, -1), bits.ucmp(5, 5), bits.ucmp(1 << 63, 1))
+    print(bits.hex(255), bits.hex(-1), bits.hex(0), bits.hex(1 << 63), bits.hex(0x0102_0304))
+    print(bits.bit(5, 2), bits.bit(-1, 63), bits.set_bit(0, 63), bits.clear_bit(-1, 0), bits.u32(-1), bits.u32(0x1_2345_6789))
+}
+--- out
+3 2147483648 305419896 4294967295 2147483648
+1 true 291 -4611686018427387901 9223372036854775807
+true 9223372036854775807 0 1
+8 64 0 63 0 64 3 63 64
+true false false -1 0 1
+ff ffffffffffffffff 0 8000000000000000 1020304
+1 1 -9223372036854775808 -2 4294967295 591751049

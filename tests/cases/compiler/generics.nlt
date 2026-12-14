@@ -1,0 +1,210 @@
+# Moved from tests/compiler/test_generics.py. Format: tests/runner/README.md.
+=== test_generic_struct_with_methods_and_maps
+--- src
+
+struct Counter<K: Hash> { counts: {K: int} }
+impl Counter<K> {
+    fn new() -> Counter<K> {
+        let m: {K: int} = {}
+        return Counter { counts: m }
+    }
+    fn add(var self, k: K) { self.counts[k] = self.counts.get(k, 0) + 1 }
+    fn top(self) -> Option<K> {
+        var best: Option<K> = None
+        var n = 0
+        for k in self.counts {
+            if self.counts[k] > n {
+                n = self.counts[k]
+                best = Some(k)
+            }
+        }
+        return best
+    }
+}
+fn main() {
+
+var c: Counter<str> = Counter.new()
+for w in "a b a c a b".split(" ") { c.add(w) }
+print(c.top(), c.counts)
+var n: Counter<int> = Counter.new()
+n.add(7)
+print(n.top())
+}
+--- out
+Some("a") {"a": 3, "b": 2, "c": 1}
+Some(7)
+=== test_question_mark_releases_everything_on_the_way_out
+--- src
+
+fn check(s: str) -> Result<int, str> {
+    if s.starts_with("x") { return Err("bad " + s) }
+    return Ok(s.len())
+}
+fn sum_all(items: [str]) -> Result<int, str> {
+    var total = 0
+    let keep = ["held", "too"]
+    for it in items {
+        let label = "item " + it
+        for k in 0..2 { total += check(label + str(k))? + check(it)? }
+        let joined = "[" + str(check(it)?) + "]" + label
+        total += joined.len()
+    }
+    return Ok(total + keep.len())
+}
+fn even(xs: [int]) -> Option<int> {
+    for x in xs { if x % 2 == 0 { return Some(x) } }
+    return None
+}
+fn twice(a: [int], b: [int]) -> Option<int> {
+    let names = ["n1", "n2"]
+    return Some(even(a)? + even(b)? + names.len())
+}
+fn main() {
+
+print(sum_all(["ab", "cde"]))
+print(sum_all(["ab", "xq", "zz"]))
+print(twice([1, 4], [6]), twice([1], [2]), twice([2], [3]))
+}
+--- out
+Ok(67)
+Err("bad xq")
+Some(12) None None
+=== test_option_result_methods
+--- src
+
+fn main() {
+
+let a: Option<str> = Some("x")
+let b: Option<str> = None
+print(a.is_some(), b.is_none(), a.unwrap(), b.unwrap_or("dflt"), a.expect("needed"))
+let r: Result<[int], str> = Ok([1, 2])
+let e: Result<[int], str> = Err("no")
+print(r.is_ok(), e.is_err(), r.unwrap(), e.unwrap_or([0]), e.unwrap_err())
+match e {
+    Ok(v) => print(v)
+    Err(msg) => print("error:", msg)
+}
+}
+--- out
+true true x dflt x
+true true [1, 2] [0] no
+error: no
+=== test_deep_but_finite_instances_compile
+--- src
+fn g0<T>(x: T) -> int { return g1([x]) }
+fn g1<T>(x: T) -> int { return g2([x]) }
+fn g2<T>(x: T) -> int { return g3([x]) }
+fn g3<T>(x: T) -> int { return g4([x]) }
+fn g4<T>(x: T) -> int { return g5([x]) }
+fn g5<T>(x: T) -> int { return g6([x]) }
+fn g6<T>(x: T) -> int { return g7([x]) }
+fn g7<T>(x: T) -> int { return g8([x]) }
+fn g8<T>(x: T) -> int { return g9([x]) }
+fn g9<T>(x: T) -> int { return g10([x]) }
+fn g10<T>(x: T) -> int { return g11([x]) }
+fn g11<T>(x: T) -> int { return g12([x]) }
+fn g12<T>(x: T) -> int { return g13([x]) }
+fn g13<T>(x: T) -> int { return g14([x]) }
+fn g14<T>(x: T) -> int { return g15([x]) }
+fn g15<T>(x: T) -> int { return g16([x]) }
+fn g16<T>(x: T) -> int { return g17([x]) }
+fn g17<T>(x: T) -> int { return g18([x]) }
+fn g18<T>(x: T) -> int { return g19([x]) }
+fn g19<T>(x: T) -> int { return g20([x]) }
+fn g20<T>(x: T) -> int { return g21([x]) }
+fn g21<T>(x: T) -> int { return g22([x]) }
+fn g22<T>(x: T) -> int { return g23([x]) }
+fn g23<T>(x: T) -> int { return g24([x]) }
+fn g24<T>(x: T) -> int { return g25([x]) }
+fn g25<T>(x: T) -> int { return g26([x]) }
+fn g26<T>(x: T) -> int { return g27([x]) }
+fn g27<T>(x: T) -> int { return g28([x]) }
+fn g28<T>(x: T) -> int { return g29([x]) }
+fn g29<T>(x: T) -> int { return g30([x]) }
+fn g30<T>(x: T) -> int { return 1 }
+fn main() { print(g0(1)) }
+--- out
+1
+=== test_growing_generic_instances_stop_with_an_error[fn f<T>(x: T, n: int) -> int {\n    if n == 0 { return 0 }\n    return f([x], n - 1)\n}\nfn main() { print(f(1, 3)) }\n]
+--- src error
+fn f<T>(x: T, n: int) -> int {
+    if n == 0 { return 0 }
+    return f([x], n - 1)
+}
+fn main() { print(f(1, 3)) }
+--- error type
+generic instances nest more than 32 deep here
+=== test_growing_generic_instances_stop_with_an_error[fn f<T>(x: T, n: int) -> int {\n    if n == 0 { return 0 }\n    let g = fn() -> int => f([x], n - 1)\n    return g()\n}\nfn main() { print(f(1, 3)) }\n]
+--- src error
+fn f<T>(x: T, n: int) -> int {
+    if n == 0 { return 0 }
+    let g = fn() -> int => f([x], n - 1)
+    return g()
+}
+fn main() { print(f(1, 3)) }
+--- error type
+generic instances nest more than 32 deep here
+=== test_growing_generic_instances_stop_with_an_error[fn f<T>(x: T, n: int) -> int {\n    if n == 0 { return 0 }\n    let h: fn([T], int) -> int = f\n    return h([x], n - 1)\n}\nfn main() { print(f(1, 3)) }\n]
+--- src error
+fn f<T>(x: T, n: int) -> int {
+    if n == 0 { return 0 }
+    let h: fn([T], int) -> int = f
+    return h([x], n - 1)
+}
+fn main() { print(f(1, 3)) }
+--- error type
+generic instances nest more than 32 deep here
+=== test_growing_generic_instances_stop_with_an_error[struct Box<T> { v: T }\nimpl Box<T> {\n    fn deep(self, n: int) -> int {\n        if n == 0 { return 0 }\n        let b = Box { v: [self.v] }\n        return b.deep(n - 1)\n    }\n}\nfn main() { print(Box { v: 1 }.deep(3)) }\n]
+--- src error
+struct Box<T> { v: T }
+impl Box<T> {
+    fn deep(self, n: int) -> int {
+        if n == 0 { return 0 }
+        let b = Box { v: [self.v] }
+        return b.deep(n - 1)
+    }
+}
+fn main() { print(Box { v: 1 }.deep(3)) }
+--- error type
+generic instances nest more than 32 deep here
+=== test_generic_functions_are_specialised_per_type
+--- file a.nls
+
+fn first<T>(xs: [T]) -> T { return xs[0] }
+fn wrap<T>(x: T) -> [T] { return [x] }
+fn main() {
+print(first([3, 4]), first(["a"]), first([[1.5]]), wrap(2), wrap("s"), wrap(wrap(1)))
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let c = c_of("a.nls")
+    print(c.contains("f_first_Lint_R"), c.contains("f_first_Lstr_R"), c.contains("f_wrap_L_Qint_E_R"))
+}
+--- out
+true true true
+--- src
+
+fn first<T>(xs: [T]) -> T { return xs[0] }
+fn wrap<T>(x: T) -> [T] { return [x] }
+fn main() {
+print(first([3, 4]), first(["a"]), first([[1.5]]), wrap(2), wrap("s"), wrap(wrap(1)))
+}
+--- out
+3 a [1.5] [2] ["s"] [[1]]

@@ -1,0 +1,31 @@
+# The C in the runtime headers' generated parts is what the Neuralese in src/neuralese/runtime/nls/ compiles to
+# (`make regen`, docs/decisions/0018-runtime-in-neuralese.md), and every module there has a header in headers.txt.
+
+=== generated_parts_are_current
+--- src asan
+import std.fs
+import std.lists
+import std.os
+import std.strings
+
+fn main() {
+    let rt = os.cwd() + "/src/neuralese/runtime"
+    let env = "NEURALESE_STD=" + os.cwd() + "/lib/std NEURALESE_RUNTIME=" + rt + " NEURALESE_PACKAGES= "
+    var listed: [str] = []
+    for line in fs.read(rt + "/nls/headers.txt").unwrap().split("\n") {
+        let w = strings.words(line)
+        if w.len() != 2 || line.starts_with("#") { continue }
+        listed.push(w[0])
+        let r = os.run(env + os.env("NLSC").unwrap_or("") + " rt " + rt + "/nls/" + w[0] + " " + rt + "/" + w[1] +
+            " check 2>&1; echo \"exit $?\"").unwrap()
+        print(w[0] + " " + w[1] + ": " + r.out.trim())
+    }
+    for f in fs.list(rt + "/nls").unwrap() {
+        if f.ends_with(".nls") && !lists.contains(listed, f) { print(f + " has no header in headers.txt") }
+    }
+}
+--- env
+NLSC=$NLSC
+--- out
+str.nls nls_core.h: exit 0
+tensor.nls nls_tensor.h: exit 0

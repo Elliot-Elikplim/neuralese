@@ -1,0 +1,92 @@
+# Moved from tests/std/test_crypto_sign.py. Format: tests/runner/README.md.
+=== test_bad_keys_and_sanitizers
+--- src
+import std.crypto
+fn h(s: str) -> bytes { return bytes.from_hex(s).unwrap() }
+fn show(r: Result<bytes, str>) {
+    match r {
+        Ok(b) => print(b.hex())
+        Err(e) => print("error: " + e)
+    }
+}
+fn main() {
+    show(crypto.ecdsa_public(crypto.Curve.P256, bytes.zeros(32)))
+    show(crypto.ecdsa_public(crypto.Curve.P256, h("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")))
+    show(crypto.ecdsa_public(crypto.Curve.P256, bytes.zeros(31)))
+    show(crypto.ecdsa_public(crypto.Curve.P384, bytes.zeros(48)))
+    show(crypto.ecdsa_sign(crypto.Curve.P256, h("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"), crypto.sha256(b"m")))
+    show(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), b""))
+    show(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha256(b"sample")))
+}
+--- out
+error: not a P-256 private key: it must be 32 bytes and between 1 and the group order
+error: not a P-256 private key: it must be 32 bytes and between 1 and the group order
+error: not a P-256 private key: it must be 32 bytes and between 1 and the group order
+error: ECDSA private-key operations support only P-256 so far
+error: not a P-256 private key: it must be 32 bytes and between 1 and the group order
+error: the digest is empty
+efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8
+=== test_rfc6979_vectors
+--- src run
+import std.crypto
+fn h(s: str) -> bytes { return bytes.from_hex(s).unwrap() }
+fn main() {
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")).unwrap().hex())
+    print(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha256(b"sample")).unwrap().hex())
+    print(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha384(b"sample")).unwrap().hex())
+    print(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha512(b"sample")).unwrap().hex())
+    print(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha256(b"test")).unwrap().hex())
+    print(crypto.ecdsa_sign_deterministic(crypto.Curve.P256, h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), crypto.sha512(b"test")).unwrap().hex())
+}
+--- code
+0
+--- out
+0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299
+efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8
+0eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef77194861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954
+8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f002362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe
+f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083
+461d93f31b6540894788fd206c07cfa0cc35f46fa3c91816fff1040ad1581a0439af9f15de0db8d97e72719c74820d304ce5226e32dedae67519e840d1194e55
+=== test_public_keys_match_openssl
+--- src run
+import std.crypto
+fn h(s: str) -> bytes { return bytes.from_hex(s).unwrap() }
+fn main() {
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("0000000000000000000000000000000000000000000000000000000000000001")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("0000000000000000000000000000000000000000000000000000000000000002")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("0000000000000000000000000000000000000000000000000000000000000003")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("8000000000000000000000000000000000000000000000000000000000000000")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("0000000000000000000000000000000100000000000000000000000000000001")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("6d996031f171bdedd087432301174a79d6e935cdb7024ba8a53269cb13482428")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("4143ec7e4e479cc4ea7d349c6a953a471ec94c4405164f4f721bdcadc0995825")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("804faeff726fd8367c3f8cfa1fa5cc92674be2fd9e353ed78663f43569ee790e")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("b9e44dd749a4709e18aa928b58654026e9c03e467bc34d92756ba30728fe6588")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("5fc7cfc8a3f172b89c0a42168abb4729440c3e497277066096de24c9d9ed487c")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("ad771dfa285f5e9017b70aa6fd7efe9131a375fb9d3fcf60c5137ddc49651d36")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("ad19391649e0abed9dae3813e3385ca6cc8c9a4e93c8c26c922107f59255c3b8")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("d65eaa763cde17e9152b6aafe89252976e2f82874459cb669030a18ffb483e33")).unwrap().hex())
+    print(crypto.ecdsa_public(crypto.Curve.P256, h("1a7151060c6829dc3421ded18222378a0a7aa34b38d085e9fd53690effb98f5a")).unwrap().hex())
+}
+--- code
+0
+--- out
+046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
+047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1
+045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032
+046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a
+047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978f888aaee24712fc0d6c26539608bcf244582521ac3167dd661fb4862dd878c2e
+042afa386b3f2bdcdb83f4d83f8fa3874d7b74dcb454bd644fdd6bf3d1f2da8db672184be1caa8563462b536f10852d665ae8a64fdf1eb8d4c946ad589796f729c
+0477b20a912e6b23135066e911891524bc4efe3560e3e92350b52dec8f375f2b54a3dc291825cea3f7f7b10bfcdd038a72df623da1e850e0f1caa801fcd6cc67ff
+04ef9519328a9c72ffddc6068bb91dfc60ef7fbd2b1a0a11b713949c932a1d367f611e9fc37dbb2c9bc1ee9807022c219c23183b0895ca1740196035a77376d8a8
+048cb1d63f8735137a6e669502b2b0c4edeff5a097d7712f3c0166c45eaaf213a22891b52632d97169e9aee11f187106ce834d78111b10379160451101c59ff25b
+04e410d4528a46650675e1452780156d64981bfaa193f5bda5eec3c49f83c6f934153b25fedba70e8e8e87d97ca0f9cf61e42502160cf34bc764f849a853ebd71b
+04c4cd452fbf436926ff5db225acbdac3ef140550067d5e0e5277188b211f73267119b57519503d9cebf07f151de47027b45eaa0d03e5cbfea938a59c55081ea18
+048e91aaa5eb1c9b7d8334b97fef9674316f3ffb35ea022e1528af4633bcfa0e99c7290af6b7dd323bf1ce29d4f018bd4b7566700caca3449615adf10a24db8162
+046faefe86dbd2f5e196a8e743803015242cc2046d220c466d8a5092c744c4f520d5f6c25027a8214d1393063066ef17224781c25fcbf14b3470ce693f010e4029
+049722a8c08fd113e5e0588dedc9023929f5f9b2c2b45fbd844dd00fe916ceb6a7b17a7e17192c597e897965dedcabc2897df892d2d38eea25519b583032fd14cd
+043560e3dc51297a9964d21946380506da443bc38d1e41523b59d9c2f8d4443c165637294582f3b634eac97b15d11cde345dfa880f284acc209606d6d079ca4996
+040d134b66e6d6137a4576fc9a912e33ba929933bbaabbda55e3fe23d8e1dbae079d5fc057f282cf68bf3f1186d569b5278d380957ecdb6d80794925622766bb65
+04834a114eb441967d461215a6cf3cc96eeffbb91c1aa07e1506bd47932cf22b798135c5f54a255cfb42dea73eeb2b2f81db9154cbfb7d47a6aaf66d230950d164

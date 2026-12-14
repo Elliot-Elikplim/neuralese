@@ -1,0 +1,157 @@
+# std.webgl: WebGL 2 on a <canvas>, for web programs (docs/reference/web.md, "Drawing with WebGL"). The page's
+# canvas is found by its id once it is on the page, so open it in `on mount`, and draw each frame from web.frame.
+#
+#   import std.web
+#   import std.webgl
+#
+#   component Spin() {
+#       state angle = 0.0
+#       on mount {
+#           match webgl.open("scene") {
+#               Ok(gl) => { web.frame(fn(dt: float) -> bool { angle = angle + dt; draw(gl, angle); return true }) }
+#               Err(e) => print(e)
+#           }
+#       }
+#       view { <canvas id="scene" class="w-full h-96"></canvas> }
+#   }
+#
+# Contexts, programs and buffers are numbered handles into the page's WebGL objects; matrices are 16 floats in
+# column-major order, as GLSL's mat4 takes them.
+
+extern fn nls_web_gl_open(canvas_id: str) -> int
+extern fn nls_web_gl_error(gl: int) -> str
+extern fn nls_web_gl_program(gl: int, vertex: str, fragment: str) -> int
+extern fn nls_web_gl_buffer(gl: int, data: [float]) -> int
+extern fn nls_web_gl_indices(gl: int, data: [int]) -> int
+extern fn nls_web_gl_resize(gl: int) -> [int]
+extern fn nls_web_gl_clear(gl: int, r: float, g: float, b: float, a: float)
+extern fn nls_web_gl_depth(gl: int, on: bool)
+extern fn nls_web_gl_blend(gl: int, mode: str)
+extern fn nls_web_gl_use(gl: int, program: int)
+extern fn nls_web_gl_attribute(gl: int, program: int, name: str, buffer: int, size: int)
+extern fn nls_web_gl_uniform(gl: int, program: int, name: str, values: [float])
+extern fn nls_web_gl_draw(gl: int, mode: str, count: int)
+extern fn nls_web_gl_draw_indexed(gl: int, mode: str, indices: int, count: int)
+
+pub struct Gl { id: int }
+pub struct Program { id: int }
+pub struct Buffer { id: int }
+
+# The WebGL 2 context of the canvas with this id, or why there is none (no such canvas, no WebGL 2).
+pub fn open(canvas_id: str) -> Result<Gl, str> {
+    let id = nls_web_gl_open(canvas_id)
+    if id == 0 { return Err(nls_web_gl_error(0)) }
+    return Ok(Gl { id: id })
+}
+
+impl Gl {
+    # A program from GLSL ES 3.00 vertex and fragment shaders, or the compiler's or linker's message.
+    pub fn program(self, vertex: str, fragment: str) -> Result<Program, str> {
+        let p = nls_web_gl_program(self.id, vertex, fragment)
+        if p == 0 { return Err(nls_web_gl_error(self.id)) }
+        return Ok(Program { id: p })
+    }
+
+    # A buffer of vertex data (positions, normals, colors), as 32-bit floats.
+    pub fn buffer(self, data: [float]) -> Buffer { return Buffer { id: nls_web_gl_buffer(self.id, data) } }
+
+    # A buffer of vertex indices for draw_indexed, as 16-bit numbers (0 to 65535).
+    pub fn indices(self, data: [int]) -> Buffer { return Buffer { id: nls_web_gl_indices(self.id, data) } }
+
+    # Size the drawing to the canvas's size on screen times the display's pixel ratio, and return [width, height].
+    pub fn resize(self) -> [int] { return nls_web_gl_resize(self.id) }
+
+    pub fn clear(self, r: float, g: float, b: float, a: float) { nls_web_gl_clear(self.id, r, g, b, a) }
+    pub fn depth_test(self, on: bool) { nls_web_gl_depth(self.id, on) }
+
+    # How drawing mixes with what is already there: "off" (replace), "alpha" (over, by the fragment's alpha) or
+    # "add" (light adds up, for glows).
+    pub fn blend(self, mode: str) {
+        if mode != "off" && mode != "alpha" && mode != "add" { panic("blend takes \"off\", \"alpha\" or \"add\", not " + mode) }
+        nls_web_gl_blend(self.id, mode)
+    }
+    pub fn use(self, p: Program) { nls_web_gl_use(self.id, p.id) }
+
+    # Feed the attribute `name` from b, size floats per vertex (2, 3 or 4).
+    pub fn attribute(self, p: Program, name: str, b: Buffer, size: int) {
+        nls_web_gl_attribute(self.id, p.id, name, b.id, size)
+    }
+
+    # Set a uniform: 1 to 4 floats (float, vec2, vec3, vec4) or 16 (a mat4).
+    pub fn uniform(self, p: Program, name: str, values: [float]) {
+        let n = values.len()
+        if n < 1 || (n > 4 && n != 16) { panic("a uniform takes 1 to 4 floats or 16 (a mat4), not " + str(n)) }
+        nls_web_gl_uniform(self.id, p.id, name, values)
+    }
+
+    # Draw count vertices: mode is "triangles", "triangle_strip", "triangle_fan", "lines", "line_strip" or "points".
+    pub fn draw(self, mode: str, count: int) { nls_web_gl_draw(self.id, check_mode(mode), count) }
+
+    # Draw count vertices in the order of an index buffer.
+    pub fn draw_indexed(self, mode: str, indices: Buffer, count: int) {
+        nls_web_gl_draw_indexed(self.id, check_mode(mode), indices.id, count)
+    }
+}
+
+fn check_mode(mode: str) -> str {
+    var ok = false
+    for m in ["triangles", "triangle_strip", "triangle_fan", "lines", "line_strip", "points"] {
+        if m == mode { ok = true }
+    }
+    if !ok {
+        panic("unknown draw mode \"" + mode + "\"; use triangles, triangle_strip, triangle_fan, lines, line_strip or points")
+    }
+    return mode
+}
+
+# -- matrices: 16 floats, column-major ----------------------------------------------------------------------------
+
+pub fn identity() -> [float] {
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+# A perspective projection: fovy in radians, the width over the height, and the near and far planes.
+pub fn perspective(fovy: float, aspect: float, near: float, far: float) -> [float] {
+    let f = 1.0 / tan(fovy / 2.0)
+    let nf = 1.0 / (near - far)
+    return [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, (far + near) * nf, -1.0, 0.0, 0.0, 2.0 * far * near * nf, 0.0]
+}
+
+pub fn translate(x: float, y: float, z: float) -> [float] {
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0]
+}
+
+pub fn scale(x: float, y: float, z: float) -> [float] {
+    return [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+pub fn rotate_x(a: float) -> [float] {
+    let c = cos(a)
+    let s = sin(a)
+    return [1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+pub fn rotate_y(a: float) -> [float] {
+    let c = cos(a)
+    let s = sin(a)
+    return [c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+pub fn rotate_z(a: float) -> [float] {
+    let c = cos(a)
+    let s = sin(a)
+    return [c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+# a times b: the matrix that applies b first, then a.
+pub fn multiply(a: [float], b: [float]) -> [float] {
+    var out: [float] = []
+    for col in 0..4 {
+        for row in 0..4 {
+            var sum = 0.0
+            for k in 0..4 { sum = sum + a[k * 4 + row] * b[col * 4 + k] }
+            out.push(sum)
+        }
+    }
+    return out
+}

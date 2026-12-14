@@ -1,0 +1,85 @@
+# Parallel segmented sieve: primes below 200 million, the range split across N threads (N from the command line,
+# default: every processor). Each thread sieves its own segments with the primes up to the square root.
+import std.os
+
+fn small_primes(limit: int) -> [int] {
+    var mark: [bool] = []
+    for i in 0..limit + 1 {
+        mark.push(true)
+    }
+    var ps: [int] = []
+    for i in 2..limit + 1 {
+        if mark[i] {
+            ps.push(i)
+            var j = i * i
+            while j <= limit {
+                mark[j] = false
+                j += i
+            }
+        }
+    }
+    return ps
+}
+
+fn count(lo: int, hi: int, ps: [int]) -> int {
+    let seg = 262144
+    var mark: [bool] = []
+    for i in 0..seg {
+        mark.push(true)
+    }
+    var found = 0
+    var start = lo
+    while start < hi {
+        var end = start + seg
+        if end > hi {
+            end = hi
+        }
+        for i in 0..end - start {
+            mark[i] = true
+        }
+        for p in ps {
+            if p * p >= end {
+                break
+            }
+            var j = (start + p - 1) / p * p
+            if j < p * p {
+                j = p * p
+            }
+            while j < end {
+                mark[j - start] = false
+                j += p
+            }
+        }
+        for i in 0..end - start {
+            if mark[i] && start + i >= 2 {
+                found += 1
+            }
+        }
+        start = end
+    }
+    return found
+}
+
+fn main() {
+    let a = os.args()
+    var n = os.cpus()
+    if len(a) > 1 {
+        n = int(a[1])
+    }
+    let limit = 200000000
+    let ps = small_primes(int(sqrt(float(limit))) + 1)
+    var ts: [Thread<int>] = []
+    for k in 0..n {
+        let lo = limit / n * k
+        var hi = limit / n * (k + 1)
+        if k == n - 1 {
+            hi = limit
+        }
+        ts.push(spawn(fn() => count(lo, hi, ps)))
+    }
+    var total = 0
+    for t in ts {
+        total += t.join()
+    }
+    print(total)
+}

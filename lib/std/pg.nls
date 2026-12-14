@@ -1,0 +1,999 @@
+# std.pg: a PostgreSQL client, written in Neuralese (frontend/backend protocol 3.0).
+#   import std.os
+#   import std.pg
+#   var db = pg.connect_url(os.env("DATABASE_URL").unwrap())?
+#   let _ = db.exec("insert into notes (text) values ($1)", ["hello"])?
+#   let rows = db.query("select id, text from notes where id = $1", ["1"])?
+#   for r in rows.rows { print(r.text("id"), r.text("text")) }
+#   db.close()
+#
+# Queries go through the extended protocol: the SQL and its values travel apart ($1, $2, ...), so a value can never
+# change what the SQL says. Values go and come back as text, the way the server writes them (`select 1` gives "1",
+# a timestamp gives "2026-12-14 04:00:00+00"); NULL is None. batch() runs SQL that holds several statements and takes
+# no values (migrations, set-up).
+#
+# Sign-in: SCRAM-SHA-256 (the server's default since PostgreSQL 14; the server's proof is checked too), a cleartext
+# password when the server asks for one, and none (trust). MD5 is refused: it is broken and the server can be set to
+# SCRAM. TLS follows libpq's sslmode: disable, prefer (the default: TLS when the server offers it), require (TLS or
+# no connection), and verify-ca / verify-full (TLS, and the server's certificate and name are checked against the
+# system's roots or the file in sslrootcert). prefer and require encrypt but do not check who the server is, as in
+# libpq; use verify-full where someone could sit between the program and the database.
+# Over TLS, SCRAM is tied to the connection with channel binding (SCRAM-SHA-256-PLUS, tls-server-end-point) when
+# the server offers it, as libpq does: a server in the middle that ended the TLS itself cannot replay the sign-in.
+# channel_binding=require refuses to sign in any other way; disable turns it off.
+#
+# Inside a task every wait for the server lets the thread's other tasks run, so one process serves many requests
+# while queries are in flight. A Conn runs one query at a time; Pool keeps several and hands them out.
+
+import std.base64
+import std.crypto
+import std.strings
+import std.tls
+import std.x509
+
+extern fn nls_sys_error() -> str
+extern fn nls_io_state() -> int
+extern fn nls_io_close(fd: int)
+extern fn nls_net_connect(host: str, port: int, timeout_ms: int) -> int
+extern fn nls_net_read_bytes(fd: int, timeout_ms: int) -> bytes
+extern fn nls_net_write_bytes(fd: int, b: bytes, timeout_ms: int) -> int
+extern fn nls_bytes_raw_str(b: bytes) -> str
+extern fn nls_fs_read(path: str) -> str
+extern fn nls_os_sleep_ms(ms: int)
+extern fn nls_os_time_ms() -> int
+
+# -- settings ---------------------------------------------------------------------------------------------------
+
+pub struct Config {
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+    ssl: str                # disable, prefer, require, verify-ca or verify-full
+    channel_binding: str    # disable, prefer or require: tie SCRAM sign-in to the TLS connection (SCRAM-SHA-256-PLUS)
+    root_cert: str          # a PEM file of roots for verify-ca and verify-full; "" for the system's
+    application: str        # shown in pg_stat_activity
+    timeout_ms: int         # for connecting and for each wait on the server
+}
+
+# Settings for host with the defaults: port 5432, sslmode prefer, 30 second waits.
+pub fn config(host: str, user: str, password: str, database: str) -> Config {
+    return Config { host: host, port: 5432, user: user, password: password, database: database, ssl: "prefer",
+                    channel_binding: "prefer", root_cert: "", application: "neuralese", timeout_ms: 30000 }
+}
+
+# Settings from a URL: postgres://user:password@host:port/database?sslmode=require (postgresql:// too). User and
+# password may be percent-encoded. Query settings read: sslmode, sslrootcert, application_name, connect_timeout
+# (seconds), channel_binding; others are refused, so a mistyped one is not silently ignored.
+pub fn parse_url(url: str) -> Result<Config, str> {
+    var rest = ""
+    if url.starts_with("postgres://") { rest = url.slice(11, len(url)) } else if url.starts_with("postgresql://") {
+        rest = url.slice(13, len(url))
+    } else {
+        return Err("pg: a database URL starts with postgres:// or postgresql://")
+    }
+    var query = ""
+    match rest.find("?") {
+        Some(q) => {
+            query = rest.slice(q + 1, len(rest))
+            rest = rest.slice(0, q)
+        }
+        None => {}
+    }
+    var path = ""
+    match rest.find("/") {
+        Some(p) => {
+            path = rest.slice(p + 1, len(rest))
+            rest = rest.slice(0, p)
+        }
+        None => {}
+    }
+    var user = ""
+    var password = ""
+    match last_at(rest) {
+        Some(a) => {
+            let who = rest.slice(0, a)
+            rest = rest.slice(a + 1, len(rest))
+            match who.find(":") {
+                Some(c) => {
+                    user = unescape(who.slice(0, c))?
+                    password = unescape(who.slice(c + 1, len(who)))?
+                }
+                None => user = unescape(who)?
+            }
+        }
+        None => {}
+    }
+    var host = rest
+    var port = 5432
+    if rest.starts_with("[") {
+        match rest.find("]") {
+            Some(e) => {
+                host = rest.slice(1, e)
+                let after = rest.slice(e + 1, len(rest))
+                if after != "" {
+                    if !after.starts_with(":") { return Err("pg: the URL's host is not followed by :port") }
+                    port = port_number(after.slice(1, len(after)))?
+                }
+            }
+            None => return Err("pg: the URL's [ address has no ]")
+        }
+    } else {
+        match rest.find(":") {
+            Some(c) => {
+                host = rest.slice(0, c)
+                port = port_number(rest.slice(c + 1, len(rest)))?
+            }
+            None => {}
+        }
+    }
+    if host == "" { return Err("pg: the URL names no host") }
+    var cfg = config(host, user, password, unescape(path)?)
+    cfg.port = port
+    if cfg.database == "" { cfg.database = user }
+    if query != "" {
+        for part in query.split("&") {
+            if part == "" { continue }
+            var key = part
+            var value = ""
+            match part.find("=") {
+                Some(e) => {
+                    key = part.slice(0, e)
+                    value = unescape(part.slice(e + 1, len(part)))?
+                }
+                None => {}
+            }
+            if key == "sslmode" {
+                if value != "disable" && value != "prefer" && value != "require" && value != "verify-ca" && value != "verify-full" {
+                    return Err("pg: sslmode " + value + " is not one of disable, prefer, require, verify-ca, verify-full")
+                }
+                cfg.ssl = value
+            } else if key == "channel_binding" {
+                if value != "disable" && value != "prefer" && value != "require" {
+                    return Err("pg: channel_binding " + value + " is not one of disable, prefer, require")
+                }
+                cfg.channel_binding = value
+            } else if key == "sslrootcert" { cfg.root_cert = value } else if key == "application_name" {
+                cfg.application = value
+            } else if key == "connect_timeout" {
+                match strings.parse_int(value) {
+                    Some(s) => {
+                        if s < 1 || s > 3600 { return Err("pg: connect_timeout is 1 to 3600 seconds") }
+                        cfg.timeout_ms = s * 1000
+                    }
+                    None => return Err("pg: connect_timeout is a whole number of seconds")
+                }
+            } else {
+                return Err("pg: the URL setting " + key + " is not supported")
+            }
+        }
+    }
+    return Ok(cfg)
+}
+
+fn last_at(s: str) -> Option<int> {
+    var at = -1
+    var i = 0
+    let b = bytes(s)
+    while i < len(b) {
+        if b[i] == 64 { at = i }
+        i += 1
+    }
+    if at < 0 { return None }
+    return Some(at)
+}
+
+fn port_number(s: str) -> Result<int, str> {
+    match strings.parse_int(s) {
+        Some(p) => {
+            if p < 1 || p > 65535 { return Err("pg: port " + s + " is not 1 to 65535") }
+            return Ok(p)
+        }
+        None => return Err("pg: port " + s + " is not a number")
+    }
+}
+
+# %40 -> @
+fn unescape(s: str) -> Result<str, str> {
+    if !s.contains("%") { return Ok(s) }
+    let b = bytes(s)
+    let out = bytes.with_capacity(len(b))
+    var i = 0
+    while i < len(b) {
+        if b[i] == 37 {
+            if i + 2 >= len(b) { return Err("pg: a % in the URL is not followed by two hex digits") }
+            let hi = hex_value(b[i + 1])
+            let lo = hex_value(b[i + 2])
+            if hi < 0 || lo < 0 { return Err("pg: a % in the URL is not followed by two hex digits") }
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    match out.to_str() {
+        Some(t) => return Ok(t)
+        None => return Err("pg: the URL decodes to text that is not UTF-8")
+    }
+}
+
+fn hex_value(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+# -- results ------------------------------------------------------------------------------------------------------
+
+pub struct Row {
+    index: {str: int}       # column name to position, shared by the rows of one result
+    values: [Option<str>]
+}
+
+impl Row {
+    # The value of column name; None for NULL. A name the result does not have stops the program.
+    pub fn get(self, name: str) -> Option<str> {
+        if !self.index.has(name) { panic("pg: the result has no column " + name) }
+        return self.values[self.index[name]]
+    }
+
+    # The value as text; "" for NULL.
+    pub fn text(self, name: str) -> str { return self.get(name).unwrap_or("") }
+
+    # The value as a whole number; None for NULL or for text that is not one.
+    pub fn get_int(self, name: str) -> Option<int> {
+        match self.get(name) {
+            Some(v) => return strings.parse_int(v)
+            None => return None
+        }
+    }
+
+    # true for t (how the server writes a true boolean).
+    pub fn get_bool(self, name: str) -> bool { return self.text(name) == "t" }
+
+    pub fn is_null(self, name: str) -> bool { return self.get(name).is_none() }
+}
+
+pub struct Rows {
+    columns: [str]
+    types: [int]            # each column's type oid (23 int4, 20 int8, 25 text, 16 bool, 1184 timestamptz, ...)
+    rows: [Row]
+    tag: str                # the command's tag: "SELECT 3", "INSERT 0 1", "UPDATE 2"
+}
+
+impl Rows {
+    # The rows the command returned, inserted, changed or deleted (the number at the end of its tag).
+    pub fn affected(self) -> int {
+        let words = strings.words(self.tag)
+        if len(words) < 2 { return 0 }
+        return strings.parse_int(words[len(words) - 1]).unwrap_or(0)
+    }
+
+    pub fn len(self) -> int { return len(self.rows) }
+}
+
+# The SQLSTATE code in an error from this module ("23505" for a unique violation), or "" if it carries none.
+pub fn code(err: str) -> str {
+    if err.starts_with("pg ") && len(err) >= 9 && err.slice(8, 9) == ":" { return err.slice(3, 8) }
+    return ""
+}
+
+# -- the connection -----------------------------------------------------------------------------------------------
+
+struct Message {
+    kind: int
+    body: bytes
+}
+
+pub struct Conn {
+    fd: int
+    tls: [tls.Client]       # one client while the connection is encrypted; empty for plain TCP
+    inbox: bytes            # received from the server and not read yet
+    timeout_ms: int
+    params: {str: str}      # what the server reported: server_version, TimeZone, ...
+    state: [int]            # transaction status (73 idle, 84 in a transaction, 69 failed one), broken (1), last use (ms)
+    pid: int
+    secret: int
+}
+
+# Opens a connection and signs in.
+pub fn connect(cfg: Config) -> Result<Conn, str> {
+    let fd = nls_net_connect(cfg.host, cfg.port, cfg.timeout_ms)
+    if fd < 0 { return Err("pg: connecting to " + cfg.host + ":" + str(cfg.port) + ": " + nls_sys_error()) }
+    var c = Conn { fd: fd, tls: [], inbox: b"", timeout_ms: cfg.timeout_ms, params: {}, state: [73, 0, nls_os_time_ms()],
+                   pid: 0, secret: 0 }
+    let r = c.open(cfg)
+    if r.is_err() {
+        c.drop()
+        return Err(r.unwrap_err())
+    }
+    return Ok(c)
+}
+
+# connect(parse_url(url)).
+pub fn connect_url(url: str) -> Result<Conn, str> { return connect(parse_url(url)?) }
+
+impl Conn {
+    fn open(var self, cfg: Config) -> Result<int, str> {
+        if cfg.ssl != "disable" {
+            let _ = self.write_raw(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")?          # SSLRequest
+            let got = nls_net_read_bytes(self.fd, self.timeout_ms)
+            if nls_io_state() != 0 || len(got) == 0 { return Err("pg: the server closed the connection when asked for TLS") }
+            if len(got) != 1 { return Err("pg: the server sent more than its answer to the TLS request") }
+            if got[0] == 83 {
+                let _ = self.start_tls(cfg)?
+            } else if got[0] == 78 {
+                if cfg.ssl != "prefer" { return Err("pg: the server does not offer TLS, and sslmode is " + cfg.ssl) }
+            } else {
+                return Err("pg: the server did not answer the TLS request")
+            }
+        }
+        let body = bytes.with_capacity(128)
+        body.push_uint_be(4, 196608)                                       # protocol 3.0
+        let _ = put_cstr(body, "user")?
+        let _ = put_cstr(body, cfg.user)?
+        let _ = put_cstr(body, "database")?
+        let _ = put_cstr(body, cfg.database)?
+        let _ = put_cstr(body, "application_name")?
+        let _ = put_cstr(body, cfg.application)?
+        let _ = put_cstr(body, "client_encoding")?
+        let _ = put_cstr(body, "UTF8")?
+        body.push(0)
+        let start = bytes.with_capacity(len(body) + 4)
+        start.push_uint_be(4, len(body) + 4)
+        start.extend(body)
+        let _ = self.send(start)?
+        return self.sign_in(cfg)
+    }
+
+    fn start_tls(var self, cfg: Config) -> Result<int, str> {
+        let verify = cfg.ssl == "verify-ca" || cfg.ssl == "verify-full"
+        var tc = tls.config_with_roots(cfg.host, [])
+        if verify {
+            if cfg.root_cert != "" {
+                let pem = nls_fs_read(cfg.root_cert)
+                if pem == "" { return Err("pg: cannot read sslrootcert " + cfg.root_cert + ": " + nls_sys_error()) }
+                tc.roots = x509.parse_pem(pem)?
+            } else {
+                tc.roots = x509.system_roots()?
+            }
+        } else {
+            tc.verify = false
+        }
+        tc.timeout_ms = self.timeout_ms
+        self.tls.push(tls.client(tc)?)
+        while !self.tls[0].connected() {
+            let _ = self.flush_tls()?
+            let got = nls_net_read_bytes(self.fd, self.timeout_ms)
+            if nls_io_state() != 0 {
+                let e = nls_sys_error()
+                if e != "" { return Err("pg: tls: " + e) }
+                return Err("pg: the server closed the connection during the TLS handshake")
+            }
+            let r = self.tls[0].feed(got)
+            let _ = self.flush_tls()
+            match r {
+                Ok(_) => {}
+                Err(e) => return Err("pg: " + e)
+            }
+        }
+        let _ = self.flush_tls()?
+        return Ok(0)
+    }
+
+    fn sign_in(var self, cfg: Config) -> Result<int, str> {
+        var scram = ScramState { nonce: "", first_bare: "", server_signature: b"", done: false, gs2: "n,,", cbind: b"",
+                                 bound: false }
+        var sasl = false
+        while true {
+            let m = self.next()?
+            if m.kind == 82 {                                              # R: authentication
+                if len(m.body) < 4 { return Err("pg: a short authentication message") }
+                let what = m.body.uint_be(0, 4)
+                if what == 0 {
+                    if sasl && !scram.done { return Err("pg: the server ended SCRAM sign-in without proving it knows the password") }
+                    if cfg.channel_binding == "require" && !scram.bound {
+                        return Err("pg: channel_binding is require, but the server signed us in without it")
+                    }
+                } else if what == 3 {
+                    if cfg.channel_binding == "require" { return Err("pg: channel_binding is require, but the server asks for a plain password") }
+                    let p = bytes.with_capacity(len(cfg.password) + 1)
+                    let _ = put_cstr(p, cfg.password)?
+                    let _ = self.send(message(112, p))?
+                } else if what == 5 {
+                    return Err("pg: the server asks for an MD5 password, which this client does not use; set password_encryption to scram-sha-256 and set the password again")
+                } else if what == 10 {
+                    let mechs = cstrings(m.body.slice(4, len(m.body)))
+                    var has = false
+                    var plus = false
+                    for x in mechs {
+                        if x == "SCRAM-SHA-256" { has = true }
+                        if x == "SCRAM-SHA-256-PLUS" { plus = true }
+                    }
+                    let encrypted = len(self.tls) > 0
+                    var mech = "SCRAM-SHA-256"
+                    scram.gs2 = "n,,"                                      # no channel binding
+                    if encrypted && cfg.channel_binding != "disable" {
+                        if plus {
+                            mech = "SCRAM-SHA-256-PLUS"
+                            scram.gs2 = "p=tls-server-end-point,,"
+                            scram.cbind = end_point(self.tls[0].certs)?
+                            scram.bound = true
+                        } else {
+                            scram.gs2 = "y,,"                              # we could, the server did not offer it
+                        }
+                    }
+                    if cfg.channel_binding == "require" && !scram.bound {
+                        if !encrypted { return Err("pg: channel_binding is require, which needs TLS (sslmode is " + cfg.ssl + " and the server answered without it)") }
+                        return Err("pg: channel_binding is require, but the server does not offer SCRAM-SHA-256-PLUS")
+                    }
+                    if !has && !scram.bound { return Err("pg: the server offers no sign-in this client knows (" + strings.join(mechs, ", ") + ")") }
+                    sasl = true
+                    scram.nonce = base64.encode(crypto.random_bytes(18))
+                    let first = scram.gs2 + "n=,r=" + scram.nonce
+                    scram.first_bare = first.slice(len(scram.gs2), len(first))
+                    let body = bytes.with_capacity(64)
+                    let _ = put_cstr(body, mech)?
+                    body.push_uint_be(4, len(first))
+                    body.extend(bytes(first))
+                    let _ = self.send(message(112, body))?
+                } else if what == 11 {
+                    if !sasl { return Err("pg: an unexpected SCRAM message") }
+                    let server_first = nls_bytes_raw_str(m.body.slice(4, len(m.body)))
+                    let f = scram_final_bound(cfg.password, scram.nonce, scram.first_bare, server_first, scram.gs2, scram.cbind)?
+                    scram.server_signature = f.server_signature
+                    let _ = self.send(message(112, bytes(f.message)))?
+                } else if what == 12 {
+                    if !sasl || len(scram.server_signature) == 0 { return Err("pg: an unexpected SCRAM message") }
+                    let _ = scram_check(nls_bytes_raw_str(m.body.slice(4, len(m.body))), scram.server_signature)?
+                    scram.done = true
+                } else {
+                    return Err("pg: the server asks for a sign-in this client does not support (" + str(what) + ")")
+                }
+            } else if m.kind == 69 {                                       # E
+                return Err(error_text(m.body))
+            } else if m.kind == 75 {                                       # K: key for cancelling
+                if len(m.body) >= 8 {
+                    self.pid = m.body.uint_be(0, 4)
+                    self.secret = m.body.uint_be(4, 4)
+                }
+            } else if m.kind == 90 {                                       # Z: ready
+                self.state[0] = m.body[0]
+                return Ok(0)
+            } else if m.kind == 83 || m.kind == 78 || m.kind == 118 {     # S, N, v
+                self.other(m)
+            } else {
+                return Err("pg: an unexpected message during sign-in (" + str(m.kind) + ")")
+            }
+        }
+        return Err("pg: sign-in ended")
+    }
+
+    # Runs one statement with values for $1, $2, ... and gives its rows.
+    pub fn query(var self, sql: str, values: [str]) -> Result<Rows, str> {
+        var vs: [Option<str>] = []
+        for v in values { vs.push(Some(v)) }
+        return self.query_nulls(sql, vs)
+    }
+
+    # The same, where a value may be None for NULL.
+    pub fn query_nulls(var self, sql: str, values: [Option<str>]) -> Result<Rows, str> {
+        if self.state[1] == 1 { return Err("pg: the connection is broken") }
+        if len(values) > 65535 { return Err("pg: a statement takes at most 65535 values") }
+        let out = bytes.with_capacity(len(sql) + 64)
+        let parse = bytes.with_capacity(len(sql) + 8)
+        parse.push(0)
+        let _ = put_cstr(parse, sql)?
+        parse.push_uint_be(2, 0)
+        out.extend(message(80, parse))                                     # P
+        let bind = bytes.with_capacity(16)
+        bind.push(0)
+        bind.push(0)
+        bind.push_uint_be(2, 0)                                            # every value as text
+        bind.push_uint_be(2, len(values))
+        for v in values {
+            match v {
+                Some(t) => {
+                    let b = bytes(t)
+                    bind.push_uint_be(4, len(b))
+                    bind.extend(b)
+                }
+                None => bind.push_uint_be(4, 4294967295)
+            }
+        }
+        bind.push_uint_be(2, 0)                                            # every column as text
+        out.extend(message(66, bind))                                      # B
+        out.extend(message(68, b"P\x00"))                                  # D: describe the portal
+        out.extend(message(69, b"\x00\x00\x00\x00\x00"))                   # E: every row
+        out.extend(message(83, b""))                                       # S
+        let _ = self.send(out)?
+        return self.results()
+    }
+
+    # Runs one statement and gives the number of rows it changed.
+    pub fn exec(var self, sql: str, values: [str]) -> Result<int, str> { return Ok(self.query(sql, values)?.affected()) }
+
+    # Runs SQL that may hold several statements separated by ; and takes no values (migrations, set-up).
+    pub fn batch(var self, sql: str) -> Result<int, str> {
+        if self.state[1] == 1 { return Err("pg: the connection is broken") }
+        let q = bytes.with_capacity(len(sql) + 1)
+        let _ = put_cstr(q, sql)?
+        let _ = self.send(message(81, q))?
+        let _ = self.results()?
+        return Ok(0)
+    }
+
+    pub fn begin(var self) -> Result<int, str> { return self.batch("begin") }
+    pub fn commit(var self) -> Result<int, str> { return self.batch("commit") }
+    pub fn rollback(var self) -> Result<int, str> { return self.batch("rollback") }
+
+    # True inside a transaction (also one that failed and waits for rollback).
+    pub fn in_transaction(self) -> bool { return self.state[0] != 73 }
+
+    pub fn broken(self) -> bool { return self.state[1] == 1 }
+
+    # A setting the server reported, such as server_version; "" if it did not.
+    pub fn param(self, name: str) -> str { return self.params.get(name, "") }
+
+    # Says goodbye and closes the connection.
+    pub fn close(var self) {
+        if self.state[1] == 0 { let _ = self.send(message(88, b"")) }
+        self.drop()
+    }
+
+    fn drop(var self) {
+        if len(self.tls) > 0 && self.state[1] == 0 {
+            self.tls[0].close()
+            let _ = self.flush_tls()
+        }
+        if self.fd >= 0 { nls_io_close(self.fd) }
+        self.fd = -1
+        self.state[1] = 1
+    }
+
+    # For a connection that has been idle: takes in whatever the server sent meanwhile without waiting, and says
+    # whether the connection can still be used. A server that shut down or ended the session (idle timeout, admin
+    # command) has sent an error and closed its end; that shows here instead of failing the next query.
+    pub fn still_open(var self) -> bool {
+        if self.fd < 0 || self.state[1] == 1 { return false }
+        while true {
+            let got = nls_net_read_bytes(self.fd, 0)
+            let st = nls_io_state()
+            if st != 0 {
+                if st == 3 && nls_sys_error() == "read: timed out" { break }
+                self.drop()
+                return false
+            }
+            if len(self.tls) == 0 { self.inbox.extend(got) } else {
+                if self.tls[0].feed(got).is_err() {
+                    self.drop()
+                    return false
+                }
+                let _ = self.flush_tls()
+                self.inbox.extend(self.tls[0].take_data())
+                if self.tls[0].peer_closed {
+                    self.drop()
+                    return false
+                }
+            }
+        }
+        while len(self.inbox) >= 5 && len(self.inbox) >= self.inbox.uint_be(1, 4) + 1 {
+            let n = self.inbox.uint_be(1, 4)
+            let m = Message { kind: self.inbox[0], body: self.inbox.slice(5, n + 1) }
+            self.inbox.remove_front(n + 1)
+            if m.kind == 69 {
+                self.drop()
+                return false
+            }
+            self.other(m)
+        }
+        return true
+    }
+
+    # Reads to ReadyForQuery, gathering rows; an error is kept until then so the connection stays usable.
+    fn results(var self) -> Result<Rows, str> {
+        var rows = Rows { columns: [], types: [], rows: [], tag: "" }
+        var index: {str: int} = {}
+        var failed = ""
+        while true {
+            let m = self.next()?
+            let k = m.kind
+            if k == 68 {                                                   # D: a row
+                if failed == "" {
+                    match data_row(m.body, index) {
+                        Ok(r) => rows.rows.push(r)
+                        Err(e) => failed = e
+                    }
+                }
+            } else if k == 84 {                                            # T: the columns
+                match row_description(m.body) {
+                    Ok(d) => {
+                        rows.columns = d.columns
+                        rows.types = d.types
+                        index = {}
+                        for i in 0..len(d.columns) { index[d.columns[i]] = i }
+                    }
+                    Err(e) => failed = e
+                }
+            } else if k == 67 {                                            # C: done, with its tag
+                rows.tag = nls_bytes_raw_str(m.body.slice(0, max(0, len(m.body) - 1)))
+            } else if k == 69 {                                            # E
+                if failed == "" { failed = error_text(m.body) }
+            } else if k == 90 {                                            # Z
+                if len(m.body) > 0 { self.state[0] = m.body[0] }
+                self.state[2] = nls_os_time_ms()
+                if failed != "" { return Err(failed) }
+                return Ok(rows)
+            } else if k == 49 || k == 50 || k == 110 || k == 73 || k == 115 { # 1 2 n I s
+            } else if k == 71 || k == 72 || k == 87 {                      # copy in or out: not supported here
+                self.drop()
+                return Err("pg: COPY is not supported by this client")
+            } else {
+                self.other(m)
+            }
+        }
+        return Err("pg: no result")
+    }
+
+    # Messages that may come at any time: parameter status, notices, notifications.
+    fn other(var self, m: Message) {
+        if m.kind == 83 {
+            let parts = cstrings(m.body)
+            if len(parts) >= 2 { self.params[parts[0]] = parts[1] }
+        }
+    }
+
+    fn next(var self) -> Result<Message, str> {
+        while true {
+            if len(self.inbox) >= 5 {
+                let n = self.inbox.uint_be(1, 4)
+                if n < 4 || n > 268435456 {                         # 256 MiB: one row, or one error
+                    self.drop()
+                    return Err("pg: the server sent a message of " + str(n) + " bytes")
+                }
+                if len(self.inbox) >= n + 1 {
+                    let m = Message { kind: self.inbox[0], body: self.inbox.slice(5, n + 1) }
+                    self.inbox.remove_front(n + 1)
+                    return Ok(m)
+                }
+            }
+            let _ = self.fill()?
+        }
+        return Err("pg: no message")
+    }
+
+    fn fill(var self) -> Result<int, str> {
+        if self.fd < 0 { return Err("pg: the connection is closed") }
+        if len(self.tls) == 0 {
+            let got = nls_net_read_bytes(self.fd, self.timeout_ms)
+            let _ = self.read_failed()?
+            self.inbox.extend(got)
+            return Ok(len(got))
+        }
+        while true {
+            let d = self.tls[0].take_data()
+            if len(d) > 0 {
+                self.inbox.extend(d)
+                return Ok(len(d))
+            }
+            if self.tls[0].peer_closed {
+                self.drop()
+                return Err("pg: the server closed the connection")
+            }
+            let got = nls_net_read_bytes(self.fd, self.timeout_ms)
+            let _ = self.read_failed()?
+            let r = self.tls[0].feed(got)
+            let _ = self.flush_tls()
+            if r.is_err() {
+                self.drop()
+                return Err("pg: " + r.unwrap_err())
+            }
+        }
+        return Ok(0)
+    }
+
+    fn read_failed(var self) -> Result<int, str> {
+        let st = nls_io_state()
+        if st == 0 { return Ok(0) }
+        let e = nls_sys_error()
+        self.drop()
+        if st == 2 { return Err("pg: the server closed the connection") }
+        return Err("pg: " + e)
+    }
+
+    fn send(var self, data: bytes) -> Result<int, str> {
+        if self.fd < 0 { return Err("pg: the connection is closed") }
+        if len(self.tls) == 0 { return self.write_raw(data) }
+        let r = self.tls[0].send(data)
+        if r.is_err() {
+            self.drop()
+            return Err("pg: " + r.unwrap_err())
+        }
+        return self.flush_tls()
+    }
+
+    fn flush_tls(var self) -> Result<int, str> {
+        let o = self.tls[0].take_output()
+        if len(o) == 0 { return Ok(0) }
+        return self.write_raw(o)
+    }
+
+    fn write_raw(var self, data: bytes) -> Result<int, str> {
+        if nls_net_write_bytes(self.fd, data, self.timeout_ms) < 0 {
+            let e = nls_sys_error()
+            self.drop()
+            return Err("pg: " + e)
+        }
+        return Ok(len(data))
+    }
+}
+
+fn message(kind: int, body: bytes) -> bytes {
+    let out = bytes.with_capacity(len(body) + 5)
+    out.push(kind)
+    out.push_uint_be(4, len(body) + 4)
+    out.extend(body)
+    return out
+}
+
+fn put_cstr(out: bytes, s: str) -> Result<int, str> {
+    let b = bytes(s)
+    if b.find_byte(0).is_some() { return Err("pg: text sent to the server cannot hold a NUL character") }
+    out.extend(b)
+    out.push(0)
+    return Ok(0)
+}
+
+# The NUL-terminated strings in b.
+fn cstrings(b: bytes) -> [str] {
+    var out: [str] = []
+    var start = 0
+    for i in 0..len(b) {
+        if b[i] == 0 {
+            if i > start { out.push(nls_bytes_raw_str(b.slice(start, i))) }
+            start = i + 1
+        }
+    }
+    return out
+}
+
+# "pg 23505: duplicate key value violates unique constraint ... (Key (id)=(1) already exists.)"
+fn error_text(body: bytes) -> str {
+    var code = ""
+    var msg = ""
+    var detail = ""
+    var i = 0
+    while i < len(body) && body[i] != 0 {
+        let f = body[i]
+        var j = i + 1
+        while j < len(body) && body[j] != 0 { j += 1 }
+        let v = nls_bytes_raw_str(body.slice(i + 1, j))
+        if f == 67 { code = v } else if f == 77 { msg = v } else if f == 68 { detail = v }
+        i = j + 1
+    }
+    var t = "pg"
+    if len(code) == 5 { t += " " + code }
+    t += ": " + msg
+    if detail != "" { t += " (" + detail + ")" }
+    return t
+}
+
+struct Description {
+    columns: [str]
+    types: [int]
+}
+
+fn row_description(b: bytes) -> Result<Description, str> {
+    var d = Description { columns: [], types: [] }
+    if len(b) < 2 { return Err("pg: a short row description") }
+    let n = b.uint_be(0, 2)
+    var at = 2
+    for _ in 0..n {
+        var e = at
+        while e < len(b) && b[e] != 0 { e += 1 }
+        if e + 19 > len(b) { return Err("pg: a short row description") }
+        d.columns.push(nls_bytes_raw_str(b.slice(at, e)))
+        d.types.push(b.uint_be(e + 7, 4))
+        at = e + 19
+    }
+    return Ok(d)
+}
+
+fn data_row(b: bytes, index: {str: int}) -> Result<Row, str> {
+    if len(b) < 2 { return Err("pg: a short row") }
+    let n = b.uint_be(0, 2)
+    var values: [Option<str>] = []
+    var at = 2
+    for _ in 0..n {
+        if at + 4 > len(b) { return Err("pg: a short row") }
+        let size = b.uint_be(at, 4)
+        at += 4
+        if size == 4294967295 {
+            values.push(None)
+        } else {
+            if at + size > len(b) { return Err("pg: a short row") }
+            values.push(Some(nls_bytes_raw_str(b.slice(at, at + size))))
+            at += size
+        }
+    }
+    return Ok(Row { index: index, values: values })
+}
+
+# -- SCRAM-SHA-256 (RFC 5802, RFC 7677) ---------------------------------------------------------------------------
+
+struct ScramState {
+    nonce: str
+    first_bare: str
+    server_signature: bytes
+    done: bool
+    gs2: str                # the GS2 header: n,, (no binding), y,, (could bind, not offered), p=tls-server-end-point,,
+    cbind: bytes            # the channel binding data for p=
+    bound: bool
+}
+
+# tls-server-end-point channel binding (RFC 5929): the hash of the server's certificate, with the hash its signature
+# uses, SHA-256 when that is MD5 or SHA-1 (or not known here).
+fn end_point(certs: [x509.Certificate]) -> Result<bytes, str> {
+    if len(certs) == 0 { return Err("pg: channel binding: the server sent no certificate") }
+    let c = certs[0]
+    let a = c.signature_algorithm
+    if a == "1.2.840.113549.1.1.12" || a == "1.2.840.10045.4.3.3" { return Ok(crypto.sha384(c.raw)) }
+    if a == "1.2.840.113549.1.1.13" || a == "1.2.840.10045.4.3.4" { return Ok(crypto.sha512(c.raw)) }
+    return Ok(crypto.sha256(c.raw))
+}
+
+pub struct ScramFinal {
+    message: str            # client-final-message
+    server_signature: bytes # what the server must answer with
+}
+
+# client-first-message with nonce, without channel binding. PostgreSQL takes the user from the startup message, so
+# n= is empty.
+pub fn scram_first(nonce: str) -> str { return "n,,n=,r=" + nonce }
+
+# client-final-message for server_first, given the client's nonce and client-first-message-bare.
+pub fn scram_final(password: str, nonce: str, first_bare: str, server_first: str) -> Result<ScramFinal, str> {
+    return scram_final_bound(password, nonce, first_bare, server_first, "n,,", b"")
+}
+
+# The same with channel binding: gs2 is the GS2 header the first message started with, cbind the binding data
+# (tls-server-end-point: the hash of the server's certificate), sent in c= with the header.
+pub fn scram_final_bound(password: str, nonce: str, first_bare: str, server_first: str, gs2: str, cbind: bytes) -> Result<ScramFinal, str> {
+    var r = ""
+    var salt = ""
+    var iterations = 0
+    for part in server_first.split(",") {
+        if part.starts_with("r=") { r = part.slice(2, len(part)) } else if part.starts_with("s=") {
+            salt = part.slice(2, len(part))
+        } else if part.starts_with("i=") {
+            iterations = strings.parse_int(part.slice(2, len(part))).unwrap_or(0)
+        } else if part.starts_with("m=") {
+            return Err("pg: SCRAM: the server asks for an extension this client does not have")
+        }
+    }
+    if !r.starts_with(nonce) || len(r) <= len(nonce) { return Err("pg: SCRAM: the server's nonce does not extend ours") }
+    if iterations < 1 || iterations > 10000000 { return Err("pg: SCRAM: the server asks for " + str(iterations) + " iterations") }
+    let s = base64.decode(salt)
+    if s.is_err() || len(s.unwrap()) == 0 { return Err("pg: SCRAM: the server's salt is not base64") }
+    let salted = crypto.pbkdf2(crypto.Hash.Sha256, bytes(password), s.unwrap(), iterations, 32)?
+    let client_key = crypto.hmac(crypto.Hash.Sha256, salted, b"Client Key")
+    let stored = crypto.sha256(client_key)
+    let c = bytes(gs2)
+    c.extend(cbind)
+    let without_proof = "c=" + base64.encode(c) + ",r=" + r
+    let auth = bytes(first_bare + "," + server_first + "," + without_proof)
+    let signature = crypto.hmac(crypto.Hash.Sha256, stored, auth)
+    let proof = bytes.zeros(32)
+    for i in 0..32 { proof[i] = client_key[i] ^ signature[i] }
+    let server_key = crypto.hmac(crypto.Hash.Sha256, salted, b"Server Key")
+    return Ok(ScramFinal { message: without_proof + ",p=" + base64.encode(proof),
+                           server_signature: crypto.hmac(crypto.Hash.Sha256, server_key, auth) })
+}
+
+# Checks server-final-message against the signature scram_final gave.
+pub fn scram_check(server_final: str, expected: bytes) -> Result<int, str> {
+    if server_final.starts_with("e=") { return Err("pg: SCRAM: the server refused: " + server_final.slice(2, len(server_final))) }
+    if !server_final.starts_with("v=") { return Err("pg: SCRAM: the server's last message is not a proof") }
+    var v = server_final.slice(2, len(server_final))
+    match v.find(",") {
+        Some(c) => v = v.slice(0, c)
+        None => {}
+    }
+    let got = base64.decode(v)
+    if got.is_err() || !got.unwrap().ct_eq(expected) { return Err("pg: SCRAM: the server could not prove it knows the password") }
+    return Ok(0)
+}
+
+# -- a pool of connections ----------------------------------------------------------------------------------------
+
+pub struct Pool {
+    cfg: Config
+    size: int
+    idle_ms: int            # connections idle longer are closed before use, not trusted
+    free: [Conn]
+    counts: [int]           # connections open, tasks waiting
+}
+
+# A pool of up to size connections, opened as they are needed.
+pub fn pool(cfg: Config, size: int) -> Pool {
+    return Pool { cfg: cfg, size: max(1, size), idle_ms: 300000, free: [], counts: [0, 0] }
+}
+
+impl Pool {
+    # A connection for one task to use alone; give it back with give(). Waits (as a task) while all are in use.
+    pub fn take(self) -> Result<Conn, str> {
+        let until = nls_os_time_ms() + self.cfg.timeout_ms
+        while true {
+            while len(self.free) > 0 {
+                var c = self.free.pop()
+                if nls_os_time_ms() - c.state[2] > self.idle_ms || !c.still_open() {
+                    c.close()
+                    self.counts[0] -= 1
+                    continue
+                }
+                return Ok(c)
+            }
+            if self.counts[0] < self.size {
+                self.counts[0] += 1
+                match connect(self.cfg) {
+                    Ok(c) => return Ok(c)
+                    Err(e) => {
+                        self.counts[0] -= 1
+                        return Err(e)
+                    }
+                }
+            }
+            if nls_os_time_ms() > until { return Err("pg: every connection in the pool stayed busy") }
+            nls_os_sleep_ms(1)
+        }
+        return Err("pg: no connection")
+    }
+
+    # Gives a connection back. One left in a transaction or broken is closed instead.
+    pub fn give(self, c: Conn) {
+        var k = c
+        if k.broken() || k.in_transaction() {
+            k.close()
+            self.counts[0] -= 1
+            return
+        }
+        self.free.push(k)
+    }
+
+    pub fn query(self, sql: str, values: [str]) -> Result<Rows, str> {
+        var c = self.take()?
+        let r = c.query(sql, values)
+        self.give(c)
+        return r
+    }
+
+    pub fn query_nulls(self, sql: str, values: [Option<str>]) -> Result<Rows, str> {
+        var c = self.take()?
+        let r = c.query_nulls(sql, values)
+        self.give(c)
+        return r
+    }
+
+    pub fn exec(self, sql: str, values: [str]) -> Result<int, str> { return Ok(self.query(sql, values)?.affected()) }
+
+    pub fn batch(self, sql: str) -> Result<int, str> {
+        var c = self.take()?
+        let r = c.batch(sql)
+        self.give(c)
+        return r
+    }
+
+    # Connections open now.
+    pub fn open(self) -> int { return self.counts[0] }
+
+    pub fn close(self) {
+        while len(self.free) > 0 {
+            var c = self.free.pop()
+            c.close()
+            self.counts[0] -= 1
+        }
+    }
+}

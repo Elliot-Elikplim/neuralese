@@ -1,0 +1,795 @@
+# nltest: the test runner for this repository, written in Neuralese. It reads the cases in tests/cases (see
+# tests/runner/README.md and docs/decisions/0022-test-runner.md), runs them on several worker processes at once and
+# reports each failure with what was expected, what came out and where the case is written.
+#
+#   nltest                          every case
+#   nltest compiler/basics          the cases of one file (tests/cases/compiler/basics.nlt)
+#   nltest 'compiler/basics::test_print_values'
+#   nltest -k 'json and not error'  cases whose id holds the words (pytest's -k)
+#   nltest --lf                     the cases that failed last time
+#
+# Exit codes as pytest's: 0 all passed, 1 some failed, 2 a usage or case file error, 5 no case was selected.
+
+import std.os
+import std.fs
+import std.io
+import std.strings
+import std.lists
+import cases
+import check
+import pytests
+import report
+
+struct Opts {
+    root: str,
+    nlsc: str,
+    node: str,
+    jobs: int,
+    keyword: str,
+    stop_after: int,     # stop after this many failures; 0 means never
+    last_failed: bool,
+    verbose: bool,
+    quiet: bool,
+    list_only: bool,
+    durations: int,
+    junit: str,
+    python: str,         # the Python that runs the tests not moved yet; "" for none (--no-pytest)
+    timeout: int,        # seconds for one case
+    run_timeout: int,    # seconds for one program run inside a case
+    selectors: [str]
+}
+
+fn say(msg: str) {
+    match io.stderr().write_line(msg) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+fn usage() -> int {
+    say("usage: nltest [-j N] [-k EXPR] [-x] [--maxfail N] [--lf] [-v] [-q] [--list] [--durations N] [--junit FILE]")
+    say("              [--timeout S] [--run-timeout S] [--nlsc PATH] [--node PATH|0] [--python PY | --no-pytest]")
+    say("              [--root DIR] [CASES[::NAME] | tests/AREA/test_X.py[::NAME] ...]")
+    return 2
+}
+
+fn absolute(p: str) -> str {
+    if p.starts_with("/") { return p }
+    return fs.join(os.cwd(), p)
+}
+
+fn which(name: str) -> str {
+    match os.run("command -v " + check.quote(name) + " 2>/dev/null") {
+        Ok(r) => { if r.code == 0 { return r.out.trim() } }
+        Err(_) => {}
+    }
+    return ""
+}
+
+fn env_or(name: str, fallback: str) -> str {
+    match os.env(name) {
+        Some(v) => { if v != "" { return v } }
+        None => {}
+    }
+    return fallback
+}
+
+fn cache_dir() -> str {
+    match os.env("NEURALESE_CACHE") {
+        Some(d) => return d
+        None => {}
+    }
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        match os.env(name) {
+            Some(d) => { if d != "" && fs.is_dir(d) { return fs.join(d, "neuralese-cache") } }
+            None => {}
+        }
+    }
+    return "/tmp/neuralese-cache"
+}
+
+fn number(s: str, what: str) -> Result<int, str> {
+    match strings.parse_int(s) {
+        Some(v) => return Ok(v)
+        None => return Err(what + " expects a number, not " + s)
+    }
+}
+
+fn parse_args(args: [str]) -> Result<Opts, str> {
+    var o = Opts {
+        root: os.cwd(), nlsc: env_or("NLSC", ""), node: "", jobs: os.cpus(), keyword: "", stop_after: 0,
+        last_failed: false, verbose: false, quiet: false, list_only: false, durations: 0, junit: "", python: env_or("PYTHON", "python3"), timeout: 600,
+        run_timeout: 60, selectors: []
+    }
+    var node = env_or("NEURALESE_NODE", "")
+    var i = 1
+    while i < args.len() {
+        let a = args[i]
+        var value = ""
+        let takes = ["-j", "-k", "--maxfail", "--durations", "--junit", "--timeout", "--run-timeout", "--nlsc", "--node", "--root", "--python"]
+        if lists.contains(takes, a) {
+            if i + 1 >= args.len() { return Err(a + " needs a value") }
+            value = args[i + 1]
+            i = i + 1
+        }
+        if a == "-j" { o.jobs = number(value, "-j")? } else if a == "-k" {
+            if o.keyword == "" { o.keyword = value } else { o.keyword = "(" + o.keyword + ") and (" + value + ")" }
+        } else if a == "-x" { o.stop_after = 1 } else if a == "--maxfail" { o.stop_after = number(value, "--maxfail")? } else if a == "--lf" {
+            o.last_failed = true
+        } else if a == "-v" { o.verbose = true } else if a == "-q" { o.quiet = true } else if a == "--list" { o.list_only = true } else if a == "--durations" {
+            o.durations = number(value, "--durations")?
+        } else if a == "--junit" { o.junit = value } else if a == "--timeout" { o.timeout = number(value, "--timeout")? } else if a == "--run-timeout" {
+            o.run_timeout = number(value, "--run-timeout")?
+        } else if a == "--python" { o.python = value } else if a == "--no-pytest" { o.python = "" } else if a == "--nlsc" { o.nlsc = value } else if a == "--node" { node = value } else if a == "--root" { o.root = absolute(value) } else if a.starts_with("-") {
+            return Err("unknown option " + a)
+        } else {
+            o.selectors.push(a)
+        }
+        i = i + 1
+    }
+    if o.jobs < 1 { o.jobs = 1 }
+    if node == "0" { o.node = "" } else if node != "" { o.node = node } else { o.node = which("node") }
+    if o.nlsc == "" { return Err("no compiler: pass --nlsc PATH or set NLSC (make test builds it)") }
+    o.nlsc = absolute(o.nlsc)
+    return Ok(o)
+}
+
+# -- -k expressions: words, and, or, not and brackets; a word matches when the id contains it (any case) ----------
+struct Kv { at: int, v: bool }
+
+fn k_tokens(e: str) -> [str] { return strings.words(e.replace("(", " ( ").replace(")", " ) ")) }
+
+fn k_or(t: [str], at: int, id: str) -> Result<Kv, str> {
+    var cur = k_and(t, at, id)?
+    while cur.at < t.len() && t[cur.at] == "or" {
+        let r = k_and(t, cur.at + 1, id)?
+        cur = Kv { at: r.at, v: cur.v || r.v }
+    }
+    return Ok(cur)
+}
+
+fn k_and(t: [str], at: int, id: str) -> Result<Kv, str> {
+    var cur = k_not(t, at, id)?
+    while cur.at < t.len() && t[cur.at] == "and" {
+        let r = k_not(t, cur.at + 1, id)?
+        cur = Kv { at: r.at, v: cur.v && r.v }
+    }
+    return Ok(cur)
+}
+
+fn k_not(t: [str], at: int, id: str) -> Result<Kv, str> {
+    if at < t.len() && t[at] == "not" {
+        let r = k_not(t, at + 1, id)?
+        return Ok(Kv { at: r.at, v: !r.v })
+    }
+    if at >= t.len() { return Err("the -k expression ends too early") }
+    let w = t[at]
+    if w == "(" {
+        let r = k_or(t, at + 1, id)?
+        if r.at >= t.len() || t[r.at] != ")" { return Err("a ( in the -k expression is not closed") }
+        return Ok(Kv { at: r.at + 1, v: r.v })
+    }
+    if w == ")" || w == "and" || w == "or" { return Err("unexpected " + w + " in the -k expression") }
+    return Ok(Kv { at: at + 1, v: id.lower().contains(w.lower()) })
+}
+
+fn keyword_matches(expr: str, id: str) -> Result<bool, str> {
+    let toks = k_tokens(expr)
+    if toks.len() == 0 { return Ok(true) }
+    let r = k_or(toks, 0, id)?
+    if r.at != toks.len() { return Err("cannot read the -k expression at " + toks[r.at]) }
+    return Ok(r.v)
+}
+
+# -- choosing cases ---------------------------------------------------------------------------------------------
+fn selected(o: Opts, c: cases.Case) -> bool {
+    if o.selectors.len() == 0 { return true }
+    let id = c.id()
+    let file = cases.short(c.path)
+    for s in o.selectors {
+        var sel = s
+        match sel.find("tests/cases/") {
+            Some(i) => { sel = sel.slice(i + 12, sel.len()) }
+            None => {}
+        }
+        if sel.ends_with(".nlt") { sel = sel.slice(0, sel.len() - 4) }
+        if sel.ends_with("/") { sel = sel.slice(0, sel.len() - 1) }
+        if sel.contains("::") {
+            if id == sel { return true }
+            # a parametrized family: name[...] when the selector names the plain name
+            if id.starts_with(sel + "[") { return true }
+        } else if file == sel || file.starts_with(sel + "/") {
+            return true
+        }
+    }
+    return false
+}
+
+fn state_dir(o: Opts) -> str { return fs.join(o.root, "build/nltest-state") }
+
+fn read_set(path: str) -> {str: bool} {
+    var m: {str: bool} = {}
+    match fs.read_lines(path) {
+        Ok(lines) => { for ln in lines { if ln != "" { m[ln] = true } } }
+        Err(_) => {}
+    }
+    return m
+}
+
+fn read_durations(path: str) -> {str: int} {
+    var m: {str: int} = {}
+    match fs.read_lines(path) {
+        Ok(lines) => {
+            for ln in lines {
+                let parts = ln.split("\t")
+                if parts.len() == 2 {
+                    match strings.parse_int(parts[0]) {
+                        Some(v) => { m[parts[1]] = v }
+                        None => {}
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return m
+}
+
+# -- the worker: one case in a process of its own -----------------------------------------------------------------
+fn worker(args: [str]) -> int {
+    # nltest --worker FILE NAME RESULT WORK ROOT NLSC NODE RUN_TIMEOUT
+    if args.len() != 10 { return usage() }
+    let path = args[2]
+    let name = args[3]
+    let result = args[4]
+    let work = args[5]
+    var node = args[8]
+    if node == "-" { node = "" }
+    var out = check.Outcome { status: "error", message: "case " + name + " not found in " + path }
+    match fs.read(path) {
+        Err(e) => { out = check.Outcome { status: "error", message: "cannot read " + path + ": " + e } }
+        Ok(text) => {
+            let p = cases.parse(path, text)
+            for c in p.cases {
+                if c.name == name {
+                    let scratch = work + ".scratch"
+                    let both = check.quote(work) + " " + check.quote(scratch)
+                    let _ = os.run("rm -rf " + both + " && mkdir -p " + both)
+                    let e = check.Env {
+                        root: args[6], nlsc: args[7], node: node, cache: cache_dir(), work: work, scratch: scratch,
+                        run_timeout: int(args[9]), port: 0, gpu: env_or("NLTEST_GPU", "") == "1",
+                        fakes: env_or("NLTEST_FAKES", ""), fake: []
+                    }
+                    out = check.run_case(e, c)
+                    let _ = os.run("rm -rf " + both)
+                }
+            }
+        }
+    }
+    match fs.write(result + ".tmp", out.status + "\n" + out.message) {
+        Ok(_) => {}
+        Err(e) => {
+            say("nltest worker: cannot write " + result + ": " + e)
+            return 2
+        }
+    }
+    let _ = fs.rename(result + ".tmp", result)
+    return 0
+}
+
+# -- the main process -----------------------------------------------------------------------------------------------
+struct Done { id: str, status: str, message: str, ms: int, path: str, line: int }
+
+struct Running { pid: int, kind: str, index: int, group: str, start: int, limit: int, killed: bool }
+
+fn self_exe() -> str {
+    let a0 = os.args()[0]
+    if a0.contains("/") { return absolute(a0) }
+    let w = which(a0)
+    if w != "" { return w }
+    return a0
+}
+
+fn mark(status: str) -> str {
+    if status == "passed" { return "." }
+    if status == "failed" { return "F" }
+    if status == "skipped" { return "s" }
+    return "E"
+}
+
+fn upper_status(status: str) -> str {
+    if status == "passed" { return "PASSED" }
+    if status == "failed" { return "FAILED" }
+    if status == "skipped" { return "SKIPPED" }
+    return "ERROR"
+}
+
+fn first_line(s: str) -> str {
+    let lines = s.split("\n")
+    # pytest's own failure text: its first line that starts with "E " says what failed
+    for ln in lines {
+        if ln.starts_with("E ") { return ln.slice(1, ln.len()).trim() }
+    }
+    # the first line names where the case is written; the second says what went wrong
+    if lines.len() > 1 && lines[0].contains(".nlt:") { return lines[1] }
+    return lines[0]
+}
+
+fn rule(title: str, fill: str) -> str {
+    let width = 100
+    let t = " " + title + " "
+    if t.len() >= width - 2 { return t }
+    let left = (width - t.len()) / 2
+    return strings.repeat(fill, left) + t + strings.repeat(fill, width - left - t.len())
+}
+
+fn write_junit(root: str, path: str, done: [Done], total_ms: int) -> Result<int, str> {
+    var failures = 0
+    var errors = 0
+    var skipped = 0
+    for d in done {
+        if d.status == "failed" { failures += 1 }
+        if d.status == "error" { errors += 1 }
+        if d.status == "skipped" { skipped += 1 }
+    }
+    var parts: [str] = ["<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites><testsuite name=\"nltest\" tests=\"" +
+        str(done.len()) + "\" failures=\"" + str(failures) + "\" errors=\"" + str(errors) + "\" skipped=\"" +
+        str(skipped) + "\" time=\"" + report.seconds(total_ms) + "\">\n"]
+    for d in done {
+        let at = d.id.find("::").unwrap_or(0)
+        parts.push("<testcase classname=\"" + report.xml(d.id.slice(0, at)) + "\" name=\"" + report.xml(d.id.slice(at + 2, d.id.len())) +
+            "\" file=\"" + report.xml(check.rel(root, d.path)) + "\" line=\"" + str(d.line) + "\" time=\"" + report.seconds(d.ms) + "\">")
+        if d.status == "failed" {
+            parts.push("<failure message=\"" + report.xml(first_line(d.message)) + "\">" + report.xml(d.message) + "</failure>")
+        } else if d.status == "error" {
+            parts.push("<error message=\"" + report.xml(first_line(d.message)) + "\">" + report.xml(d.message) + "</error>")
+        } else if d.status == "skipped" {
+            parts.push("<skipped message=\"" + report.xml(d.message) + "\"/>")
+        }
+        parts.push("</testcase>\n")
+    }
+    parts.push("</testsuite></testsuites>\n")
+    return fs.write(path, strings.join(parts, ""))
+}
+
+fn run_all(o: Opts) -> int {
+    let started = os.time_ms()
+    let dir = fs.join(o.root, "tests/cases")
+    var all: [cases.Case] = []
+    var bad: [str] = []
+    for f in cases.discover(dir) {
+        match fs.read(f) {
+            Err(e) => { bad.push(f + ": " + e) }
+            Ok(text) => {
+                let p = cases.parse(f, text)
+                for c in p.cases { all.push(c) }
+                for e in p.errors { bad.push(e) }
+            }
+        }
+    }
+    var seen: {str: bool} = {}
+    for c in all {
+        if seen.has(c.id()) { bad.push(c.path + ":" + str(c.line) + ": a second case named " + c.name) }
+        seen[c.id()] = true
+    }
+    if bad.len() > 0 {
+        print(rule("ERRORS in the case files", "="))
+        for b in bad { print(b) }
+        print(rule("Interrupted: " + str(bad.len()) + " error(s) reading the case files", "!"))
+        return 2
+    }
+    let state = state_dir(o)
+    let lf_file = fs.join(state, "lastfailed")
+    let last_failed = read_set(lf_file)
+    var picked: [cases.Case] = []
+    var deselected = 0
+    for c in all {
+        var keep = selected(o, c)
+        if keep && o.keyword != "" {
+            match keyword_matches(o.keyword, c.id()) {
+                Ok(v) => { keep = v }
+                Err(e) => {
+                    say("nltest: " + e)
+                    return 2
+                }
+            }
+        }
+        if keep && o.last_failed && last_failed.len() > 0 { keep = last_failed.has(c.id()) }
+        if keep { picked.push(c) } else { deselected += 1 }
+    }
+    # The tests still in Python: what the selectors and -k pick, collected by pytest.
+    let base_dir = fs.join(state, "run-" + str(os.pid()))
+    let _ = os.run("mkdir -p " + check.quote(base_dir) + " " + check.quote(cache_dir()))
+    var py_ids: [str] = []
+    var py_error = ""
+    var py_wanted = o.python != ""
+    var py_args: [str] = []
+    if o.selectors.len() > 0 {
+        py_wanted = false
+        for sel in o.selectors {
+            if is_py(sel) {
+                py_args.push(sel)
+                py_wanted = o.python != ""
+            }
+        }
+    }
+    if py_wanted {
+        if o.keyword != "" {
+            py_args.push("-k")
+            py_args.push(o.keyword)
+        }
+        match pytests.collect(o.root, o.python, py_args, base_dir) {
+            Err(e) => { py_error = "cannot run pytest: " + e }
+            Ok(c) => {
+                py_error = c.error
+                for id in c.ids {
+                    if !o.last_failed || last_failed.len() == 0 || last_failed.has(id) { py_ids.push(id) } else { deselected += 1 }
+                }
+            }
+        }
+    }
+    if o.list_only {
+        for c in picked { print(c.id()) }
+        for id in py_ids { print(id) }
+        print(str(picked.len()) + " cases" + desel_text(deselected) + py_count(py_ids.len()))
+        let _ = os.run("rm -rf " + check.quote(base_dir))
+        return 0
+    }
+    # GPU cases: build tests/gpu's stand-in libraries and ask the driver for a GPU once, here, before any worker
+    # starts, and only when a picked case wants them. Workers read the answers from NLTEST_FAKES and NLTEST_GPU.
+    var want_fakes = false
+    var want_gpu = false
+    for c in picked {
+        if c.fakes.len() > 0 { want_fakes = true }
+        if lists.contains(c.needs, "gpu") { want_gpu = true }
+    }
+    var gpu_note = ""
+    if want_fakes {
+        match check.build_fakes(o.root, cache_dir()) {
+            Ok(d) => { let _ = os.set_env("NLTEST_FAKES", d) }
+            Err(e) => { say("nltest: the stand-in GPU libraries were not built, so cases with fake: will error: " + e) }
+        }
+    }
+    if want_gpu {
+        let probe = fs.join(base_dir, "gpu-probe")
+        let _ = os.run("mkdir -p " + check.quote(probe))
+        let pe = check.Env {
+            root: o.root, nlsc: o.nlsc, node: "", cache: cache_dir(), work: probe, scratch: probe,
+            run_timeout: o.run_timeout, port: 0, gpu: false, fakes: "", fake: []
+        }
+        if check.has_gpu(pe) {
+            let _ = os.set_env("NLTEST_GPU", "1")
+            gpu_note = ", gpu on"
+        } else {
+            let _ = os.set_env("NLTEST_GPU", "0")
+            gpu_note = ", gpu off"
+        }
+    }
+    if !o.quiet {
+        print(rule("nltest session starts", "="))
+        var node = o.node
+        if node == "" { node = "off" }
+        print("root " + o.root + ", nlsc " + o.nlsc + ", node " + node + gpu_note)
+        print("collected " + str(all.len()) + " cases" + desel_text(deselected) + py_count(py_ids.len()) + ", " + str(o.jobs) + " workers")
+        print("")
+    }
+    if py_error != "" {
+        print(rule("ERRORS collecting the pytest tests", "="))
+        print(py_error)
+        print(rule("Interrupted: pytest could not collect the tests", "!"))
+        let _ = os.run("rm -rf " + check.quote(base_dir))
+        return 2
+    }
+    let total_tests = picked.len() + py_ids.len()
+    if total_tests == 0 {
+        let _ = os.run("rm -rf " + check.quote(base_dir))
+        print(rule("no cases ran" + desel_text(deselected), "="))
+        return 5
+    }
+    # One job per case and per chunk of pytest tests; longest first (by the last run's times), so the slow ones do not
+    # end the run alone.
+    let durations = read_durations(fs.join(state, "durations"))
+    let chunks = pytests.chunks(o.root, py_ids, durations)
+    var jobs: [Job] = []
+    for i in 0..picked.len() { jobs.push(Job { kind: "case", index: i, est: durations.get(picked[i].id(), 1000000), group: "" }) }
+    for i in 0..chunks.len() { jobs.push(Job { kind: "py", index: i, est: chunks[i].est, group: chunks[i].group }) }
+    jobs = longest_first(jobs)
+    let me = self_exe()
+    # For the runner's own tests (tests/cases/runner): the cases can start nltest and nlsc.
+    let _ = os.set_env("NLTEST_EXE", me)
+    let _ = os.set_env("NLSC", o.nlsc)
+    var node_arg = o.node
+    if node_arg == "" { node_arg = "-" }
+    var done: [Done] = []
+    var running: [Running] = []
+    var waiting = jobs
+    var fails = 0
+    var col = 0
+    var stopping = false
+    while waiting.len() > 0 || running.len() > 0 {
+        # start what fits: a job of a group waits while another of the same group runs
+        var k = 0
+        while !stopping && k < waiting.len() && running.len() < o.jobs {
+            let j = waiting[k]
+            var busy = false
+            if j.group != "" {
+                for r in running { if r.group == j.group { busy = true } }
+            }
+            if busy {
+                k += 1
+                continue
+            }
+            let tag = fs.join(base_dir, j.kind + str(j.index))
+            var argv: [str] = []
+            var limit = o.timeout
+            if j.kind == "case" {
+                let c = picked[j.index]
+                argv = [me, "--worker", c.path, c.name, tag + ".result", tag + ".work", o.root, o.nlsc, node_arg, str(o.run_timeout)]
+                if c.timeout > 0 { limit = c.timeout }
+            } else {
+                match pytests.command(o.root, o.python, chunks[j.index], tag) {
+                    Ok(cmd) => { argv = ["sh", "-c", cmd] }
+                    Err(e) => {
+                        say("nltest: " + e)
+                        return 2
+                    }
+                }
+                limit = o.timeout + chunks[j.index].ids.len() * 10
+            }
+            match os.spawn(argv, []) {
+                Ok(pid) => { running.push(Running { pid: pid, kind: j.kind, index: j.index, group: j.group, start: os.time_ms(), limit: limit, killed: false }) }
+                Err(e) => {
+                    say("nltest: cannot start a worker: " + e)
+                    return 2
+                }
+            }
+            var rest: [Job] = []
+            for t in 0..waiting.len() { if t != k { rest.push(waiting[t]) } }
+            waiting = rest
+        }
+        if stopping { waiting = [] }
+        let now = os.time_ms()
+        for t in 0..running.len() {
+            let r = running[t]
+            if !r.killed && now - r.start > r.limit * 1000 {
+                kill_tree(r.pid)
+                running[t].killed = true
+            }
+        }
+        match os.wait_any(200) {
+            None => {}
+            Some(x) => {
+                var slot = -1
+                for t in 0..running.len() {
+                    if running[t].pid == x.pid { slot = t }
+                }
+                if slot >= 0 {
+                    let r = running[slot]
+                    var rest: [Running] = []
+                    for t in 0..running.len() { if t != slot { rest.push(running[t]) } }
+                    running = rest
+                    let tag = fs.join(base_dir, r.kind + str(r.index))
+                    var got: [Done] = []
+                    if r.kind == "case" {
+                        got.push(case_done(o, picked[r.index], r, tag, x.code))
+                    } else {
+                        got = py_done(o, chunks[r.index], r, tag, x.code)
+                    }
+                    let _ = os.run("rm -rf " + check.quote(tag) + ".*")
+                    for d in got {
+                        done.push(d)
+                        if d.status == "failed" || d.status == "error" {
+                            fails += 1
+                            if o.stop_after > 0 && fails >= o.stop_after { stopping = true }
+                        }
+                        if o.verbose {
+                            var extra = ""
+                            if d.status == "skipped" { extra = " (" + first_line(d.message) + ")" }
+                            print(d.id + " " + upper_status(d.status) + extra + " [" + report.seconds(d.ms) + "s]")
+                        } else if !o.quiet {
+                            io_put(mark(d.status))
+                            col += 1
+                            if col == 80 || done.len() == total_tests {
+                                let pct = done.len() * 100 / total_tests
+                                io_put(strings.repeat(" ", 81 - col) + "[" + strings.pad_left(str(pct), 3, " ") + "%]\n")
+                                col = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if col > 0 { io_put("\n") }
+    let _ = os.run("rm -rf " + check.quote(base_dir))
+    let total = os.time_ms() - started
+    finish(o, done, all.len() + py_ids.len(), deselected, total, stopping)
+    var failed_any = false
+    for d in done { if d.status == "failed" || d.status == "error" { failed_any = true } }
+    if failed_any { return 1 }
+    return 0
+}
+
+struct Job { kind: str, index: int, est: int, group: str }
+
+fn is_py(sel: str) -> bool {
+    if sel.contains(".py") { return true }
+    return sel.starts_with("tests/") && !sel.starts_with("tests/cases")
+}
+
+fn py_count(n: int) -> str {
+    if n == 0 { return "" }
+    return " and " + str(n) + " pytest tests"
+}
+
+fn longest_first(jobs: [Job]) -> [Job] {
+    var keyed: [Keyed] = []
+    for i in 0..jobs.len() { keyed.push(Keyed { ms: -jobs[i].est, index: i }) }
+    var r: [Job] = []
+    for k in lists.sorted(keyed) { r.push(jobs[k.index]) }
+    return r
+}
+
+fn case_done(o: Opts, c: cases.Case, r: Running, tag: str, code: int) -> Done {
+    var status = "error"
+    var message = ""
+    if r.killed {
+        status = "failed"
+        message = check.rel(o.root, c.path) + ":" + str(c.line) + "\nthe case did not finish in " + str(r.limit) + " s and was stopped"
+    } else {
+        match fs.read(tag + ".result") {
+            Ok(text) => {
+                match text.find("\n") {
+                    Some(nl) => {
+                        status = text.slice(0, nl)
+                        message = text.slice(nl + 1, text.len())
+                    }
+                    None => { message = "a broken result file" }
+                }
+            }
+            Err(_) => { message = "the worker ended " + report.exit_text(code) + " without a result" }
+        }
+    }
+    return Done { id: c.id(), status: status, message: message, ms: os.time_ms() - r.start, path: c.path, line: c.line }
+}
+
+# Each test of a pytest chunk as pytest reported it; one that has no result (pytest stopped, or the chunk ran out of
+# time) is an error with the end of pytest's output.
+fn py_done(o: Opts, c: pytests.Chunk, r: Running, tag: str, code: int) -> [Done] {
+    var by: {str: pytests.Row} = {}
+    for row in pytests.rows(tag) { by[row.id] = row }
+    var out: [Done] = []
+    let path = fs.join(o.root, c.file)
+    for id in c.ids {
+        if by.has(id) {
+            let row = by[id]
+            var status = row.status
+            var message = row.message
+            if status == "failed" { message = c.file + "\n" + message }
+            out.push(Done { id: id, status: status, message: message, ms: row.ms, path: path, line: 0 })
+        } else {
+            var why = "pytest ended " + report.exit_text(code) + " before this test reported"
+            if r.killed { why = "the pytest chunk did not finish in " + str(r.limit) + " s and was stopped" }
+            out.push(Done { id: id, status: "error", message: why + "\n" + pytests.log_tail(tag), ms: 0, path: path, line: 0 })
+        }
+    }
+    return out
+}
+
+# A worker and every process under it (the compiler, the program it runs), so nothing it started keeps running.
+fn kill_tree(pid: int) {
+    let script = "t() { for c in $(pgrep -P $1); do t $c; done; kill -9 $1 2>/dev/null; }; t " + str(pid)
+    match os.run(script) {
+        Ok(_) => {}
+        Err(_) => { let _ = os.kill(pid, 9) }
+    }
+    let _ = os.kill(pid, 9)
+}
+
+fn desel_text(n: int) -> str {
+    if n == 0 { return "" }
+    return " (" + str(n) + " deselected)"
+}
+
+fn io_put(s: str) {
+    match io.stdout().write_str(s) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    let _ = io.stdout().flush()
+}
+
+struct Keyed { ms: int, index: int }
+
+impl Eq for Keyed {
+    fn eq(self, other: Keyed) -> bool { return self.ms == other.ms && self.index == other.index }
+}
+
+impl Ord for Keyed {
+    fn cmp(self, other: Keyed) -> int {
+        if self.ms != other.ms { return self.ms.cmp(other.ms) }
+        return self.index.cmp(other.index)
+    }
+}
+
+fn finish(o: Opts, done: [Done], collected: int, deselected: int, total: int, stopped: bool) {
+    var passed = 0
+    var failed = 0
+    var skipped = 0
+    var errors = 0
+    for d in done {
+        if d.status == "passed" { passed += 1 } else if d.status == "failed" { failed += 1 } else if d.status == "skipped" { skipped += 1 } else { errors += 1 }
+    }
+    if failed + errors > 0 {
+        print("")
+        print(rule("FAILURES", "="))
+        for d in done {
+            if d.status == "failed" || d.status == "error" {
+                print(rule(d.id, "_"))
+                if d.status == "error" { print("the runner could not run this case (not a test failure):") }
+                print(d.message)
+                print("rerun: nltest '" + d.id + "' -v")
+                print("")
+            }
+        }
+        print(rule("short test summary", "="))
+        for d in done {
+            if d.status == "failed" || d.status == "error" { print(upper_status(d.status) + " " + d.id + " - " + first_line(d.message)) }
+        }
+    }
+    if o.durations > 0 {
+        var keyed: [Keyed] = []
+        for i in 0..done.len() { keyed.push(Keyed { ms: -done[i].ms, index: i }) }
+        let s = lists.sorted(keyed)
+        print(rule("slowest " + str(o.durations) + " cases", "="))
+        for k in 0..s.len() {
+            if k < o.durations { print(strings.pad_left(report.seconds(done[s[k].index].ms), 8, " ") + "s " + done[s[k].index].id) }
+        }
+    }
+    # What the next run reads: the times (for the order) and what failed (for --lf).
+    let state = state_dir(o)
+    let _ = os.run("mkdir -p " + check.quote(state))
+    var old = read_durations(fs.join(state, "durations"))
+    for d in done { if d.status == "passed" || d.status == "failed" { old[d.id] = d.ms } }
+    var dl: [str] = []
+    for k in old { dl.push(str(old[k]) + "\t" + k + "\n") }
+    let _ = fs.write(fs.join(state, "durations"), strings.join(dl, ""))
+    var lf = read_set(fs.join(state, "lastfailed"))
+    for d in done {
+        if d.status == "failed" || d.status == "error" { lf[d.id] = true } else { let _ = lf.remove(d.id) }
+    }
+    var ll: [str] = []
+    for k in lf { ll.push(k + "\n") }
+    let _ = fs.write(fs.join(state, "lastfailed"), strings.join(ll, ""))
+    if o.junit != "" {
+        match write_junit(o.root, o.junit, done, total) {
+            Ok(_) => {}
+            Err(e) => { say("nltest: cannot write " + o.junit + ": " + e) }
+        }
+    }
+    var parts: [str] = []
+    if failed > 0 { parts.push(str(failed) + " failed") }
+    if passed > 0 { parts.push(str(passed) + " passed") }
+    if skipped > 0 { parts.push(str(skipped) + " skipped") }
+    if errors > 0 { parts.push(str(errors) + " errors") }
+    if deselected > 0 { parts.push(str(deselected) + " deselected") }
+    var line = strings.join(parts, ", ") + " in " + report.seconds(total) + "s (" + str(o.jobs) + " workers)"
+    if stopped { line = line + ", stopped after " + str(failed + errors) + " failure(s)" }
+    print(rule(line, "="))
+}
+
+fn main() -> int {
+    let args = os.args()
+    if args.len() >= 2 && args[1] == "--worker" { return worker(args) }
+    if args.len() >= 2 && (args[1] == "-h" || args[1] == "--help") {
+        let _ = usage()
+        return 0
+    }
+    match parse_args(args) {
+        Err(e) => {
+            say("nltest: " + e)
+            return usage()
+        }
+        Ok(o) => return run_all(o)
+    }
+}

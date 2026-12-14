@@ -1,0 +1,1867 @@
+# The JavaScript code generator, ported from src/neuralese/compiler/codegen_js.py, and the web generator on top of
+# it, ported from src/neuralese/compiler/codegen_web.py (web() below).
+#
+# generate() takes the typed program from check.nls and gives the JavaScript text the Python compiler gives for it,
+# byte for byte: the runtime (runtime/nls_core.js), the file names panics report, a class and a copy function for
+# each struct, the repr functions and every function, with the same temporary names. The program behaves as the
+# native build does. Two rules carry the value semantics of structs, which JavaScript does not have (see the top of
+# codegen_js.py): every place that holds a struct holds its own object, so a struct is copied when it is stored unless
+# the expression made a new one; and a struct read out of a list or map element is copied at once.
+#
+# What JavaScript cannot do with the native meaning (a function of the operating system, threads, tasks, tensors) is
+# reported as unsupported, with the line, instead of giving a different program.
+
+import std.strings
+import std.fs
+import types
+import tast
+import source
+import cgen
+import css
+
+# What generate() gives: the program, or why it has no JavaScript version (msg, at line).
+pub struct JsOut { text: str, unsupported: bool, msg: str, line: int }
+
+pub struct R { code: str, own: bool }
+
+fn made(code: str) -> R { return R { code: code, own: true } }
+
+fn held(code: str) -> R { return R { code: code, own: false } }
+
+# The function being written: a function, a method or a closure (self_mode "").
+struct Fn { self_mode: str, self_type: [types.Ty], ret: types.Ty }
+
+pub struct JsGen {
+    ck: tast.Checked
+    files: [str]
+    runtime: str
+    structs: {str: tast.StructT}
+    enums: {str: tast.EnumT}
+    inst: {str: tast.InstT}
+    lines: [str]
+    ind: int
+    n: int
+    cur: Fn
+    uses_try: bool
+    owned_names: [{str: bool}]      # per block: variables whose object no one else holds
+    reprs: {str: str}               # type tag -> repr function name, made on first use
+    repr_bodies: [str]
+    unsup: [JsOut]                  # the first construct with no JavaScript version
+    comp: [tast.TComponent]         # the component being written (web programs), else empty
+    comps: {str: tast.TComponent}   # every component by name
+    classes: {str: str}             # the current component's class names and the names they get (css.nls)
+}
+
+# extern functions the standard library declares that the JavaScript runtime provides
+fn js_extern(name: str) -> bool {
+    for x in ["nls_str_join", "nls_byte_at", "nls_json_scan", "nls_json_quote", "nls_find_from", "nls_os_time_ms",
+              "nls_os_clock_ns", "nls_web_fetch", "nls_web_frame", "nls_web_matches", "nls_web_on_visible", "nls_web_focus", "nls_web_lock_scroll", "nls_json_ws", "nls_json_int", "nls_json_float", "nls_json_key",
+              "nls_json_put_str", "nls_json_put_int", "nls_json_put_float", "nls_json_put_raw", "nls_json_text"] {
+        if x == name { return true }
+    }
+    return name.starts_with("nls_web_gl_") || name.starts_with("nls_web_gpu_")  # std.webgl, std.webgpu
+}
+
+# & | ^ << >> >>> on ints: the runtime works on the 64-bit form, as natively
+pub fn bit_fn(op: str) -> str {
+    if op == "&" { return "nls_band" }
+    if op == "|" { return "nls_bor" }
+    if op == "^" { return "nls_bxor" }
+    if op == "<<" { return "nls_shl" }
+    if op == ">>" { return "nls_sar" }
+    if op == ">>>" { return "nls_shr" }
+    return ""
+}
+
+fn bit_op(op: str, a: str, b: str, line: int) -> str {
+    if op == "&" || op == "|" || op == "^" { return bit_fn(op) + "(" + a + ", " + b + ")" }
+    return bit_fn(op) + "(" + a + ", " + b + ", " + str(line) + ")"
+}
+
+fn int_fn(op: str) -> str {
+    if op == "+" { return "nls_add" }
+    if op == "-" { return "nls_sub" }
+    if op == "*" { return "nls_mul" }
+    if op == "/" { return "nls_div" }
+    return "nls_mod"
+}
+
+# A JavaScript literal for a Neuralese string: one code unit per UTF-8 byte.
+pub fn js_str(s: str) -> str { return byte_lit(bytes(s)) }
+
+pub fn byte_lit(b: bytes) -> str {
+    var out: [str] = ["\""]
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c >= 32 && c < 127 {
+            out.push(chr(c))
+        } else {
+            out.push("\\x" + hex2(c))
+        }
+    }
+    out.push("\"")
+    return strings.join(out, "")
+}
+
+fn hex2(c: int) -> str {
+    let digits = "0123456789abcdef"
+    return digits.slice(c / 16, c / 16 + 1) + digits.slice(c % 16, c % 16 + 1)
+}
+
+fn hex4(c: int) -> str { return hex2(c / 256) + hex2(c % 256) }
+
+# A JSON string as Python's json.dumps writes it (ASCII only, other characters as \uXXXX).
+fn json_str(s: str) -> str {
+    var out: [str] = ["\""]
+    for ch in s.chars() {
+        let c = ord(ch)
+        if ch == "\"" {
+            out.push("\\\"")
+        } else if ch == "\\" {
+            out.push("\\\\")
+        } else if ch == "\n" {
+            out.push("\\n")
+        } else if ch == "\r" {
+            out.push("\\r")
+        } else if ch == "\t" {
+            out.push("\\t")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c < 32 || (c >= 128 && c < 65536) {
+            out.push("\\u" + hex4(c))
+        } else if c >= 65536 {
+            let v = c - 65536
+            out.push("\\u" + hex4(55296 + v / 1024) + "\\u" + hex4(56320 + v % 1024))
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push("\"")
+    return strings.join(out, "")
+}
+
+# name.split("<")[0].rsplit(".", 1)[-1]: the written name of a type without its module or type arguments.
+fn short_name(name: str) -> str {
+    var base = name
+    match name.find("<") {
+        Some(i) => { base = name.slice(0, i) }
+        None => {}
+    }
+    let parts = base.split(".")
+    return parts[parts.len() - 1]
+}
+
+# An expression that cannot change anything or panic: a literal or a variable.
+pub fn pure(e: tast.X) -> bool {
+    match e {
+        XLit(_, _, _) => return true
+        XName(_, _, _) => return true
+        XComp(_, _, _, _) => return true
+        XFuncRef(_, _, _) => return true
+        _ => return false
+    }
+}
+
+# Does a field path pass through a list or map element (shared storage)?
+fn through_index(e: tast.X) -> bool {
+    match e {
+        XField(o, _, _, _) => return through_index(o[0])
+        XIndex(_, _, _) => return true
+        XName(_, _, _) => return false
+        XComp(_, _, _, _) => return false
+        _ => return true
+    }
+}
+
+fn index_of(xs: [str], x: str) -> int {
+    for i in 0..xs.len() {
+        if xs[i] == x { return i }
+    }
+    return -1
+}
+
+fn pad(n: int) -> str {
+    var out = ""
+    for _ in 0..n { out = out + "  " }
+    return out
+}
+
+pub fn new_gen(ck: tast.Checked, files: [str], runtime: str) -> JsGen {
+    var structs: {str: tast.StructT} = {}
+    for s in ck.structs { structs[s.name] = s }
+    var enums: {str: tast.EnumT} = {}
+    for e in ck.enums { enums[e.name] = e }
+    var inst: {str: tast.InstT} = {}
+    for x in ck.inst { inst[x.name] = x }
+    var comps: {str: tast.TComponent} = {}
+    for c in ck.components { comps[c.name] = c }
+    return JsGen {
+        ck: ck, files: files, runtime: runtime, structs: structs, enums: enums, inst: inst, lines: [], ind: 1, n: 0,
+        cur: Fn { self_mode: "", self_type: [], ret: types.prim("void") }, uses_try: false, owned_names: [],
+        reprs: {}, repr_bodies: [], unsup: [], comp: [], comps: comps, classes: {}
+    }
+}
+
+impl JsGen {
+    # helpers -------------------------------------------------------------------------------------------------------
+    pub fn w(var self, s: str) { self.lines.push(pad(self.ind) + s) }
+
+    pub fn tmp(var self, p: str) -> str {
+        self.n += 1
+        return "$" + p + str(self.n)
+    }
+
+    pub fn unsupported(var self, msg: str, line: int) -> R {
+        if self.unsup.len() == 0 { self.unsup.push(JsOut { text: "", unsupported: true, msg: msg, line: line }) }
+        return held("")
+    }
+
+    pub fn copy(self, t: types.Ty, code: str) -> str {
+        if types.is_struct(t) { return "cp_" + cgen.tag(t) + "(" + code + ")" }
+        return code
+    }
+
+    # The value of an expression, ready to be stored: a borrowed struct is copied.
+    pub fn move(self, t: types.Ty, r: R) -> str {
+        if r.own || !types.is_struct(t) { return r.code }
+        return self.copy(t, r.code)
+    }
+
+    fn fname(self, owner: str, name: str) -> str {
+        if owner != "" { return "m_" + cgen.cid(owner) + "_" + cgen.cid(name) }
+        return "f_" + cgen.cid(name)
+    }
+
+    fn is_owned_name(self, name: str) -> bool {
+        var i = self.owned_names.len() - 1
+        while i >= 0 {
+            let sc = self.owned_names[i]
+            if sc.has(name) { return sc[name] }
+            i -= 1
+        }
+        return false
+    }
+
+    fn declare(var self, name: str, owned: bool) {
+        let sc = self.owned_names[self.owned_names.len() - 1]
+        sc[name] = owned
+    }
+
+    fn variant_index(self, enum_name: str, v: str) -> int { return index_of(self.enums[enum_name].variants, v) }
+
+    # repr: how a value shows inside a list, a struct or print --------------------------------------------------------
+    pub fn repr(var self, t: types.Ty, x: str) -> str {
+        if types.is(t, "int") { return "String(" + x + ")" }
+        if types.is(t, "float") { return "nls_float(" + x + ")" }
+        if types.is(t, "bool") { return "(" + x + " ? \"true\" : \"false\")" }
+        if types.is(t, "str") { return "nls_quote(" + x + ")" }
+        if types.is(t, "bytes") { return "nls_bytes_repr(" + x + ")" }
+        if types.is_fn(t) { return js_str("<" + types.show(t) + ">") }
+        return self.repr_fn(t) + "(" + x + ")"
+    }
+
+    fn repr_fn(var self, t: types.Ty) -> str {
+        let tg = cgen.tag(t)
+        if self.reprs.has(tg) { return self.reprs[tg] }
+        let name = "r_" + tg
+        self.reprs[tg] = name
+        var body = ""
+        if types.is_list(t) {
+            body = "return nls_seq_repr(x, (v) => " + self.repr(types.first(t), "v") + ");"
+        } else if types.is_map(t) {
+            body = "return nls_map_repr(x, (k) => " + self.repr(types.first(t), "k") + ", (v) => " + self.repr(types.second(t), "v") + ");"
+        } else if types.is_struct(t) {
+            let st = self.structs[types.name_of(t)]
+            var parts: [str] = [js_str(short_name(st.name) + " {")]
+            for k in 0..st.fields.len() {
+                var lead = ""
+                if k > 0 { lead = "," }
+                parts.push(js_str(lead + " " + st.fields[k] + ": "))
+                parts.push(self.repr(st.types[k], "x.f_" + st.fields[k]))
+            }
+            parts.push(js_str(" }"))
+            body = "return " + strings.join(parts, " + ") + ";"
+        } else {
+            let en = self.enums[types.name_of(t)]
+            let base = short_name(en.name)
+            var cases: [str] = []
+            for k in 0..en.variants.len() {
+                let vn = en.variants[k]
+                var label = base + "." + vn
+                if base == "Option" || base == "Result" { label = vn }
+                let ts = en.payloads[k]
+                if ts.len() > 0 {
+                    var inner: [str] = []
+                    for j in 0..ts.len() { inner.push(self.repr(ts[j], "x.a" + str(j))) }
+                    cases.push("case " + str(k) + ": return " + js_str(label + "(") + " + " + strings.join(inner, " + \", \" + ") + " + " + js_str(")") + ";")
+                } else {
+                    cases.push("case " + str(k) + ": return " + js_str(label) + ";")
+                }
+            }
+            body = "switch (x.tag) { " + strings.join(cases, " ") + " } return \"\";"
+        }
+        self.repr_bodies.push("function " + name + "(x) { " + body + " }")
+        return name
+    }
+
+    fn tostr(var self, t: types.Ty, x: str) -> str {
+        if types.is(t, "str") { return x }
+        return self.repr(t, x)
+    }
+
+    # expressions ---------------------------------------------------------------------------------------------------
+    # JavaScript code for e, and whether it makes a new value (so storing it needs no copy).
+    pub fn expr(var self, e: tast.X) -> R {
+        if self.unsup.len() > 0 { return held("") }  # the Python generator stops at the first
+        match e {
+            XLit(v, _, _) => {
+                match v {
+                    LStr(s) => return made(js_str(s))
+                    LBytes(b) => {
+                        var cs: [str] = []
+                        for i in 0..b.len() { cs.push(str(b[i])) }
+                        return made("nls_bytes_make([" + strings.join(cs, ", ") + "])")
+                    }
+                    LBool(b) => {
+                        if b { return made("true") }
+                        return made("false")
+                    }
+                    LInt(d) => {
+                        let x = int(d)
+                        if x > 9007199254740991 || x < -9007199254740991 { return made(d + "n") }
+                        return made(str(x))
+                    }
+                    LFloat(f) => {
+                        if f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308 { return made("NaN") }
+                        return made(str(f))
+                    }
+                }
+            }
+            XName(id, _, _) => return held("u_" + id)
+            XComp(id, kind, _, _) => {  # a name a component owns (web programs)
+                if kind == "state" { return held("$s.u_" + id) }
+                if kind == "let" { return made("u_" + id + "()") }
+                return held("u_" + id)
+            }
+            XUnary(op, a, t, line) => {
+                let x = self.expr(a[0]).code
+                if op == "!" { return made("(!" + x + ")") }
+                if op == "~" { return made("nls_bnot(" + x + ")") }
+                if types.is(t, "int") { return made("nls_neg(" + x + ", " + str(line) + ")") }
+                return made("(-" + x + ")")
+            }
+            XBinary(op, ab, t, line) => return made(self.binary(op, ab[0], ab[1], t, line))
+            XCall(name, user, ext, args, t, line) => return self.call(name, user, ext, args, t, line)
+            XMethod(m, t, line) => return self.method(m, t, line)
+            XTry(a, _, _, _) => {
+                self.uses_try = true
+                return held("nls_q(" + self.expr(a[0]).code + ")")
+            }
+            XLambda(lx, t, _) => {
+                if self.comp.len() > 0 { return made("$c.w(" + self.lambda_(lx, t) + ")") }
+                return made(self.lambda_(lx, t))
+            }
+            XFuncRef(name, _, _) => return made("f_" + cgen.cid(name))
+            XInvoke(fx, args, _, _) => {
+                let f = self.expr(fx[0]).code
+                var cs: [str] = []
+                for a in args { cs.push(self.expr(a).code) }
+                return made("(" + f + ")(" + strings.join(cs, ", ") + ")")
+            }
+            XField(o, name, t, _) => {
+                let code = self.expr(o[0]).code + ".f_" + name
+                if types.is_struct(t) && through_index(o[0]) { return made(self.copy(t, code)) }
+                return held(code)
+            }
+            XIndex(oi, t, line) => {
+                let o = self.expr(oi[0]).code
+                let i = self.expr(oi[1]).code
+                let ot = tast.ty_of(oi[0])
+                if types.is(ot, "bytes") { return made("nls_bytes_at(" + o + ", " + i + ", " + str(line) + ")") }
+                var code = "nls_at(" + o + ", " + i + ", " + str(line) + ")"
+                if types.is_map(ot) { code = "nls_map_at(" + o + ", " + i + ", " + str(line) + ")" }
+                if types.is_struct(t) { return made(self.copy(t, code)) }
+                return held(code)
+            }
+            XList(items, t, _) => {
+                let et = types.first(t)
+                var cs: [str] = []
+                for x in items { cs.push(self.move(et, self.expr(x))) }
+                return made("[" + strings.join(cs, ", ") + "]")
+            }
+            XMap(keys, vals, t, _) => {
+                let vt = types.second(t)
+                var cs: [str] = []
+                for i in 0..keys.len() {
+                    let k = self.expr(keys[i]).code
+                    cs.push("[" + k + ", " + self.move(vt, self.expr(vals[i])) + "]")
+                }
+                return made("new Map([" + strings.join(cs, ", ") + "])")
+            }
+            XEnumLit(en, variant, args, _, _) => {
+                let et = self.enums[en]
+                let k = index_of(et.variants, variant)
+                let pts = et.payloads[k]
+                var parts: [str] = ["tag: " + str(k)]
+                for j in 0..args.len() { parts.push("a" + str(j) + ": " + self.move(pts[j], self.expr(args[j]))) }
+                return made("{" + strings.join(parts, ", ") + "}")
+            }
+            XStructLit(_, fields, vals, written, t, _) => return made(self.struct_lit(fields, vals, written, t))
+        }
+    }
+
+    fn struct_lit(var self, decl: [str], vals: [tast.X], written: [str], t: types.Ty) -> str {
+        var codes: {str: str} = {}
+        for f in written {
+            let v = vals[index_of(decl, f)]
+            codes[f] = self.move(tast.ty_of(v), self.expr(v))
+        }
+        let c = cgen.tag(t).slice(1, cgen.tag(t).len())
+        var same = written.len() == decl.len()
+        if same {
+            for i in 0..decl.len() {
+                if written[i] != decl[i] { same = false }
+            }
+        }
+        var all_pure = true
+        for v in vals {
+            if !pure(v) { all_pure = false }
+        }
+        if same || all_pure {
+            var ds: [str] = []
+            for f in decl { ds.push(codes[f]) }
+            return "new S_" + c + "(" + strings.join(ds, ", ") + ")"
+        }
+        # keep the written order of evaluation
+        var ps: [str] = []
+        var by: {str: str} = {}
+        for f in written {
+            let p = self.tmp("f")
+            ps.push(p)
+            by[f] = p
+        }
+        var ds: [str] = []
+        for f in decl { ds.push(by[f]) }
+        var ws: [str] = []
+        for f in written { ws.push(codes[f]) }
+        return "((" + strings.join(ps, ", ") + ") => new S_" + c + "(" + strings.join(ds, ", ") + "))(" + strings.join(ws, ", ") + ")"
+    }
+
+    fn binary(var self, op0: str, ea: tast.X, eb: tast.X, t: types.Ty, line: int) -> str {
+        let a = self.expr(ea).code
+        let b = self.expr(eb).code
+        let at = tast.ty_of(ea)
+        let op = op0
+        if op == "&&" || op == "||" { return "(" + a + " " + op + " " + b + ")" }
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+            if types.is(t, "int") { return int_fn(op) + "(" + a + ", " + b + ", " + str(line) + ")" }
+            return "(" + a + " " + op + " " + b + ")"
+        }
+        if bit_fn(op) != "" { return bit_op(op, a, b, line) }
+        if types.is(at, "bytes") {
+            if op == "==" { return "(nls_bytes_eq(" + a + ", " + b + "))" }
+            if op == "!=" { return "(!nls_bytes_eq(" + a + ", " + b + "))" }
+            return "(nls_bytes_cmp(" + a + ", " + b + ") " + op + " 0)"
+        }
+        if op == "==" { return "(" + a + " === " + b + ")" }
+        if op == "!=" { return "(" + a + " !== " + b + ")" }
+        return "(" + a + " " + op + " " + b + ")"
+    }
+
+    fn call(var self, fname: str, user: bool, ext: bool, args: [tast.X], t: types.Ty, line: int) -> R {
+        if user {
+            var cs: [str] = []
+            for a in args { cs.push(self.expr(a).code) }
+            if ext && self.ck.js_externs.has(fname) {
+                if self.comps.len() == 0 {
+                    return self.unsupported("extern fn " + fname + " calls a JavaScript module, which only a web program " +
+                                            "(neuralese build --web) imports", line)
+                }
+                var js: [str] = []
+                for a in args {
+                    let at = tast.ty_of(a)
+                    let code = self.expr(a).code
+                    if types.is_fn(at) {
+                        let ps = types.fn_params(at)
+                        if ps.len() == 0 { js.push("nls_on(" + code + ")") } else if types.is(ps[0], "bool") {
+                            js.push("nls_arg_bool(" + code + ")")
+                        } else if types.is(ps[0], "int") {
+                            js.push("nls_arg_int(" + code + ")")
+                        } else if types.is(ps[0], "float") {
+                            js.push("nls_arg_float(" + code + ")")
+                        } else {
+                            js.push("nls_arg_str(" + code + ")")
+                        }
+                    } else {
+                        js.push(self.to_js(at, code, 0))
+                    }
+                }
+                let c = "J_" + cgen.cid(fname) + "(" + strings.join(js, ", ") + ")"
+                if types.is(t, "str") { return made("nls_utf8(String(" + c + " ?? \"\"))") }
+                if types.is(t, "int") { return made("(Math.trunc(Number(" + c + ")) || 0)") }
+                if types.is(t, "float") { return made("Number(" + c + ")") }
+                if types.is(t, "bool") { return made("!!" + c) }
+                return made(c)
+            }
+            if ext {
+                if !js_extern(fname) {
+                    let k = line / source.stride()
+                    var f = ""
+                    if k > 0 && k < self.files.len() { f = self.files[k] }
+                    if f.starts_with("std/") {
+                        let m = "std." + f.slice(4, f.len() - 4)
+                        return self.unsupported(m + " needs the operating system and has no JavaScript version (it calls " + fname + ")", line)
+                    }
+                    return self.unsupported(fname + " is a native function with no JavaScript version", line)
+                }
+                return made(fname + "(" + strings.join(cs, ", ") + ")")
+            }
+            return made("f_" + cgen.cid(fname) + "(" + strings.join(cs, ", ") + ")")
+        }
+        var ts: [types.Ty] = []
+        for a in args { ts.push(tast.ty_of(a)) }
+        var codes: [str] = []
+        for a in args { codes.push(self.expr(a).code) }
+        var c = ""
+        if codes.len() > 0 { c = codes[0] }
+        let ln = str(line)
+        if fname == "print" {
+            # every argument is evaluated before any is shown, as natively: print(b, b.pop(), b) shows b twice after
+            # the pop
+            var names = codes
+            var named = false
+            var all_pure = true
+            for a in args {
+                if !pure(a) { all_pure = false }
+            }
+            if codes.len() > 1 && !all_pure {
+                named = true
+                names = []
+                for _ in codes { names.push(self.tmp("p")) }
+            }
+            var parts: [str] = []
+            for i in 0..names.len() {
+                let x = names[i]
+                let at = ts[i]
+                if types.is(at, "int") {
+                    parts.push("String(" + x + ")")
+                } else if types.is(at, "bool") {
+                    parts.push("(" + x + " ? \"true\" : \"false\")")
+                } else {
+                    parts.push(self.tostr(at, x))
+                }
+            }
+            var shown = strings.join(parts, " + \" \" + ")
+            if parts.len() == 0 { shown = "\"\"" }
+            let write = "nls_write(" + shown + " + \"\\n\")"
+            if named {
+                return made("((" + strings.join(names, ", ") + ") => " + write + ")(" + strings.join(codes, ", ") + ")")
+            }
+            return made(write)
+        }
+        if fname == "len" {
+            if types.is_map(ts[0]) { return made(c + ".size") }
+            if types.is(ts[0], "bytes") { return made(c + ".len") }
+            return made(c + ".length")
+        }
+        if fname == "str" { return made(self.tostr(ts[0], c)) }
+        if fname == "bytes" {
+            if types.is(ts[0], "str") { return made("nls_bytes_from_str(" + c + ")") }
+            if types.is(ts[0], "bytes") { return made("nls_bytes_copy(" + c + ")") }
+            return made("nls_bytes_from_list(" + c + ", " + ln + ")")
+        }
+        if fname == "int" {
+            if types.is(ts[0], "float") { return made("nls_f2i(" + c + ", " + ln + ")") }
+            if types.is(ts[0], "bool") { return made("(" + c + " ? 1 : 0)") }
+            if types.is(ts[0], "str") { return made("nls_str_to_int(" + c + ", " + ln + ")") }
+            return made(c)
+        }
+        if fname == "float" {
+            if types.is(ts[0], "int") { return made("Number(" + c + ")") }
+            if types.is(ts[0], "str") { return made("nls_str_to_float(" + c + ", " + ln + ")") }
+            return made(c)
+        }
+        if fname == "sqrt" || fname == "exp" || fname == "log" || fname == "log1p" || fname == "sin" || fname == "cos" || fname == "tan" || fname == "floor" || fname == "ceil" {
+            return made("Math." + fname + "(" + c + ")")
+        }
+        if fname == "pow" { return made("nls_pow(" + codes[0] + ", " + codes[1] + ")") }
+        if fname == "abs" {
+            if types.is(t, "int") { return made("nls_iabs(" + c + ", " + ln + ")") }
+            return made("Math.abs(" + c + ")")
+        }
+        if fname == "min" || fname == "max" {
+            if types.is(t, "float") { return made("nls_f" + fname + "(" + codes[0] + ", " + codes[1] + ")") }
+            return made("nls_i" + fname + "(" + codes[0] + ", " + codes[1] + ")")
+        }
+        if fname == "input" { return made("nls_input()") }
+        if fname == "exit" { return made("nls_exit(" + c + ")") }
+        if fname == "ord" { return made("nls_ord(" + c + ", " + ln + ")") }
+        if fname == "chr" { return made("nls_chr(" + c + ", " + ln + ")") }
+        if fname == "panic" { return made("nls_panic(" + ln + ", " + c + ")") }
+        if fname == "spawn" || fname == "channel" || fname == "mutex" || fname == "atomic" {
+            return self.unsupported("threads (" + fname + ") have no JavaScript version yet", line)
+        }
+        if fname == "task" { return self.unsupported("tasks have no JavaScript version yet (decision 0009, stage 4)", line) }
+        panic("no JavaScript for the built-in " + fname)
+        return held("")
+    }
+
+    # methods -------------------------------------------------------------------------------------------------------
+    # A reference to the object or slot an assignment or `var self` call changes.
+    pub fn place(var self, t: tast.X) -> str {
+        match t {
+            XName(id, _, _) => return "u_" + id
+            XComp(id, kind, _, _) => {
+                if kind == "state" { return "$s.u_" + id }
+                return "u_" + id
+            }
+            XField(o, name, _, _) => return self.place(o[0]) + ".f_" + name
+            XIndex(oi, _, line) => {
+                let o = self.expr(oi[0]).code
+                let i = self.expr(oi[1]).code
+                if types.is_map(tast.ty_of(oi[0])) { return "nls_map_at(" + o + ", " + i + ", " + str(line) + ")" }
+                return "nls_at(" + o + ", " + i + ", " + str(line) + ")"
+            }
+            _ => {
+                panic("no place for this expression")
+                return ""
+            }
+        }
+    }
+
+    # A statement that puts value in place t (a name, field or list or map index).
+    pub fn store(var self, t: tast.X, value: str) -> str {
+        match t {
+            XIndex(oi, _, line) => {
+                let o = self.expr(oi[0]).code
+                let i = self.expr(oi[1]).code
+                if types.is_map(tast.ty_of(oi[0])) { return o + ".set(" + i + ", " + value + ");" }
+                return "nls_set(" + o + ", " + i + ", " + value + ", " + str(line) + ");"
+            }
+            XName(id, ty, _) => {
+                if id == "self" && self.cur.self_mode == "var" && types.is_struct(ty) {
+                    let v = self.tmp("v")
+                    var fields = ""
+                    for f in self.structs[types.name_of(ty)].fields { fields = fields + " u_self.f_" + f + " = " + v + ".f_" + f + ";" }
+                    return "{ const " + v + " = " + value + ";" + fields + " }"
+                }
+            }
+            _ => {}
+        }
+        return self.place(t) + " = " + value + ";"
+    }
+
+    fn user_method(var self, m: tast.MethodX, t: types.Ty) -> R {
+        let f = m.func[0]
+        let name = self.fname(f.owner, f.name)
+        if m.is_static {
+            var cs: [str] = []
+            for a in m.args { cs.push(self.expr(a).code) }
+            return made(name + "(" + strings.join(cs, ", ") + ")")
+        }
+        if f.self_mode == "let" {
+            var cs: [str] = [self.expr(m.obj[0]).code]
+            for a in m.args { cs.push(self.expr(a).code) }
+            return made(name + "(" + strings.join(cs, ", ") + ")")
+        }
+        # var self: a struct is changed in place; an enum's method returns the new value with its result
+        var args: [str] = []
+        for a in m.args { args.push(self.move(tast.ty_of(a), self.expr(a))) }
+        let obj = m.obj[0]
+        if types.is_struct(tast.ty_of(obj)) {
+            var cs: [str] = [self.place(obj)]
+            for a in args { cs.push(a) }
+            return made(name + "(" + strings.join(cs, ", ") + ")")
+        }
+        let getter = self.place(obj)
+        let r = self.tmp("r")
+        let void = types.is(t, "void")
+        var sv = r
+        if !void { sv = r + "[1]" }
+        var setter = self.store(obj, sv)
+        if setter.ends_with(";") { setter = setter.slice(0, setter.len() - 1) }
+        var cs: [str] = [getter]
+        for a in args { cs.push(a) }
+        let callc = name + "(" + strings.join(cs, ", ") + ")"
+        if void { return made("((" + r + ") => { " + setter + "; })(" + callc + ")") }
+        return made("((" + r + ") => { " + setter + "; return " + r + "[0]; })(" + callc + ")")
+    }
+
+    fn option_method(var self, m: tast.MethodX, line: int) -> R {
+        let t = tast.ty_of(m.obj[0])
+        let o = self.expr(m.obj[0]).code
+        let targs = self.inst[types.name_of(t)].args
+        let n = m.name
+        if n == "is_some" || n == "is_ok" { return made("(" + o + ".tag === 0)") }
+        if n == "is_none" || n == "is_err" { return made("(" + o + ".tag === 1)") }
+        if n == "unwrap_or" {
+            let d = self.expr(m.args[0]).code
+            return held("nls_or(" + o + ", " + d + ")")
+        }
+        var want = 0
+        if n == "unwrap_err" { want = 1 }
+        var msg = "null"
+        if n == "expect" { msg = self.expr(m.args[0]).code }
+        if targs.len() == 1 { return held("nls_unwrap(" + o + ", " + str(line) + ", " + msg + ")") }
+        let other = targs[1 - want]
+        let shown = "(v) => " + self.repr(other, "v")
+        var side = "Err"
+        if want == 1 { side = "Ok" }
+        let label = js_str(n + " on " + side + "(")
+        return held("nls_unwrap_res(" + o + ", " + str(want) + ", " + str(line) + ", " + msg + ", " + label + ", " + shown + ")")
+    }
+
+    fn method(var self, m: tast.MethodX, t: types.Ty, line: int) -> R {
+        if m.builtin != "" { return self.option_method(m, line) }
+        if m.func.len() > 0 { return self.user_method(m, t) }
+        if m.bytes_static { return self.bytes_method(m, "", true, line) }
+        let o = self.expr(m.obj[0]).code
+        let ot = tast.ty_of(m.obj[0])
+        let n = m.name
+        if types.is(ot, "bytes") && n != "eq" && n != "cmp" { return self.bytes_method(m, o, false, line) }
+        if types.is_map(ot) {
+            let vt = types.second(ot)
+            if n == "has" { return made(o + ".has(" + self.expr(m.args[0]).code + ")") }
+            if n == "remove" { return made(o + ".delete(" + self.expr(m.args[0]).code + ")") }
+            if n == "get" {
+                let k = self.expr(m.args[0]).code
+                let d = self.expr(m.args[1]).code
+                return held("nls_map_get(" + o + ", " + k + ", " + d + ")")
+            }
+            if n == "keys" { return made("Array.from(" + o + ".keys())") }
+            if n == "values" {
+                if types.is_struct(vt) { return made("Array.from(" + o + ".values(), cp_" + cgen.tag(vt) + ")") }
+                return made("Array.from(" + o + ".values())")
+            }
+            if n == "len" { return made(o + ".size") }
+            if n == "clear" { return made(o + ".clear()") }
+        }
+        if types.is_list(ot) {
+            if n == "push" { return made(o + ".push(" + self.move(types.first(ot), self.expr(m.args[0])) + ")") }
+            if n == "pop" { return made("nls_pop(" + o + ", " + str(line) + ")") }
+            if n == "len" { return made(o + ".length") }
+            if n == "clear" { return made("(" + o + ".length = 0)") }
+        }
+        var args: [str] = []
+        for a in m.args { args.push(self.expr(a).code) }
+        let ln = str(line)
+        if (n == "eq" || n == "cmp") && (types.is(ot, "int") || types.is(ot, "float") || types.is(ot, "bool") || types.is(ot, "str") || types.is(ot, "bytes")) {
+            if types.is(ot, "bytes") { return made("nls_bytes_" + n + "(" + o + ", " + args[0] + ")") }
+            if n == "eq" { return made("(" + o + " === " + args[0] + ")") }
+            return made("nls_cmp(" + o + ", " + args[0] + ")")
+        }
+        if n == "len" { return made(o + ".length") }
+        if n == "contains" { return made(o + ".includes(" + args[0] + ")") }
+        if n == "starts_with" { return made(o + ".startsWith(" + args[0] + ")") }
+        if n == "ends_with" { return made(o + ".endsWith(" + args[0] + ")") }
+        if n == "split" { return made("nls_split(" + o + ", " + args[0] + ", " + ln + ")") }
+        if n == "trim" { return made("nls_trim(" + o + ")") }
+        if n == "upper" { return made("nls_case(" + o + ", true)") }
+        if n == "lower" { return made("nls_case(" + o + ", false)") }
+        if n == "replace" { return made("nls_replace(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "find" { return made("nls_find(" + o + ", " + args[0] + ")") }
+        if n == "slice" { return made("nls_slice(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "chars" { return made("nls_chars(" + o + ")") }
+        if n == "bytes" { return made("nls_str_bytes(" + o + ")") }
+        panic("no JavaScript for the method " + n)
+        return held("")
+    }
+
+    fn bytes_method(var self, m: tast.MethodX, o: str, static: bool, line: int) -> R {
+        var args: [str] = []
+        for a in m.args { args.push(self.expr(a).code) }
+        let n = m.name
+        let ln = str(line)
+        if static {
+            if n == "from_hex" { return made("nls_bytes_from_hex(" + args[0] + ")") }
+            return made("nls_bytes_" + n + "(" + args[0] + ", " + ln + ")")
+        }
+        if n == "len" { return made(o + ".len") }
+        if n == "push" || n == "fill" || n == "resize" || n == "remove_front" {
+            return made("nls_bytes_" + n + "(" + o + ", " + args[0] + ", " + ln + ")")
+        }
+        if n == "pop" { return made("nls_bytes_pop(" + o + ", " + ln + ")") }
+        if n == "clear" { return made("(" + o + ".len = 0)") }
+        if n == "extend" || n == "extend_str" { return made("nls_bytes_" + n + "(" + o + ", " + args[0] + ")") }
+        if n == "copy_from" {
+            return made("nls_bytes_copy_from(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")")
+        }
+        if n == "slice" { return made("nls_bytes_slice(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "copy" { return made("nls_bytes_copy(" + o + ")") }
+        if n == "find" || n == "find_byte" { return made("nls_bytes_" + n + "(" + o + ", " + args[0] + ")") }
+        if n == "starts_with" { return made("nls_bytes_starts(" + o + ", " + args[0] + ")") }
+        if n == "ends_with" { return made("nls_bytes_ends(" + o + ", " + args[0] + ")") }
+        if n == "ct_eq" || n == "hex" || n == "to_list" || n == "to_str" {
+            var rest = ""
+            for a in args { rest = rest + ", " + a }
+            return made("nls_bytes_" + n + "(" + o + rest + ")")
+        }
+        var be = "0"
+        if n.ends_with("be") { be = "1" }
+        if n == "uint_be" || n == "uint_le" {
+            return made("nls_bytes_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + be + ", " + ln + ")")
+        }
+        if n == "put_uint_be" || n == "put_uint_le" {
+            return made("nls_bytes_put_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + args[2] + ", " + be + ", " + ln + ")")
+        }
+        if n == "push_uint_be" || n == "push_uint_le" {
+            return made("nls_bytes_push_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + be + ", " + ln + ")")
+        }
+        panic("no JavaScript for the bytes method " + n)
+        return held("")
+    }
+
+    # closures ------------------------------------------------------------------------------------------------------
+    fn lambda_(var self, lx: tast.LambdaX, t: types.Ty) -> str {
+        var params: [str] = []
+        for p in lx.params { params.push("u_" + p) }
+        let f = Fn { self_mode: "", self_type: [], ret: types.fn_ret(t)[0] }
+        let body = self.function_body(f, lx.params, lx.body)
+        let fn_code = "function (" + strings.join(params, ", ") + ") {\n" + strings.join(body, "\n") + "\n" + pad(self.ind) + "}"
+        if lx.captures.len() == 0 { return fn_code }
+        # captured values are copied when the closure is made, as natively
+        var names: [str] = []
+        var vals: [str] = []
+        for c in lx.captures {
+            names.push("u_" + c.name)
+            vals.push(self.copy(c.ty, "u_" + c.name))
+        }
+        return "((" + strings.join(names, ", ") + ") => " + fn_code + ")(" + strings.join(vals, ", ") + ")"
+    }
+
+    # statements ----------------------------------------------------------------------------------------------------
+    pub fn block(var self, body: [tast.S], pre_names: [str], pre_owned: [bool]) {
+        var sc: {str: bool} = {}
+        for i in 0..pre_names.len() { sc[pre_names[i]] = pre_owned[i] }
+        self.owned_names.push(sc)
+        for s in body { self.stmt(s) }
+        self.owned_names.pop()
+    }
+
+    fn nested(var self, body: [tast.S], pre_names: [str], pre_owned: [bool]) {
+        self.ind += 1
+        self.block(body, pre_names, pre_owned)
+        self.ind -= 1
+    }
+
+    pub fn stmt(var self, s: tast.S) {
+        if self.unsup.len() > 0 { return }
+        match s {
+            SLet(name, _, t, value, _) => {
+                let v = self.move(t, self.expr(value))
+                self.w("let u_" + name + " = " + v + ";")
+                self.declare(name, true)
+            }
+            SAssign(target, op, value, line) => self.assign(target, op, value, line)
+            SExpr(x, _) => {
+                let c = self.expr(x).code
+                if c != "" { self.w(c + ";") }
+            }
+            SIf(cond, then, other, _) => {
+                let c = self.expr(cond).code
+                self.w("if (" + c + ") {")
+                self.nested(then, [], [])
+                if other.len() > 0 {
+                    self.w("} else {")
+                    self.nested(other, [], [])
+                }
+                self.w("}")
+            }
+            SWhile(cond, body, _) => {
+                let c = self.expr(cond).code
+                self.w("while (" + c + ") {")
+                self.nested(body, [], [])
+                self.w("}")
+            }
+            SForRange(v, lo, hi, body, _) => {
+                let l = self.expr(lo).code
+                let h0 = self.expr(hi).code
+                let h = self.tmp("hi")
+                self.w("for (let u_" + v + " = " + l + ", " + h + " = " + h0 + "; u_" + v + " < " + h + "; u_" + v + "++) {")
+                self.nested(body, [v], [true])
+                self.w("}")
+            }
+            SForEach(v, seqx, body, _) => {
+                let seq = self.expr(seqx).code
+                let it = self.tmp("it")
+                let k = self.tmp("k")
+                let st = tast.ty_of(seqx)
+                if types.is(st, "bytes") {
+                    self.w("for (let " + it + " = " + seq + ", " + k + " = 0; " + k + " < " + it + ".len; " + k + "++) {")
+                    self.ind += 1
+                    self.w("let u_" + v + " = " + it + ".data[" + k + "];")
+                } else if types.is_map(st) {
+                    self.w("for (let u_" + v + " of Array.from(" + seq + ".keys())) {")
+                    self.ind += 1
+                } else {
+                    self.w("for (let " + it + " = " + seq + ", " + k + " = 0; " + k + " < " + it + ".length; " + k + "++) {")
+                    self.ind += 1
+                    self.w("let u_" + v + " = " + self.copy(types.first(st), it + "[" + k + "]") + ";")
+                }
+                self.block(body, [v], [true])
+                self.ind -= 1
+                self.w("}")
+            }
+            SMatch(subject, arms, _) => self.match_(subject, arms)
+            SReturn(value, _) => {
+                let r = self.ret(value)
+                self.w(r)
+            }
+            SBreak(_) => self.w("break;")
+            SContinue(_) => self.w("continue;")
+        }
+    }
+
+    fn ret(var self, value: [tast.X]) -> str {
+        var enum_var = false
+        if self.cur.self_mode == "var" && self.cur.self_type.len() > 0 { enum_var = types.is_enum(self.cur.self_type[0]) }
+        if value.len() == 0 {
+            if enum_var { return "return u_self;" }
+            return "return;"
+        }
+        var res = self.expr(value[0])
+        match value[0] {
+            XName(id, _, _) => {
+                if self.is_owned_name(id) { res = made(res.code) }  # the variable ends here: its object goes as it is
+            }
+            XComp(id, _, _, _) => {
+                if self.is_owned_name(id) { res = made(res.code) }
+            }
+            _ => {}
+        }
+        let v = self.move(self.cur.ret, res)
+        if enum_var { return "return [" + v + ", u_self];" }
+        return "return " + v + ";"
+    }
+
+    fn match_(var self, subject: tast.X, arms: [tast.TArm]) {
+        let st = tast.ty_of(subject)
+        let sv = self.tmp("m")
+        self.w("{ const " + sv + " = " + self.expr(subject).code + ";")
+        self.ind += 1
+        var first = true
+        for arm in arms {
+            var cond = ""
+            var wild = false
+            var binds: [str] = []
+            match arm.pat {
+                TPWild(_) => { wild = true }
+                TPVariant(name, bs, _) => {
+                    cond = sv + ".tag === " + str(self.variant_index(types.name_of(st), name))
+                    binds = bs
+                }
+                TPLit(x, _) => { cond = sv + " === " + self.expr(x).code }
+            }
+            if wild {
+                if first { self.w("{") } else { self.w("} else {") }
+            } else {
+                if first { self.w("if (" + cond + ") {") } else { self.w("} else if (" + cond + ") {") }
+            }
+            first = false
+            self.ind += 1
+            var pre_names: [str] = []
+            var pre_owned: [bool] = []
+            for j in 0..binds.len() {
+                let b = binds[j]
+                if b != "_" {
+                    self.w("let u_" + b + " = " + sv + ".a" + str(j) + ";")  # an enum is never changed, so its payload is shared
+                    pre_names.push(b)
+                    pre_owned.push(false)
+                }
+            }
+            self.block(arm.body, pre_names, pre_owned)
+            self.ind -= 1
+        }
+        if !first { self.w("}") }
+        self.ind -= 1
+        self.w("}")
+    }
+
+    fn assign(var self, t: tast.X, op: str, value: tast.X, line: int) {
+        let tt = tast.ty_of(t)
+        let ln = str(line)
+        if op == "=" {
+            let v = self.move(tt, self.expr(value))
+            var is_index = false
+            var is_name = false
+            match t {
+                XIndex(oi, _, _) => {
+                    is_index = true
+                    if types.is(tast.ty_of(oi[0]), "bytes") {
+                        let o = self.expr(oi[0]).code
+                        let i = self.expr(oi[1]).code
+                        let vv = self.tmp("v")
+                        self.w("{ const " + vv + " = " + v + "; nls_bytes_set(" + o + ", " + i + ", " + vv + ", " + ln + "); }")
+                        return
+                    }
+                }
+                XName(_, _, _) => { is_name = true }
+                XComp(_, _, _, _) => { is_name = true }
+                _ => {}
+            }
+            if !pure(value) && !is_name {
+                let vv = self.tmp("v")  # the right side first: it may change the list or map the target lives in
+                let st = self.store(t, vv)
+                self.w("{ const " + vv + " = " + v + "; " + st + " }")
+            } else {
+                let st = self.store(t, v)
+                self.w(st)
+            }
+            return
+        }
+        # x op= y: y first, then the target, read and written once
+        let bop = op.slice(0, op.len() - 1)
+        let b = self.expr(value).code
+        let bv = self.tmp("b")
+        match t {
+            XIndex(oi, _, _) => {
+                let o = self.expr(oi[0]).code
+                let i = self.expr(oi[1]).code
+                let ov = self.tmp("o")
+                let iv = self.tmp("i")
+                let ot = tast.ty_of(oi[0])
+                let head = "{ const " + bv + " = " + b + ", " + ov + " = " + o + ", " + iv + " = " + i + "; "
+                if types.is(ot, "bytes") {
+                    let cur = "nls_bytes_at(" + ov + ", " + iv + ", " + ln + ")"
+                    let nv = self.combine(bop, types.prim("int"), cur, bv, line)
+                    self.w(head + "nls_bytes_set(" + ov + ", " + iv + ", " + nv + ", " + ln + "); }")
+                } else if types.is_map(ot) {
+                    let cur = "nls_map_at(" + ov + ", " + iv + ", " + ln + ")"
+                    let nv = self.combine(bop, tt, cur, bv, line)
+                    self.w(head + ov + ".set(" + iv + ", " + nv + "); }")
+                } else {
+                    let cur = "nls_at(" + ov + ", " + iv + ", " + ln + ")"
+                    let nv = self.combine(bop, tt, cur, bv, line)
+                    self.w(head + ov + "[" + iv + "] = " + nv + "; }")
+                }
+                return
+            }
+            XField(o, name, _, _) => {
+                let ov = self.tmp("o")
+                let p = self.place(o[0])
+                let fld = ov + ".f_" + name
+                self.w("{ const " + bv + " = " + b + ", " + ov + " = " + p + "; " + fld + " = " + self.combine(bop, tt, fld, bv, line) + "; }")
+                return
+            }
+            _ => {}
+        }
+        let p = self.place(t)
+        self.w("{ const " + bv + " = " + b + "; " + p + " = " + self.combine(bop, tt, p, bv, line) + "; }")
+    }
+
+    fn combine(self, op: str, t: types.Ty, a: str, b: str, line: int) -> str {
+        if bit_fn(op) != "" { return bit_op(op, a, b, line) }
+        if types.is(t, "int") { return int_fn(op) + "(" + a + ", " + b + ", " + str(line) + ")" }
+        return "(" + a + " " + op + " " + b + ")"
+    }
+
+    # functions and the whole program -------------------------------------------------------------------------------
+    pub fn function_body(var self, f: Fn, params: [str], body: [tast.S]) -> [str] {
+        let saved_fn = self.cur
+        let saved_lines = self.lines
+        let saved_ind = self.ind
+        let saved_try = self.uses_try
+        let saved_owned = self.owned_names
+        self.cur = f
+        self.lines = []
+        self.uses_try = false
+        self.owned_names = []
+        self.ind = saved_ind + 1
+        var owned: [bool] = []
+        for _ in params { owned.push(false) }
+        self.block(body, params, owned)
+        var lines = self.lines
+        var enum_var = false
+        if f.self_mode == "var" && f.self_type.len() > 0 { enum_var = types.is_enum(f.self_type[0]) }
+        if enum_var { lines.push(pad(self.ind) + "return u_self;") }
+        if self.uses_try {
+            let p = pad(self.ind)
+            var r = "return e.v;"
+            if enum_var { r = "return [e.v, u_self];" }
+            var wrapped: [str] = [p + "try {"]
+            for x in lines { wrapped.push("  " + x) }
+            wrapped.push(p + "} catch (e) { if (e instanceof NlsRet) " + r + " throw e; }")
+            lines = wrapped
+        }
+        self.cur = saved_fn
+        self.lines = saved_lines
+        self.ind = saved_ind
+        self.uses_try = saved_try
+        self.owned_names = saved_owned
+        return lines
+    }
+
+    pub fn func(var self, f: tast.TFunc) -> str {
+        var params: [str] = []
+        if f.self_mode != "" { params.push("u_self") }
+        for p in f.params { params.push("u_" + p) }
+        self.ind = 0
+        let body = self.function_body(Fn { self_mode: f.self_mode, self_type: f.self_type, ret: f.ret_type }, f.params,
+                                      f.body)
+        return "function " + self.fname(f.owner, f.name) + "(" + strings.join(params, ", ") + ") {\n" + strings.join(body, "\n") + "\n}"
+    }
+
+    # The runtime, the file names panics report, and a class and a copy function for each struct.
+    pub fn prelude(self) -> [str] {
+        var out: [str] = []
+        match fs.read(self.runtime + "/nls_core.js") {
+            Ok(text) => out.push(text)
+            Err(e) => panic("cannot read the JavaScript runtime: " + e)
+        }
+        var names: [str] = []
+        for f in self.files { names.push(json_str(f)) }
+        out.push("const nls_files = [" + strings.join(names, ", ") + "];")
+        for st in self.ck.structs {
+            let c = cgen.cid(st.name)
+            var ps: [str] = []
+            var sets: [str] = []
+            var copies: [str] = []
+            for k in 0..st.fields.len() {
+                ps.push("f_" + st.fields[k])
+                sets.push("this.f_" + st.fields[k] + " = f_" + st.fields[k] + ";")
+                copies.push(self.copy(st.types[k], "x.f_" + st.fields[k]))
+            }
+            out.push("class S_" + c + " { constructor(" + strings.join(ps, ", ") + ") { " + strings.join(sets, " ") + " } }")
+            out.push("function cp_S" + c + "(x) { return new S_" + c + "(" + strings.join(copies, ", ") + "); }")
+        }
+        return out
+    }
+
+    fn program(var self) -> str {
+        var out: [str] = ["\"use strict\";"]
+        for x in self.prelude() { out.push(x) }
+        var bodies: [str] = []
+        for f in self.ck.funcs { bodies.push(self.func(f)) }
+        for x in self.repr_bodies { out.push(x) }
+        for x in bodies { out.push(x) }
+        out.push("const nls_code = f_main();")
+        out.push("nls_exit(typeof nls_code === \"number\" ? nls_code : 0);")
+        return strings.join(out, "\n") + "\n"
+    }
+}
+
+# The JavaScript program for a checked program. files are the source file names the runtime shows in errors.
+pub fn generate(ck: tast.Checked, files: [str], runtime: str) -> JsOut {
+    if ck.uses_tensors {
+        return JsOut { text: "", unsupported: true, msg: "tensors have no JavaScript version yet", line: ck.tensor_line }
+    }
+    var g = new_gen(ck, files, runtime)
+    let text = g.program()
+    if g.unsup.len() > 0 { return g.unsup[0] }
+    return JsOut { text: text, unsupported: false, msg: "", line: 0 }
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The web program (codegen_web.py): everything that is not a component is written as above, and each component
+# becomes a React function component. Its state lives in one object per mounted component ($s), every function,
+# handler and closure made inside it is wrapped ($c.w) so that the component renders again when it returns, a let is
+# a function worked out each time it is read, and on mount, on unmount and on change(name) are effects.
+
+# attribute names as React wants them; others keep their HTML name, and a-b becomes aB outside data- and aria-
+fn react_attr_name(name: str) -> str {
+    let pairs = ["class", "className", "for", "htmlFor", "tabindex", "tabIndex", "readonly", "readOnly", "maxlength",
+                 "maxLength", "minlength", "minLength", "colspan", "colSpan", "rowspan", "rowSpan", "autocomplete",
+                 "autoComplete", "autofocus", "autoFocus", "contenteditable", "contentEditable", "crossorigin",
+                 "crossOrigin", "enterkeyhint", "enterKeyHint", "inputmode", "inputMode", "srcset", "srcSet",
+                 "datetime", "dateTime", "novalidate", "noValidate", "spellcheck", "spellCheck", "accesskey",
+                 "accessKey", "viewbox", "viewBox", "formaction", "formAction", "allowfullscreen", "allowFullScreen",
+                 "referrerpolicy", "referrerPolicy", "playsinline", "playsInline", "usemap", "useMap", "enctype",
+                 "encType", "hreflang", "hrefLang", "fetchpriority", "fetchPriority", "popovertarget", "popoverTarget"]
+    var i = 0
+    while i < pairs.len() {
+        if pairs[i] == name { return pairs[i + 1] }
+        i += 2
+    }
+    return ""
+}
+
+fn cap(s: str) -> str {
+    if s.len() == 0 { return s }
+    return s.slice(0, 1).upper() + s.slice(1, s.len())
+}
+
+pub fn react_attr(name: str) -> str {
+    let known = react_attr_name(name)
+    if known != "" { return known }
+    if name.starts_with("data-") || name.starts_with("aria-") || !name.contains("-") { return name }
+    let parts = name.split("-")
+    var out = parts[0]
+    for i in 1..parts.len() { out = out + cap(parts[i]) }
+    return out
+}
+
+# on:name -> React's event prop; on:input is React's onChange (it fires on every change, like the DOM's input event)
+pub fn react_event(name0: str) -> str {
+    if name0 == "input" { return "onChange" }
+    if name0 == "dblclick" { return "onDoubleClick" }
+    if name0 == "contextmenu" { return "onContextMenu" }
+    var name = name0
+    for part in ["enter", "leave", "down", "up", "move", "start", "end", "over", "menu", "click"] {
+        if name.ends_with(part) && name != part {
+            name = name.slice(0, name.len() - part.len()) + cap(part)
+            break
+        }
+    }
+    return "on" + cap(name)
+}
+
+pub fn comp_id(name: str) -> str { return "C_" + cgen.cid(name) }
+
+# The React name of an extern component's prop: class is className, aria-* and data-* stay, and snake_case becomes
+# camelCase (as_child is asChild).
+fn extern_prop(name: str) -> str {
+    if name == "class" { return "className" }
+    if name.starts_with("aria-") || name.starts_with("data-") { return name }
+    let parts = name.split("_")
+    var out = parts[0]
+    for i in 1..parts.len() {
+        let w = parts[i]
+        if w != "" { out = out + w.slice(0, 1).upper() + w.slice(1, w.len()) }
+    }
+    return out
+}
+
+# A string literal from the source (real text, not UTF-8 bytes), for the page.
+pub fn js_str_text(s: str) -> str {
+    var out: [str] = ["\""]
+    for ch in s.chars() {
+        let o = ord(ch)
+        if ch == "\\" {
+            out.push("\\\\")
+        } else if ch == "\"" {
+            out.push("\\\"")
+        } else if o >= 32 && o < 127 {
+            out.push(ch)
+        } else if o < 65536 {
+            out.push("\\u" + hex4(o))
+        } else {
+            let v = o - 65536
+            out.push("\\u" + hex4(55296 + v / 1024) + "\\u" + hex4(56320 + v % 1024))
+        }
+    }
+    out.push("\"")
+    return strings.join(out, "")
+}
+
+fn alnum(ch: str) -> bool {
+    let o = ord(ch)
+    return (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o >= 128
+}
+
+# A property name as written in an object literal: bare when it is an identifier, else quoted.
+pub fn js_key(k: str) -> str {
+    if k.len() == 0 { return js_str(k) }
+    for ch in k.chars() {
+        if ch != "_" && !alnum(ch) { return js_str(k) }
+    }
+    let o = ord(k.slice(0, 1))
+    if o >= 48 && o <= 57 { return js_str(k) }
+    return k
+}
+
+fn group(parts: [str]) -> str {
+    if parts.len() == 0 { return "null" }
+    if parts.len() == 1 { return parts[0] }
+    return "h(F, null, " + strings.join(parts, ", ") + ")"
+}
+
+fn attr_value(t: types.Ty, code: str) -> str {
+    if types.is(t, "int") { return "String(" + code + ")" }
+    return code
+}
+
+# React's handler for on:event, given the Neuralese function's type and code.
+fn event_fn(event: str, ty: types.Ty, code: str) -> str {
+    let ps = types.fn_params(ty)
+    if ps.len() == 0 {
+        if event == "submit" { return "nls_on_submit(" + code + ")" }
+        return "nls_on(" + code + ")"
+    }
+    if event == "keydown" || event == "keyup" { return "nls_on_key(" + code + ")" }
+    if types.is(ps[0], "bool") { return "nls_on_checked(" + code + ")" }
+    return "nls_on_value(" + code + ")"
+}
+
+fn void_fn() -> Fn { return Fn { self_mode: "", self_type: [], ret: types.prim("void") } }
+
+impl JsGen {
+    fn component(var self, c: tast.TComponent) -> str {
+        if c.extern_from != "" { return "" }  # imported at the top of the module (web_program)
+        self.comp = [c]
+        self.classes = class_map(self.ck, c)
+        self.cur = void_fn()
+        self.ind = 1
+        self.lines = []
+        self.w("const $c = nls_use_component();")
+        if c.states.len() > 0 { self.w("const $s = $c.s;") }
+        self.w("$c.r = true;")
+        for p in c.props {
+            if p.name == "children" {
+                self.w("const u_children = props.children === undefined ? null : props.children;")
+            } else if p.default.len() > 0 {
+                let d = self.move(p.ty, self.expr(p.default[0]))
+                let given = "props.u_" + p.name
+                self.w("const u_" + p.name + " = " + given + " === undefined ? " + d + " : " + given + ";")
+            } else {
+                self.w("const u_" + p.name + " = props.u_" + p.name + ";")
+            }
+        }
+        if c.states.len() > 0 {
+            self.w("if (!$c.init) {")
+            self.ind += 1
+            self.w("$c.init = true;")
+            for st in c.states { self.w("$s.u_" + st.name + " = " + self.move(st.ty, self.expr(st.value)) + ";") }
+            self.ind -= 1
+            self.w("}")
+        }
+        for st in c.lets {
+            match st {
+                SLet(name, _, t, value, _) => self.w("const u_" + name + " = () => " + self.move(t, self.expr(value)) + ";")
+                _ => {}
+            }
+        }
+        for f in c.funcs {
+            var params: [str] = []
+            for pn in f.params { params.push("u_" + pn) }
+            let body = self.function_body(Fn { self_mode: "", self_type: [], ret: f.ret_type }, f.params, f.body)
+            self.w("const u_" + f.name + " = $c.w(function (" + strings.join(params, ", ") + ") {")
+            for x in body { self.lines.push(x) }
+            self.w("});")
+        }
+        var mount: [tast.THandler] = []
+        var unmount: [tast.THandler] = []
+        for h in c.handlers {
+            if h.event == "mount" { mount.push(h) }
+            if h.event == "unmount" { unmount.push(h) }
+        }
+        if mount.len() > 0 || unmount.len() > 0 {
+            self.w("React.useEffect(() => {")
+            self.ind += 1
+            if mount.len() > 0 { self.w("(" + self.handler_fn(mount[0].body) + ")();") }
+            if unmount.len() > 0 { self.w("return " + self.handler_fn(unmount[0].body) + ";") }
+            self.ind -= 1
+            self.w("}, []);")
+        }
+        for h in c.handlers {
+            if h.event == "change" {
+                let target = h.target[0]
+                var ty = types.prim("void")
+                var is_prop = false
+                for p in c.props {
+                    if p.name == target {
+                        ty = p.ty
+                        is_prop = true
+                    }
+                }
+                if !is_prop {
+                    for st in c.states {
+                        if st.name == target { ty = st.ty }
+                    }
+                }
+                var r = "$s.u_" + target
+                if is_prop { r = "u_" + target }
+                let key = js_str("change:" + target)
+                self.w("React.useEffect(() => {")
+                self.ind += 1
+                self.w("const $now = " + self.repr(ty, r) + ", $was = $c.seen[" + key + "];")
+                self.w("$c.seen[" + key + "] = $now;")
+                self.w("if ($was !== undefined && $was !== $now) (" + self.handler_fn(h.body) + ")();")
+                self.ind -= 1
+                self.w("});")
+            }
+        }
+        let view = self.children(c.view)
+        self.w("const $v = " + group(view) + ";")
+        self.w("$c.r = false;")
+        self.w("return $v;")
+        let lines = self.lines
+        self.comp = []
+        return "function " + comp_id(c.name) + "(props) {\n" + strings.join(lines, "\n") + "\n}"
+    }
+
+    # A handler's body as a wrapped function of no arguments.
+    fn handler_fn(var self, body: [tast.S]) -> str {
+        let lines = self.function_body(void_fn(), [], body)
+        return "$c.w(function () {\n" + strings.join(lines, "\n") + "\n" + pad(self.ind) + "})"
+    }
+
+    fn children(var self, nodes: [tast.TMarkup]) -> [str] {
+        var out: [str] = []
+        for n in nodes { out.push(self.node(n)) }
+        return out
+    }
+
+    fn node(var self, n: tast.TMarkup) -> str {
+        match n {
+            TText(s, _) => return js_str_text(s)
+            TEmbed(x, _) => {
+                let code = self.expr(x).code
+                let t = tast.ty_of(x)
+                if types.is(t, "str") { return "nls_text(" + code + ")" }
+                if types.is(t, "View") { return code }
+                return self.repr(t, code)
+            }
+            TMIf(cond, then, other, _) => {
+                let c = self.expr(cond).code
+                let o = group(self.children(other))
+                return "(" + c + " ? " + group(self.children(then)) + " : " + o + ")"
+            }
+            TMFor(v, parts, body, _) => {
+                let kids = self.children(body)
+                var keyed = false
+                if body.len() == 1 {
+                    match body[0] {
+                        TElement(_, _, attrs, _, _) => {
+                            for a in attrs {
+                                if a.name == "key" { keyed = true }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                var inner = ""
+                if keyed {
+                    inner = kids[0]
+                } else {
+                    var shown = strings.join(kids, ", ")
+                    if kids.len() == 0 { shown = "null" }
+                    inner = "h(F, { key: $i }, " + shown + ")"
+                }
+                if parts.len() == 2 {
+                    let lo = self.expr(parts[0]).code
+                    let hi = self.expr(parts[1]).code
+                    return "nls_range_map(" + lo + ", " + hi + ", (u_" + v + ", $i) => " + inner + ")"
+                }
+                let seq = self.expr(parts[0]).code
+                let elem = types.first(tast.ty_of(parts[0]))
+                var bind = "$e"
+                if types.is_struct(elem) { bind = self.copy(elem, "$e") }
+                return seq + ".map(($e, $i) => { const u_" + v + " = " + bind + "; return " + inner + "; })"
+            }
+            TElement(tag, is_comp, attrs, kids, _) => {
+                if is_comp { return self.component_use(tag, attrs, kids) }
+                return self.element(tag, attrs, kids)
+            }
+        }
+    }
+
+    fn element(var self, tag: str, attrs: [tast.TAttr], kids: [tast.TMarkup]) -> str {
+        var props: [str] = []
+        var vars: [str] = []   # style:name={e}: CSS custom properties, set through React's style object
+        for a in attrs {
+            let name = a.name
+            let v = a.value
+            if name.starts_with("style:") {
+                let code = self.expr(v).code
+                var val = code
+                if types.is(tast.ty_of(v), "str") { val = "nls_text(" + code + ")" }
+                if types.is(tast.ty_of(v), "int") { val = "String(" + code + ")" }
+                vars.push(js_str("--" + name.slice(6, name.len())) + ": " + val)
+                continue
+            }
+            if name.starts_with("on:") {
+                let ev = name.slice(3, name.len())
+                props.push(react_event(ev) + ": " + event_fn(ev, tast.ty_of(v), self.expr(v).code))
+                continue
+            }
+            let key = react_attr(name)
+            var val = ""
+            var lit = false
+            match v {
+                XLit(lv, _, _) => {
+                    match lv {
+                        LStr(text) => {
+                            val = js_str_text(text)
+                            lit = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if !lit {
+                let code = self.expr(v).code
+                if types.is(tast.ty_of(v), "str") {
+                    val = "nls_text(" + code + ")"
+                } else {
+                    val = attr_value(tast.ty_of(v), code)
+                }
+            }
+            if name == "href" || name == "src" || name == "action" || name == "formaction" {
+                val = "nls_safe_url(" + val + ")"
+            }
+            if name == "class" && self.classes.len() > 0 {
+                if lit {
+                    match v {
+                        XLit(lv, _, _) => {
+                            match lv {
+                                LStr(text) => val = js_str_text(rename_classes(text, self.classes))
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    var pairs: [str] = []
+                    for k in self.classes { pairs.push(js_str(k) + ": " + js_str(self.classes[k])) }
+                    val = val + ".split(\" \").map((w) => ({ " + strings.join(pairs, ", ") + " })[w] || w).join(\" \")"
+                }
+            }
+            props.push(js_key(key) + ": " + val)
+        }
+        if vars.len() > 0 { props.push("style: { " + strings.join(vars, ", ") + " }") }
+        var args: [str] = [js_str(tag)]
+        if props.len() > 0 { args.push("{ " + strings.join(props, ", ") + " }") } else { args.push("null") }
+        for x in self.children(kids) { args.push(x) }
+        return "h(" + strings.join(args, ", ") + ")"
+    }
+
+    fn component_use(var self, tag: str, attrs: [tast.TAttr], kids: [tast.TMarkup]) -> str {
+        let c = self.comps[tag]
+        if c.extern_from != "" { return self.extern_use(c, attrs, kids) }
+        var props: [str] = []
+        for a in attrs {
+            let r = self.expr(a.value)
+            if a.name == "key" {
+                if types.is(tast.ty_of(a.value), "str") {
+                    props.push("key: nls_text(" + r.code + ")")
+                } else {
+                    props.push("key: " + r.code)
+                }
+            } else {
+                var pt = types.prim("void")
+                for p in c.props {
+                    if p.name == a.name { pt = p.ty }
+                }
+                props.push("u_" + a.name + ": " + self.move(pt, r))
+            }
+        }
+        var args: [str] = [comp_id(c.name)]
+        if c.extern_from.starts_with("<") { args = [js_str(c.extern_from.slice(1, c.extern_from.len()))] }
+        if props.len() > 0 { args.push("{ " + strings.join(props, ", ") + " }") } else { args.push("null") }
+        for x in self.children(kids) { args.push(x) }
+        return "h(" + strings.join(args, ", ") + ")"
+    }
+
+    # A Neuralese value as the JavaScript value a React component expects: text for a str, a number for an int,
+    # arrays for lists, plain objects for maps with str keys, and objects with camelCase keys for structs.
+    fn to_js(self, t: types.Ty, code: str, depth: int) -> str {
+        let v = "v" + str(depth)
+        if types.is(t, "str") { return "nls_text(" + code + ")" }
+        if types.is(t, "int") { return "Number(" + code + ")" }
+        if types.is_list(t) {
+            let e = types.first(t)
+            if types.is(e, "float") || types.is(e, "bool") { return code }
+            return code + ".map((" + v + ") => " + self.to_js(e, v, depth + 1) + ")"
+        }
+        if types.is_map(t) {
+            let k = "k" + str(depth)
+            return ("Object.fromEntries([..." + code + "].map(([" + k + ", " + v + "]) => [nls_text(" + k + "), " +
+                    self.to_js(types.second(t), v, depth + 1) + "]))")
+        }
+        if types.is_struct(t) && self.structs.has(types.name_of(t)) {
+            let st = self.structs[types.name_of(t)]
+            var fields: [str] = []
+            for i in 0..st.fields.len() {
+                let f = st.fields[i]
+                fields.push(js_key(extern_prop(f)) + ": " + self.to_js(st.types[i], v + ".f_" + f, depth + 1))
+            }
+            return "((" + v + ") => ({ " + strings.join(fields, ", ") + " }))(" + code + ")"
+        }
+        return code
+    }
+
+    # An extern component in markup (decision 0020): its props as JavaScript values under their React names
+    # (variant, asChild for as_child), events as on elements, class renamed by the style block like an element's.
+    fn extern_use(var self, c: tast.TComponent, attrs: [tast.TAttr], kids: [tast.TMarkup]) -> str {
+        var props: [str] = []
+        for a in attrs {
+            let name = a.name
+            let t = tast.ty_of(a.value)
+            if name.starts_with("on:") {
+                let ev = name.slice(3, name.len())
+                props.push(react_event(ev) + ": " + event_fn(ev, t, self.expr(a.value).code))
+                continue
+            }
+            var val = ""
+            var lit_text = ""
+            var lit = false
+            match a.value {
+                XLit(lv, _, _) => {
+                    match lv {
+                        LStr(text) => {
+                            lit_text = text
+                            lit = true
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if name == "class" && self.classes.len() > 0 && lit { lit_text = rename_classes(lit_text, self.classes) }
+            if lit {
+                val = js_str_text(lit_text)
+            } else {
+                let code = self.expr(a.value).code
+                if types.is_fn(t) {
+                    let ps = types.fn_params(t)
+                    if ps.len() == 0 { val = "nls_on(" + code + ")" } else if types.is(ps[0], "bool") {
+                        val = "nls_arg_bool(" + code + ")"
+                    } else if types.is(ps[0], "int") {
+                        val = "nls_arg_int(" + code + ")"
+                    } else if types.is(ps[0], "float") {
+                        val = "nls_arg_float(" + code + ")"
+                    } else {
+                        val = "nls_arg_str(" + code + ")"
+                    }
+                } else {
+                    val = self.to_js(t, code, 0)
+                }
+                if name == "class" && self.classes.len() > 0 {
+                    var pairs: [str] = []
+                    for k in self.classes { pairs.push(js_str(k) + ": " + js_str(self.classes[k])) }
+                    val = val + ".split(\" \").map((w) => ({ " + strings.join(pairs, ", ") + " })[w] || w).join(\" \")"
+                }
+            }
+            if name == "href" || name == "src" { val = "nls_safe_url(" + val + ")" }
+            var key = extern_prop(name)
+            if c.extern_from.starts_with("<") && c.extern_from.contains("-") && name != "class" {
+                key = name.replace("_", "-")  # a custom element's attributes are kebab-case (camera-orbit)
+            }
+            props.push(js_key(key) + ": " + val)
+        }
+        var args: [str] = [comp_id(c.name)]
+        if c.extern_from.starts_with("<") { args = [js_str(c.extern_from.slice(1, c.extern_from.len()))] }
+        if props.len() > 0 { args.push("{ " + strings.join(props, ", ") + " }") } else { args.push("null") }
+        for x in self.children(kids) { args.push(x) }
+        return "h(" + strings.join(args, ", ") + ")"
+    }
+
+    fn web_program(var self, root: str) -> str {
+        var head = self.prelude()
+        var bodies: [str] = []
+        for f in self.ck.funcs { bodies.push(self.func(f)) }
+        var cs: [str] = []
+        for c in self.ck.components { cs.push(self.component(c)) }
+        var web = ""
+        match fs.read(self.runtime + "/nls_web.js") {
+            Ok(text) => { web = text }
+            Err(e) => panic("cannot read the web runtime: " + e)
+        }
+        var out: [str] = ["import React from \"react\";", "import { createRoot } from \"react-dom/client\";"]
+        var members: [str] = []
+        for c in self.ck.components {
+            if c.extern_from != "" && !c.extern_from.starts_with("<") {
+                let parts = c.extern_from.split("\n")
+                if parts.len() == 1 {
+                    out.push("import { " + short_name(c.name) + " as " + comp_id(c.name) + " } from " + json_str(parts[0]) + ";")
+                } else {
+                    let path = parts[1].split(".")
+                    let base = comp_id(c.name) + "_m"
+                    out.push("import { " + path[0] + " as " + base + " } from " + json_str(parts[0]) + ";")
+                    var ref = base
+                    for i in 1..path.len() { ref = ref + "." + path[i] }
+                    members.push("const " + comp_id(c.name) + " = " + ref + ";")
+                }
+            }
+        }
+        for fname in self.ck.js_externs {
+            let parts = self.ck.js_externs[fname].split("\n")
+            let path = parts[1].split(".")
+            let id = "J_" + cgen.cid(fname)
+            if path.len() == 1 {
+                out.push("import { " + path[0] + " as " + id + " } from " + json_str(parts[0]) + ";")
+            } else {
+                out.push("import { " + path[0] + " as " + id + "_m } from " + json_str(parts[0]) + ";")
+                var ref = id + "_m"
+                for i in 1..path.len() { ref = ref + "." + path[i] }
+                members.push("const " + id + " = (...a) => " + ref + "(...a);")
+            }
+        }
+        for x in members { out.push(x) }
+        for x in head { out.push(x) }
+        out.push(web)
+        for x in self.repr_bodies { out.push(x) }
+        for x in bodies { out.push(x) }
+        for x in cs { out.push(x) }
+        if self.ck.routes.len() > 0 {
+            var rows: [str] = []
+            var titles: [str] = []
+            var missing = "null"
+            for r in self.ck.routes {
+                if r.path == "*" { missing = comp_id(r.comp) } else {
+                    rows.push(json_str(r.path) + ": " + comp_id(r.comp))
+                    if r.title != "" { titles.push(json_str(r.path) + ": " + json_str(r.title)) }
+                }
+            }
+            out.push("export const routes = { " + strings.join(rows, ", ") + " };")
+            out.push("nls_mount_routes(routes, { " + strings.join(titles, ", ") + " }, " + missing + ");")
+        } else {
+            out.push("export const App = " + comp_id(root) + ";")
+            out.push("nls_mount(App);")
+        }
+        return strings.join(out, "\n") + "\n"
+    }
+}
+
+# The class names a component's style block renames (css.nls), or none without one.
+fn class_map(ck: tast.Checked, c: tast.TComponent) -> {str: str} {
+    var none: {str: str} = {}
+    if c.style_line == 0 { return none }
+    match css.program_theme(ck.themes) {
+        Ok(th) => {
+            match css.class_map(c.module, c.name, c.style, c.style_line, th) {
+                Ok(m) => return m
+                Err(_) => return none
+            }
+        }
+        Err(_) => return none
+    }
+    return none
+}
+
+fn rename_classes(text: str, m: {str: str}) -> str {
+    var out: [str] = []
+    for w in text.split(" ") {
+        if m.has(w) { out.push(m[w]) } else { out.push(w) }
+    }
+    return strings.join(out, " ")
+}
+
+# The components the page uses, root first and then in the order their markup names them.
+fn reachable(ck: tast.Checked, root: str) -> [tast.TComponent] { return reachable_all(ck, [root]) }
+
+fn reachable_all(ck: tast.Checked, roots: [str]) -> [tast.TComponent] {
+    var by: {str: tast.TComponent} = {}
+    for c in ck.components { by[c.name] = c }
+    var seen: {str: bool} = {}
+    var order: [str] = []
+    var todo: [str] = []
+    var ri = roots.len()
+    while ri > 0 {
+        ri -= 1
+        todo.push(roots[ri])
+    }
+    while todo.len() > 0 {
+        let n = todo.pop()
+        if seen.has(n) || !by.has(n) { continue }
+        seen[n] = true
+        order.push(n)
+        var found: [str] = []
+        uses(by[n].view, found)
+        var k = found.len()
+        while k > 0 {
+            k -= 1
+            todo.push(found[k])
+        }
+    }
+    var out: [tast.TComponent] = []
+    for c in ck.components {   # source order, so a later rule wins as the program reads
+        if seen.has(c.name) { out.push(c) }
+    }
+    return out
+}
+
+fn uses(ms: [tast.TMarkup], found: [str]) {
+    for m in ms {
+        match m {
+            TElement(tag, is_comp, _, kids, _) => {
+                if is_comp { found.push(tag) }
+                uses(kids, found)
+            }
+            TMIf(_, a, b, _) => {
+                uses(a, found)
+                uses(b, found)
+            }
+            TMFor(_, _, body, _) => uses(body, found)
+            _ => {}
+        }
+    }
+}
+
+# The stylesheet of the page whose root component is root, or "" when no component it uses has a style block and the
+# program has no theme block.
+pub fn web_css(ck: tast.Checked, root: str) -> Result<css.Sheet, source.Diag> {
+    var styled: [css.Styled] = []
+    for c in reachable_all(ck, page_roots(ck, root)) {
+        if c.style_line > 0 { styled.push(css.Styled { module: c.module, name: c.name, text: c.style, line: c.style_line }) }
+    }
+    if styled.len() == 0 && ck.themes.len() == 0 { return Ok(css.Sheet { css: "", notes: [] }) }
+    return css.sheet(ck.themes, styled)
+}
+
+# The web program for a program with pages (page "/path" => Component): every page's component, shown by the path
+# in the address bar, and links between them followed without reloading.
+fn web_routes(ck: tast.Checked, files: [str], runtime: str) -> JsOut {
+    var by: {str: tast.TComponent} = {}
+    for c in ck.components { by[c.name] = c }
+    var seen: {str: int} = {}
+    for r in ck.routes {
+        if seen.has(r.path) {
+            return unsupported_at("the page " + r.path + " is declared twice; the other is on line " + str(seen[r.path]), r.line)
+        }
+        seen[r.path] = r.line
+        if !by.has(r.comp) { return unsupported_at("page " + r.path + " shows " + r.comp + ", which is not a component", r.line) }
+        let c = by[r.comp]
+        if c.extern_from != "" { return unsupported_at("a page shows a Neuralese component, and " + r.comp + " is extern", r.line) }
+        for p in c.props {
+            if p.default.len() == 0 && p.name != "children" {
+                return unsupported_at(r.comp + " is a page, so each of its props needs a default", c.line)
+            }
+        }
+    }
+    for f in ck.funcs {
+        if f.name == "main" && f.owner == "" {
+            return unsupported_at("a web program starts at its pages, so it has no fn main", f.line)
+        }
+    }
+    var g = new_gen(ck, files, runtime)
+    let text = g.web_program("")
+    if g.unsup.len() > 0 { return g.unsup[0] }
+    return JsOut { text: text, unsupported: false, msg: "", line: 0 }
+}
+
+# The components a page uses: its root, or every page's component when the program declares pages.
+fn page_roots(ck: tast.Checked, root: str) -> [str] {
+    if ck.routes.len() == 0 { return [root] }
+    var out: [str] = []
+    for r in ck.routes { out.push(r.comp) }
+    return out
+}
+
+fn unsupported_at(msg: str, line: int) -> JsOut { return JsOut { text: "", unsupported: true, msg: msg, line: line } }
+
+# The web program for a checked program with components: one JavaScript module that imports React, with the
+# component named root as the page.
+pub fn web(ck: tast.Checked, files: [str], runtime: str, root: str) -> JsOut {
+    if ck.routes.len() > 0 { return web_routes(ck, files, runtime) }
+    var found: [tast.TComponent] = []
+    for c in ck.components {
+        if c.name == root { found.push(c) }
+    }
+    if found.len() == 0 {
+        var line = 0
+        if ck.components.len() > 0 { line = ck.components[0].line }
+        return unsupported_at("a web program needs a component named " + root + ": it is the page", line)
+    }
+    for p in found[0].props {
+        if p.default.len() == 0 && p.name != "children" {
+            return unsupported_at(root + " is the page, so each of its props needs a default", found[0].line)
+        }
+    }
+    for f in ck.funcs {
+        if f.name == "main" && f.owner == "" {
+            return unsupported_at("a web program starts at its " + root + " component, so it has no fn main", f.line)
+        }
+    }
+    var g = new_gen(ck, files, runtime)
+    let text = g.web_program(root)
+    if g.unsup.len() > 0 { return g.unsup[0] }
+    return JsOut { text: text, unsupported: false, msg: "", line: 0 }
+}

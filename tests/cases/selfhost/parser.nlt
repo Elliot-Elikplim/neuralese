@@ -1,0 +1,757 @@
+# Moved from tests/selfhost/test_parser.py. Each expected output is the Python compiler's (tests/selfhost/dump.py).
+=== test_tree_matches[import std.strings\nimport a.b.c as d\nimport x; import y\n]
+--- src nlsc=tree
+import std.strings
+import a.b.c as d
+import x; import y
+--- out
+(Program 1 [] [] [] [] [<"std.strings" "strings" 1> <"a.b.c" "d" 2> <"x" "x" 3> <"y" "y" 3>] [] [] [])
+=== test_tree_matches[pub struct P<T: Ord + m.Eq, U> { x: int, y: [T]\n z: {str: [U]}, }\n]
+--- src nlsc=tree
+pub struct P<T: Ord + m.Eq, U> { x: int, y: [T]
+ z: {str: [U]}, }
+--- out
+(Program 1 [(Struct 1 "P" [<"x" (TName 1 "int" []) 1> <"y" (TList 1 (TName 1 "T" [])) 1> <"z" (TMap 2 (TName 2 "str" []) (TList 2 (TName 2 "U" []))) 2>] ["T" "U"] true {"T" ["Ord" "m.Eq"]} [] {})] [] [] [] [] [] [] [])
+=== test_tree_matches[struct S<T: A, U: B, T: C> { v: T }\n]
+--- src nlsc=tree
+struct S<T: A, U: B, T: C> { v: T }
+--- out
+(Program 1 [(Struct 1 "S" [<"v" (TName 1 "T" []) 1>] ["T" "U" "T"] false {"T" ["C"] "U" ["B"]} [] {})] [] [] [] [] [] [] [])
+=== test_tree_matches[enum E<T> { A, B(int, [T]), C(fn(int) -> str)\n D(fn()) }\npub enum F { X }\n]
+--- src nlsc=tree
+enum E<T> { A, B(int, [T]), C(fn(int) -> str)
+ D(fn()) }
+pub enum F { X }
+--- out
+(Program 1 [] [] [(Enum 1 "E" [<"A" [] 1> <"B" [(TName 1 "int" []) (TList 1 (TName 1 "T" []))] 1> <"C" [(TFn 1 [(TName 1 "int" [])] (TName 1 "str" []))] 1> <"D" [(TFn 2 [] nil)] 2>] ["T"] false {} [] {}) (Enum 3 "F" [<"X" [] 3>] [] true {} [] {})] [] [] [] [] [])
+=== test_tree_matches[trait Show { fn show(self) -> str }\npub trait Ord: Eq + m.Show {\n fn cmp(self, o: Self) -> int\n fn lt(self, o: Self) -> bool { return self.cmp(o) < 0 }\n}\n]
+--- src nlsc=tree
+trait Show { fn show(self) -> str }
+pub trait Ord: Eq + m.Show {
+ fn cmp(self, o: Self) -> int
+ fn lt(self, o: Self) -> bool { return self.cmp(o) < 0 }
+}
+--- out
+(Program 1 [] [] [] [] [] [(Trait 1 "Show" [(Func 1 "show" [] (TName 1 "str" []) nil "let" nil [] [] true false {} {} "Show")] false []) (Trait 2 "Ord" [(Func 3 "cmp" [<"o" (TName 3 "Self" [])>] (TName 3 "int" []) nil "let" nil [] [] true false {} {} "Ord") (Func 4 "lt" [<"o" (TName 4 "Self" [])>] (TName 4 "bool" []) [(Return 4 (Binary 4 "<" (Method 4 (Name 4 "self") "cmp" [(Name 4 "o")]) (Lit 4 0 "int")))] "let" nil [] [] true false {} {} "Ord")] true ["Eq" "m.Show"])] [] [])
+=== test_tree_matches[impl Stack<T: Show> { pub fn push(var self, x: T) { self.items.push(x) }\n fn top(self) -> T { return self.items[0] } }\n]
+--- src nlsc=tree
+impl Stack<T: Show> { pub fn push(var self, x: T) { self.items.push(x) }
+ fn top(self) -> T { return self.items[0] } }
+--- out
+(Program 1 [] [] [] [(Func 1 "push" [<"x" (TName 1 "T" [])>] nil [(ExprStmt 1 (Method 1 (Field 1 (Name 1 "self") "items") "push" [(Name 1 "x")]))] "var" "Stack" [] ["T"] true false {} {"T" ["Show"]} nil) (Func 2 "top" [] (TName 2 "T" []) [(Return 2 (Index 2 (Field 2 (Name 2 "self") "items") (Lit 2 0 "int")))] "let" "Stack" [] ["T"] false false {} {"T" ["Show"]} nil)] [] [] [] [])
+=== test_tree_matches[impl Show for Box<T: Show> { fn show(self) -> str { return "box" } }\nimpl m.Show for geometry.Point { }\n]
+--- src nlsc=tree
+impl Show for Box<T: Show> { fn show(self) -> str { return "box" } }
+impl m.Show for geometry.Point { }
+--- out
+(Program 1 [] [] [] [] [] [] [(TraitImpl 1 "Show" "Box" ["T"] {"T" ["Show"]} [(Func 1 "show" [] (TName 1 "str" []) [(Return 1 (Lit 1 "box" "str"))] "let" "Box" [] ["T"] true false {} {"T" ["Show"]} "Show")]) (TraitImpl 2 "m.Show" "geometry.Point" [] {} [])] [])
+=== test_tree_matches[extern fn sqrt(x: float) -> float\npub extern fn puts(s: str)\nfn main() {}\n]
+--- src nlsc=tree
+extern fn sqrt(x: float) -> float
+pub extern fn puts(s: str)
+fn main() {}
+--- out
+(Program 1 [] [(Func 1 "sqrt" [<"x" (TName 1 "float" [])>] (TName 1 "float" []) [] nil nil [] [] false true {} {} nil) (Func 2 "puts" [<"s" (TName 2 "str" [])>] nil [] nil nil [] [] true true {} {} nil) (Func 3 "main" [] nil [] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn first<T: Ord>(xs: [T]) -> Option<Option<T>> { return None }\n]
+--- src nlsc=tree
+fn first<T: Ord>(xs: [T]) -> Option<Option<T>> { return None }
+--- out
+(Program 1 [] [(Func 1 "first" [<"xs" (TList 1 (TName 1 "T" []))>] (TName 1 "Option" [(TName 1 "Option" [(TName 1 "T" [])])]) [(Return 1 (Name 1 "None"))] nil nil ["T"] [] false false {"T" ["Ord"]} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn f(m: {str: Option<[int]>}, g: fn(int, str) -> bool, h: fn()) -> Result<Option<int>, str> { return Ok(None) }\n]
+--- src nlsc=tree
+fn f(m: {str: Option<[int]>}, g: fn(int, str) -> bool, h: fn()) -> Result<Option<int>, str> { return Ok(None) }
+--- out
+(Program 1 [] [(Func 1 "f" [<"m" (TMap 1 (TName 1 "str" []) (TName 1 "Option" [(TList 1 (TName 1 "int" []))]))> <"g" (TFn 1 [(TName 1 "int" []) (TName 1 "str" [])] (TName 1 "bool" []))> <"h" (TFn 1 [] nil)>] (TName 1 "Result" [(TName 1 "Option" [(TName 1 "int" [])]) (TName 1 "str" [])]) [(Return 1 (Call 1 "Ok" [(Name 1 "None")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn f() { let x: Option<int>= None; var y: Result<Option<int>, str>= Ok(None) }\n]
+--- src nlsc=tree
+fn f() { let x: Option<int>= None; var y: Result<Option<int>, str>= Ok(None) }
+--- out
+(Program 1 [] [(Func 1 "f" [] nil [(Let 1 "x" false (TName 1 "Option" [(TName 1 "int" [])]) (Name 1 "None")) (Let 1 "y" true (TName 1 "Result" [(TName 1 "Option" [(TName 1 "int" [])]) (TName 1 "str" [])]) (Call 1 "Ok" [(Name 1 "None")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn f() { let x: Option<Option<Option<int>>>= None }\n]
+--- src nlsc=tree
+fn f() { let x: Option<Option<Option<int>>>= None }
+--- out
+(Program 1 [] [(Func 1 "f" [] nil [(Let 1 "x" false (TName 1 "Option" [(TName 1 "Option" [(TName 1 "Option" [(TName 1 "int" [])])])]) (Name 1 "None"))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn f() {\n}\n\n;; fn g() { }\n]
+--- src nlsc=tree
+fn f() {
+}
+
+;; fn g() { }
+--- out
+(Program 1 [] [(Func 1 "f" [] nil [] nil nil [] [] false false {} {} nil) (Func 4 "g" [] nil [] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[@derive(Eq, Ord, Hash, Show, json.Json)\npub struct P { @json(rename = "X", skip = true) x: int\n @a @b(1, 2.5, n = -3) y: str }\n]
+--- src nlsc=tree
+@derive(Eq, Ord, Hash, Show, json.Json)
+pub struct P { @json(rename = "X", skip = true) x: int
+ @a @b(1, 2.5, n = -3) y: str }
+--- out
+error	3	20	line 3: expected a name, a string or a number in @b(...), found '-'
+=== test_tree_matches[@derive(Eq) @tag\n\nenum E { @json("a") A, @v(k = m.n.o, false) B(int)\n @w C, @w(1) C }\n]
+--- src nlsc=tree
+@derive(Eq) @tag
+
+enum E { @json("a") A, @v(k = m.n.o, false) B(int)
+ @w C, @w(1) C }
+--- out
+(Program 1 [] [] [(Enum 3 "E" [<"A" [] 3> <"B" [(TName 3 "int" [])] 3> <"C" [] 4> <"C" [] 4>] [] false {} [(Attr 1 "derive" [<nil "name" "Eq">]) (Attr 1 "tag" [])] {"A" [(Attr 3 "json" [<nil "str" "a">])] "B" [(Attr 3 "v" [<"k" "name" "m.n.o"> <nil "bool" false>])] "C" [(Attr 4 "w" [<nil "int" 1>])]})] [] [] [] [] [])
+=== test_tree_matches[struct S { @a x: int, @b x: int }\n]
+--- src nlsc=tree
+struct S { @a x: int, @b x: int }
+--- out
+(Program 1 [(Struct 1 "S" [<"x" (TName 1 "int" []) 1> <"x" (TName 1 "int" []) 1>] [] false {} [] {"x" [(Attr 1 "b" [])]})] [] [] [] [] [] [] [])
+=== test_tree_matches[@derive(Eq)\nfn f() { }\n]
+--- src nlsc=tree
+@derive(Eq)
+fn f() { }
+--- out
+error	1	0	line 1: an attribute such as @derive(...) goes before a struct, an enum, a field or a variant
+=== test_tree_matches[@derive(Eq)\npub fn f() { }\n]
+--- src nlsc=tree
+@derive(Eq)
+pub fn f() { }
+--- out
+error	1	0	line 1: an attribute such as @derive(...) goes before a struct, an enum, a field or a variant
+=== test_tree_matches[@derive([int])\nstruct S { }\n]
+--- src nlsc=tree
+@derive([int])
+struct S { }
+--- out
+error	1	9	line 1: expected a name, a string or a number in @derive(...), found '['
+=== test_tree_matches[@derive(a b)\nstruct S { }\n]
+--- src nlsc=tree
+@derive(a b)
+struct S { }
+--- out
+error	1	11	line 1: expected ',', found 'b'
+=== test_tree_matches[@\nstruct S { }\n]
+--- src nlsc=tree
+@
+struct S { }
+--- out
+error	1	2	line 1: expected a name, found the end of the line
+=== test_tree_matches[fn main() {\nlet a = 1; var b: int = 2\n b += 3; b -= 1; b *= 2; b /= 2; b %= 5\n b &= 1; b |= 2; b ^= 3; b <<= 1; b >>= 1; b >>>= 1\n}\n]
+--- src nlsc=tree
+fn main() {
+let a = 1; var b: int = 2
+ b += 3; b -= 1; b *= 2; b /= 2; b %= 5
+ b &= 1; b |= 2; b ^= 3; b <<= 1; b >>= 1; b >>>= 1
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 2 "a" false nil (Lit 2 1 "int")) (Let 2 "b" true (TName 2 "int" []) (Lit 2 2 "int")) (Assign 3 (Name 3 "b") "+=" (Lit 3 3 "int")) (Assign 3 (Name 3 "b") "-=" (Lit 3 1 "int")) (Assign 3 (Name 3 "b") "*=" (Lit 3 2 "int")) (Assign 3 (Name 3 "b") "/=" (Lit 3 2 "int")) (Assign 3 (Name 3 "b") "%=" (Lit 3 5 "int")) (Assign 4 (Name 4 "b") "&=" (Lit 4 1 "int")) (Assign 4 (Name 4 "b") "|=" (Lit 4 2 "int")) (Assign 4 (Name 4 "b") "^=" (Lit 4 3 "int")) (Assign 4 (Name 4 "b") "<<=" (Lit 4 1 "int")) (Assign 4 (Name 4 "b") ">>=" (Lit 4 1 "int")) (Assign 4 (Name 4 "b") ">>>=" (Lit 4 1 "int"))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nx.y.z = 1\n xs[0][1] = 2\n m["k"] += 1\n}\n]
+--- src nlsc=tree
+fn main() {
+x.y.z = 1
+ xs[0][1] = 2
+ m["k"] += 1
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Assign 2 (Field 2 (Field 2 (Name 2 "x") "y") "z") "=" (Lit 2 1 "int")) (Assign 3 (Index 3 (Index 3 (Name 3 "xs") (Lit 3 0 "int")) (Lit 3 1 "int")) "=" (Lit 3 2 "int")) (Assign 4 (Index 4 (Name 4 "m") (Lit 4 "k" "str")) "+=" (Lit 4 1 "int"))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nif a { b() } else if c { d() }\n else { e() }\n}\n]
+--- src nlsc=tree
+fn main() {
+if a { b() } else if c { d() }
+ else { e() }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(If 2 (Name 2 "a") [(ExprStmt 2 (Call 2 "b" []))] [(If 2 (Name 2 "c") [(ExprStmt 2 (Call 2 "d" []))] [(ExprStmt 3 (Call 3 "e" []))])])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nif a {\n b()\n}\n\n\nelse {\n c()\n}\n}\n]
+--- src nlsc=tree
+fn main() {
+if a {
+ b()
+}
+
+
+else {
+ c()
+}
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(If 2 (Name 2 "a") [(ExprStmt 3 (Call 3 "b" []))] [(ExprStmt 8 (Call 8 "c" []))])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nif P { x: 1 }.x == 1 { }\n}\n]
+--- src nlsc=tree
+fn main() {
+if P { x: 1 }.x == 1 { }
+}
+--- out
+error	2	9	line 2: expected the end of the statement, found ':'
+=== test_tree_matches[fn main() {\nwhile i < n { i += 1; if i == 3 { break } else { continue } }\n}\n]
+--- src nlsc=tree
+fn main() {
+while i < n { i += 1; if i == 3 { break } else { continue } }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(While 2 (Binary 2 "<" (Name 2 "i") (Name 2 "n")) [(Assign 2 (Name 2 "i") "+=" (Lit 2 1 "int")) (If 2 (Binary 2 "==" (Name 2 "i") (Lit 2 3 "int")) [(Break 2)] [(Continue 2)])])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nfor i in 0..n { }\n for x in xs { }\n for k in m.keys() { }\n}\n]
+--- src nlsc=tree
+fn main() {
+for i in 0..n { }
+ for x in xs { }
+ for k in m.keys() { }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ForRange 2 "i" (Lit 2 0 "int") (Name 2 "n") []) (ForEach 3 "x" (Name 3 "xs") []) (ForEach 4 "k" (Method 4 (Name 4 "m") "keys" []) [])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nreturn\n}\n]
+--- src nlsc=tree
+fn main() {
+return
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Return 2 nil)] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nif a { return }\n return; return 1\n}\n]
+--- src nlsc=tree
+fn main() {
+if a { return }
+ return; return 1
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(If 2 (Name 2 "a") [(Return 2 nil)] []) (Return 3 nil) (Return 3 (Lit 3 1 "int"))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nmatch s {\n Circle(r) => print(r),\n Shape.Rect(w, h) => { print(w) }\n _ => {}\n}\n}\n]
+--- src nlsc=tree
+fn main() {
+match s {
+ Circle(r) => print(r),
+ Shape.Rect(w, h) => { print(w) }
+ _ => {}
+}
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Match 2 (Name 2 "s") [<(PVariant 3 "Circle" ["r"]) [(ExprStmt 3 (Call 3 "print" [(Name 3 "r")]))]> <(PVariant 4 "Rect" ["w" "h"]) [(ExprStmt 4 (Call 4 "print" [(Name 4 "w")]))]> <(PWild 5) []>])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nmatch n { 0 => a() 1 => b(); -1 => c() -2.5 => d() "s" => e() true => f() false => g() _ => h() }\n}\n]
+--- src nlsc=tree
+fn main() {
+match n { 0 => a() 1 => b(); -1 => c() -2.5 => d() "s" => e() true => f() false => g() _ => h() }
+}
+--- out
+error	2	45	line 2: expected a name, found '=>'
+=== test_tree_matches[fn main() {\nmatch x { A => {}, B() => {}, C(_, y) => {} }\n}\n]
+--- src nlsc=tree
+fn main() {
+match x { A => {}, B() => {}, C(_, y) => {} }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Match 2 (Name 2 "x") [<(PVariant 2 "A" []) []> <(PVariant 2 "B" []) []> <(PVariant 2 "C" ["_" "y"]) []>])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nmatch n {\n 0 => a()\n -1 => c()\n -2.5 => d()\n "s" => e()\n true => f()\n 1.5 => g()\n _ => h()\n}\n}\n]
+--- src nlsc=tree
+fn main() {
+match n {
+ 0 => a()
+ -1 => c()
+ -2.5 => d()
+ "s" => e()
+ true => f()
+ 1.5 => g()
+ _ => h()
+}
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Match 2 (Name 2 "n") [<(PLit 3 (Lit 3 0 "int")) [(ExprStmt 3 (Call 3 "a" []))]> <(PLit 4 (Lit 4 -1 "int")) [(ExprStmt 4 (Call 4 "c" []))]> <(PLit 5 (Lit 5 -2.5 "float")) [(ExprStmt 5 (Call 5 "d" []))]> <(PLit 6 (Lit 6 "s" "str")) [(ExprStmt 6 (Call 6 "e" []))]> <(PLit 7 (Lit 7 true "bool")) [(ExprStmt 7 (Call 7 "f" []))]> <(PLit 8 (Lit 8 1.5 "float")) [(ExprStmt 8 (Call 8 "g" []))]> <(PWild 9) [(ExprStmt 9 (Call 9 "h" []))]>])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nif (P { x: 1 }).x == 1 { }\n while (Q { }).ok { }\n}\n]
+--- src nlsc=tree
+fn main() {
+if (P { x: 1 }).x == 1 { }
+ while (Q { }).ok { }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(If 2 (Binary 2 "==" (Field 2 (StructLit 2 "P" [<"x" (Lit 2 1 "int")>]) "x") (Lit 2 1 "int")) [] []) (While 3 (Field 3 (StructLit 3 "Q" []) "ok") [])] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nprint(1 + 2 * 3 - 4 / 5 % 6, a || b && c == d != e < f <= g > h >= i)\n}\n]
+--- src nlsc=tree
+fn main() {
+print(1 + 2 * 3 - 4 / 5 % 6, a || b && c == d != e < f <= g > h >= i)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "print" [(Binary 2 "-" (Binary 2 "+" (Lit 2 1 "int") (Binary 2 "*" (Lit 2 2 "int") (Lit 2 3 "int"))) (Binary 2 "%" (Binary 2 "/" (Lit 2 4 "int") (Lit 2 5 "int")) (Lit 2 6 "int"))) (Binary 2 "||" (Name 2 "a") (Binary 2 "&&" (Name 2 "b") (Binary 2 "!=" (Binary 2 "==" (Name 2 "c") (Name 2 "d")) (Binary 2 ">=" (Binary 2 ">" (Binary 2 "<=" (Binary 2 "<" (Name 2 "e") (Name 2 "f")) (Name 2 "g")) (Name 2 "h")) (Name 2 "i")))))]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nprint(a | b ^ c & d << e >> f >>> g, ~a, !b, -c, - - 5, -(-5), --5, -0, -0.0, -1.5e3)\n}\n]
+--- src nlsc=tree
+fn main() {
+print(a | b ^ c & d << e >> f >>> g, ~a, !b, -c, - - 5, -(-5), --5, -0, -0.0, -1.5e3)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "print" [(Binary 2 "|" (Name 2 "a") (Binary 2 "^" (Name 2 "b") (Binary 2 "&" (Name 2 "c") (Binary 2 ">>>" (Binary 2 ">>" (Binary 2 "<<" (Name 2 "d") (Name 2 "e")) (Name 2 "f")) (Name 2 "g"))))) (Unary 2 "~" (Name 2 "a")) (Unary 2 "!" (Name 2 "b")) (Unary 2 "-" (Name 2 "c")) (Lit 2 5 "int") (Lit 2 5 "int") (Lit 2 5 "int") (Lit 2 0 "int") (Lit 2 -0.0 "float") (Lit 2 -1500.0 "float")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nprint(-9223372036854775808, -0x8000_0000_0000_0000, -0xffff_ffff_ffff_ffff, -99999999999999999999)\n}\n]
+--- src nlsc=tree
+fn main() {
+print(-9223372036854775808, -0x8000_0000_0000_0000, -0xffff_ffff_ffff_ffff, -99999999999999999999)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "print" [(Lit 2 -9223372036854775808 "int") (Unary 2 "-" (Lit 2 -9223372036854775808 "int")) (Lit 2 1 "int") (Lit 2 -99999999999999999999 "int")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nprint(-x.y, -f(1), -[1][0], -(1), -true)\n}\n]
+--- src nlsc=tree
+fn main() {
+print(-x.y, -f(1), -[1][0], -(1), -true)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "print" [(Unary 2 "-" (Field 2 (Name 2 "x") "y")) (Unary 2 "-" (Call 2 "f" [(Lit 2 1 "int")])) (Unary 2 "-" (Index 2 (ListLit 2 [(Lit 2 1 "int")]) (Lit 2 0 "int"))) (Lit 2 -1 "int") (Unary 2 "-" (Lit 2 true "bool"))]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nlet m = {"a": 1, "b": [2, 3]}\n let e = {}\n let l = []\n let n = [[1], [2,\n 3]]\n}\n]
+--- src nlsc=tree
+fn main() {
+let m = {"a": 1, "b": [2, 3]}
+ let e = {}
+ let l = []
+ let n = [[1], [2,
+ 3]]
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 2 "m" false nil (MapLit 2 [<(Lit 2 "a" "str") (Lit 2 1 "int")> <(Lit 2 "b" "str") (ListLit 2 [(Lit 2 2 "int") (Lit 2 3 "int")])>])) (Let 3 "e" false nil (MapLit 3 [])) (Let 4 "l" false nil (ListLit 4 [])) (Let 5 "n" false nil (ListLit 5 [(ListLit 5 [(Lit 5 1 "int")]) (ListLit 5 [(Lit 5 2 "int") (Lit 6 3 "int")])]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nlet p = Point { x: 1.0, y: 2.0 }\n let q = geometry.Point { x: 1 }\n let r = Pair<int> { a: 1 }\n}\n]
+--- src nlsc=tree
+fn main() {
+let p = Point { x: 1.0, y: 2.0 }
+ let q = geometry.Point { x: 1 }
+ let r = Pair<int> { a: 1 }
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 2 "p" false nil (StructLit 2 "Point" [<"x" (Lit 2 1.0 "float")> <"y" (Lit 2 2.0 "float")>])) (Let 3 "q" false nil (StructLit 3 "geometry.Point" [<"x" (Lit 3 1 "int")>])) (Let 4 "r" false nil (Binary 4 ">" (Binary 4 "<" (Name 4 "Pair") (Name 4 "int")) (MapLit 4 [<(Name 4 "a") (Lit 4 1 "int")>])))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nlet f = fn(x: int, y) -> int { return x + y }\n let g = fn(x) => x * 2\n let h = fn() {}\n}\n]
+--- src nlsc=tree
+fn main() {
+let f = fn(x: int, y) -> int { return x + y }
+ let g = fn(x) => x * 2
+ let h = fn() {}
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 2 "f" false nil (Lambda 2 [<"x" (TName 2 "int" [])> <"y" nil>] (TName 2 "int" []) [(Return 2 (Binary 2 "+" (Name 2 "x") (Name 2 "y")))] false)) (Let 3 "g" false nil (Lambda 3 [<"x" nil>] nil [(ExprStmt 3 (Binary 3 "*" (Name 3 "x") (Lit 3 2 "int")))] true)) (Let 4 "h" false nil (Lambda 4 [] nil [] false))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nxs.map(fn(x) {\n let y = x\n return y\n})\n call(fn(a) => a, 2)\n}\n]
+--- src nlsc=tree
+fn main() {
+xs.map(fn(x) {
+ let y = x
+ return y
+})
+ call(fn(a) => a, 2)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Method 2 (Name 2 "xs") "map" [(Lambda 2 [<"x" nil>] nil [(Let 3 "y" false nil (Name 3 "x")) (Return 4 (Name 4 "y"))] false)])) (ExprStmt 6 (Call 6 "call" [(Lambda 6 [<"a" nil>] nil [(ExprStmt 6 (Name 6 "a"))] true) (Lit 6 2 "int")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nmake_adder(2)(3)\n handlers[0](x)\n f(1)?.g()?[0]\n (a.b)(c)\n a.b.c(d).e[f]\n}\n]
+--- src nlsc=tree
+fn main() {
+make_adder(2)(3)
+ handlers[0](x)
+ f(1)?.g()?[0]
+ (a.b)(c)
+ a.b.c(d).e[f]
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Invoke 2 (Call 2 "make_adder" [(Lit 2 2 "int")]) [(Lit 2 3 "int")])) (ExprStmt 3 (Invoke 3 (Index 3 (Name 3 "handlers") (Lit 3 0 "int")) [(Name 3 "x")])) (ExprStmt 4 (Index 4 (Try 4 (Method 4 (Try 4 (Call 4 "f" [(Lit 4 1 "int")])) "g" [])) (Lit 4 0 "int"))) (ExprStmt 5 (Invoke 5 (Field 5 (Name 5 "a") "b") [(Name 5 "c")])) (ExprStmt 6 (Index 6 (Field 6 (Method 6 (Field 6 (Name 6 "a") "b") "c" [(Name 6 "d")]) "e") (Name 6 "f")))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nfoo(\n 1,\n 2,\n 3)\n bar[\n 0]\n}\n]
+--- src nlsc=tree
+fn main() {
+foo(
+ 1,
+ 2,
+ 3)
+ bar[
+ 0]
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "foo" [(Lit 3 1 "int") (Lit 4 2 "int") (Lit 5 3 "int")])) (ExprStmt 6 (Index 6 (Name 6 "bar") (Lit 7 0 "int")))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nfoo(\n 1,\n 2\n)\n}\n]
+--- src nlsc=tree
+fn main() {
+foo(
+ 1,
+ 2
+)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "foo" [(Lit 3 1 "int") (Lit 4 2 "int")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nprint(b"\\x00", "\\u{e9}", 1_000, 0b1010, 1e400, true, false)\n}\n]
+--- src nlsc=tree
+fn main() {
+print(b"\x00", "\u{e9}", 1_000, 0b1010, 1e400, true, false)
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(ExprStmt 2 (Call 2 "print" [(Lit 2 b:00 "bytes") (Lit 2 "é" "str") (Lit 2 1000 "int") (Lit 2 10 "int") (Lit 2 inf "float") (Lit 2 true "bool") (Lit 2 false "bool")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nlet x = a\n .b\n}\n]
+--- src nlsc=tree
+fn main() {
+let x = a
+ .b
+}
+--- out
+error	3	2	line 3: expected a value, found '.'
+=== test_tree_matches[pub component Card(title: str, size: int = 16) {\n state open = false\n state n: int = size\n let big = n > 10\n fn toggle() { open = !open }\n on mount { n = 1 }\n on unmount { }\n on change(n) { print(n) }\n view {\n <div class="card" id={title} hidden>\n  <h2>{title} has {n}</h2>\n  if open { <p> shown </p> } else if big { <b>big</b> } else { text }\n  for i in 0..n { <span>{i}</span> }\n  for x in [1, 2] {\n   <i>{x}</i>\n  }\n  <button on:click={fn() => n += 1} on:input={fn(v) => title = v}>go</button>\n  <Child a={1} />\n </div>\n }\n}\n]
+--- src nlsc=tree
+pub component Card(title: str, size: int = 16) {
+ state open = false
+ state n: int = size
+ let big = n > 10
+ fn toggle() { open = !open }
+ on mount { n = 1 }
+ on unmount { }
+ on change(n) { print(n) }
+ view {
+ <div class="card" id={title} hidden>
+  <h2>{title} has {n}</h2>
+  if open { <p> shown </p> } else if big { <b>big</b> } else { text }
+  for i in 0..n { <span>{i}</span> }
+  for x in [1, 2] {
+   <i>{x}</i>
+  }
+  <button on:click={fn() => n += 1} on:input={fn(v) => title = v}>go</button>
+  <Child a={1} />
+ </div>
+ }
+}
+--- out
+(Program 1 [] [] [] [] [] [] [] [(Component 1 "Card" [<"title" (TName 1 "str" []) nil 1> <"size" (TName 1 "int" []) (Lit 1 16 "int") 1>] [(State 2 "open" nil (Lit 2 false "bool")) (State 3 "n" (TName 3 "int" []) (Name 3 "size"))] [(Let 4 "big" false nil (Binary 4 ">" (Name 4 "n") (Lit 4 10 "int")))] [(Func 5 "toggle" [] nil [(Assign 5 (Name 5 "open") "=" (Unary 5 "!" (Name 5 "open")))] nil nil [] [] false false {} {} nil)] [(Handler 6 "mount" nil [(Assign 6 (Name 6 "n") "=" (Lit 6 1 "int"))]) (Handler 7 "unmount" nil []) (Handler 8 "change" "n" [(ExprStmt 8 (Call 8 "print" [(Name 8 "n")]))])] [(Element 10 "div" [<"class" (Lit 10 "card" "str") 10> <"id" (Name 10 "title") 10> <"hidden" (Lit 10 true "bool") 10>] [(Element 11 "h2" [] [(Embed 11 (Name 11 "title")) (Text 11 " has ") (Embed 11 (Name 11 "n"))]) (MIf 12 (Name 12 "open") [(Element 12 "p" [] [(Text 12 " shown ")])] [(MIf 12 (Name 12 "big") [(Element 12 "b" [] [(Text 12 "big")])] [(Text 12 "text")])]) (MFor 13 "i" (Lit 13 0 "int") (Name 13 "n") [(Element 13 "span" [] [(Embed 13 (Name 13 "i"))])]) (MFor 14 "x" (ListLit 14 [(Lit 14 1 "int") (Lit 14 2 "int")]) nil [(Element 15 "i" [] [(Embed 15 (Name 15 "x"))])]) (Element 17 "button" [<"on:click" (Lambda 17 [] nil [(Assign 17 (Name 17 "n") "+=" (Lit 17 1 "int"))] false) 17> <"on:input" (Lambda 17 [<"v" nil>] nil [(Assign 17 (Name 17 "title") "=" (Name 17 "v"))] false) 17>] [(Text 17 "go")]) (Element 18 "Child" [<"a" (Lit 18 1 "int") 18>] [])])] true)])
+=== test_tree_matches[component C() { view { <a/>text<b></b> } }\ncomponent D() { view { } }\n]
+--- src nlsc=tree
+component C() { view { <a/>text<b></b> } }
+component D() { view { } }
+--- out
+(Program 1 [] [] [] [] [] [] [] [(Component 1 "C" [] [] [] [] [] [(Element 1 "a" [] []) (Text 1 "text") (Element 1 "b" [] [])] false) (Component 2 "D" [] [] [] [] [] [] false)])
+=== test_tree_matches[component card() { view { } }\n]
+--- src nlsc=tree
+component card() { view { } }
+--- out
+error	1	15	line 1: a component's name starts with a capital letter, like Card
+=== test_tree_matches[component _c() { view { } }\n]
+--- src nlsc=tree
+component _c() { view { } }
+--- out
+error	1	13	line 1: a component's name starts with a capital letter, like _c
+=== test_tree_matches[component C() { var x = 1\n view { } }\n]
+--- src nlsc=tree
+component C() { var x = 1
+ view { } }
+--- out
+error	1	17	line 1: a component keeps changing values in 'state', not 'var'
+=== test_tree_matches[component C() {\n view { }\n view { }\n}\n]
+--- src nlsc=tree
+component C() {
+ view { }
+ view { }
+}
+--- out
+error	3	2	line 3: a component has one view
+=== test_tree_matches[component C() { view <p></p> }\n]
+--- src nlsc=tree
+component C() { view <p></p> }
+--- out
+error	1	22	line 1: expected '{' after view
+=== test_tree_matches[component C() { other }\n]
+--- src nlsc=tree
+component C() { other }
+--- out
+error	1	17	line 1: expected state, let, fn, on or view in a component, found 'other'
+=== test_tree_matches[component C() { state x = 1 state y = 2 }\n]
+--- src nlsc=tree
+component C() { state x = 1 state y = 2 }
+--- out
+error	1	29	line 1: expected the end of the line, found 'state'
+=== test_tree_matches[component C() { on click { } }\n]
+--- src nlsc=tree
+component C() { on click { } }
+--- out
+error	1	20	line 1: expected mount, unmount or change after 'on', found 'click'
+=== test_tree_matches[component C() { state x = 1 }\n]
+--- src nlsc=tree
+component C() { state x = 1 }
+--- out
+error	1	1	line 1: component C has no view
+=== test_tree_matches[component C() {\n view {\n]
+--- src nlsc=tree
+component C() {
+ view {
+--- out
+error	2	0	line 2: missing '}' at the end of this markup
+=== test_tree_matches[component C() {\n]
+--- src nlsc=tree
+component C() {
+--- out
+error	2	1	line 2: missing '}' at the end of the component
+=== test_tree_matches[component C() { view { <p>{<b></b>}</p> } }\n]
+--- src nlsc=tree
+component C() { view { <p>{<b></b>}</p> } }
+--- out
+error	1	28	line 1: markup cannot go inside { }; to show markup conditionally or in a loop, start a line with if or for
+=== test_tree_matches[component C() { view { 1 } }\n]
+--- src nlsc=tree
+component C() { view { 1 } }
+--- out
+(Program 1 [] [] [] [] [] [] [] [(Component 1 "C" [] [] [] [] [] [(Text 1 " 1 ")] false)])
+=== test_tree_matches[component C() { view { <p a=1></p> } }\n]
+--- src nlsc=tree
+component C() { view { <p a=1></p> } }
+--- out
+error	1	29	line 1: expected a string or {expression} after '='
+=== test_tree_matches[component C() { view { <p a="1" a="2"></p> } }\n]
+--- src nlsc=tree
+component C() { view { <p a="1" a="2"></p> } }
+--- out
+error	1	33	line 1: <p> has a twice
+=== test_tree_matches[component C() { view { <p a={1 2}/> } }\n]
+--- src nlsc=tree
+component C() { view { <p a={1 2}/> } }
+--- out
+error	1	32	line 1: expected '}', found '2'
+=== test_tree_matches[component C() { view { <p></q> } }\n]
+--- src nlsc=tree
+component C() { view { <p></q> } }
+--- out
+error	1	27	line 1: expected </p> to close <p> on line 1, found </q>
+=== test_tree_matches[component C() { view { <p> } }\n]
+--- src nlsc=tree
+component C() { view { <p> } }
+--- out
+error	1	28	line 1: <p> on line 1 is not closed (expected </p>)
+=== test_tree_matches[component C() { view { <p a={1} b} /> } }\n]
+--- src nlsc=tree
+component C() { view { <p a={1} b} /> } }
+--- out
+error	1	34	line 1: expected an attribute, '>' or '/>', found '}'
+=== test_tree_matches[fn main() { let f = fn(x) => f(x) = 1 }\n]
+--- src nlsc=tree
+fn main() { let f = fn(x) => f(x) = 1 }
+--- out
+error	1	21	line 1: only a name, a field or a list element can be assigned to
+=== test_tree_matches[enum E {\n A(\n int,\n )\n}\nfn f(\n a: int\n) -> [int] {\n return [\n a,\n ]\n}\n]
+--- src nlsc=tree
+enum E {
+ A(
+ int,
+ )
+}
+fn f(
+ a: int
+) -> [int] {
+ return [
+ a,
+ ]
+}
+--- out
+(Program 1 [] [(Func 6 "f" [<"a" (TName 7 "int" [])>] (TList 8 (TName 8 "int" [])) [(Return 9 (ListLit 9 [(Name 10 "a")]))] nil nil [] [] false false {} {} nil)] [(Enum 1 "E" [<"A" [(TName 3 "int" [])] 2>] [] false {} [] {})] [] [] [] [] [])
+=== test_tree_matches[fn main() {\nlet p = P {\n x: 1\n }\n let m = {\n 1: 2,\n }\n f(\n (\n 1\n ),\n )\n}\n]
+--- src nlsc=tree
+fn main() {
+let p = P {
+ x: 1
+ }
+ let m = {
+ 1: 2,
+ }
+ f(
+ (
+ 1
+ ),
+ )
+}
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 2 "p" false nil (StructLit 2 "P" [<"x" (Lit 3 1 "int")>])) (Let 5 "m" false nil (MapLit 5 [<(Lit 6 1 "int") (Lit 6 2 "int")>])) (ExprStmt 8 (Call 8 "f" [(Lit 10 1 "int")]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() {\n print(1\n]
+--- src nlsc=tree
+fn main() {
+ print(1
+--- out
+error	3	1	line 3: expected ',', found the end of the file
+=== test_tree_matches[fn main() { let = 1 }\n]
+--- src nlsc=tree
+fn main() { let = 1 }
+--- out
+error	1	17	line 1: expected a name, found '='
+=== test_tree_matches[fn main() { let x 1 }\n]
+--- src nlsc=tree
+fn main() { let x 1 }
+--- out
+error	1	19	line 1: expected '=', found '1'
+=== test_tree_matches[extern struct S {}\n]
+--- src nlsc=tree
+extern struct S {}
+--- out
+error	1	8	line 1: expected 'fn' after extern
+=== test_tree_matches[extern fn f<T>(x: T)\n]
+--- src nlsc=tree
+extern fn f<T>(x: T)
+--- out
+error	1	21	line 1: an extern function cannot be generic
+=== test_tree_matches[let x = 1\n]
+--- src nlsc=tree
+let x = 1
+--- out
+error	1	1	line 1: expected 'fn', 'struct', 'enum', 'trait', 'impl', 'component' or 'import', found 'let'
+=== test_tree_matches[pub impl S { }\n]
+--- src nlsc=tree
+pub impl S { }
+--- out
+error	1	5	line 1: pub goes before fn, struct, enum, trait or component (mark methods pub inside the impl)
+=== test_tree_matches[pub x\n]
+--- src nlsc=tree
+pub x
+--- out
+error	1	5	line 1: pub goes before fn, struct, enum, trait or component (mark methods pub inside the impl)
+=== test_tree_matches[impl Show<T> for S { }\n]
+--- src nlsc=tree
+impl Show<T> for S { }
+--- out
+error	1	18	line 1: a trait takes no type arguments; put them on the type: impl Show for Stack<T>
+=== test_tree_matches[impl S { let x = 1 }\n]
+--- src nlsc=tree
+impl S { let x = 1 }
+--- out
+error	1	10	line 1: expected 'fn' inside impl, found 'let'
+=== test_tree_matches[impl S { fn f<T>(self) {} }\n]
+--- src nlsc=tree
+impl S { fn f<T>(self) {} }
+--- out
+error	1	27	line 1: method f cannot have type parameters of its own yet; put them on the impl
+=== test_tree_matches[trait T<U> { }\n]
+--- src nlsc=tree
+trait T<U> { }
+--- out
+error	1	8	line 1: a trait takes no type parameters; put them on the types that implement it
+=== test_tree_matches[trait T { let x }\n]
+--- src nlsc=tree
+trait T { let x }
+--- out
+error	1	11	line 1: expected 'fn' inside trait, found 'let'
+=== test_tree_matches[trait T { fn f<U>(self) }\n]
+--- src nlsc=tree
+trait T { fn f<U>(self) }
+--- out
+error	1	25	line 1: trait method f takes no type parameters of its own; use Self or a bounded type
+=== test_tree_matches[trait T { fn f(self) fn g(self) }\n]
+--- src nlsc=tree
+trait T { fn f(self) fn g(self) }
+--- out
+(Program 1 [] [] [] [] [] [(Trait 1 "T" [(Func 1 "f" [] nil nil "let" nil [] [] true false {} {} "T") (Func 1 "g" [] nil nil "let" nil [] [] true false {} {} "T")] false [])] [] [])
+=== test_tree_matches[fn main() {\n print(1)\n]
+--- src nlsc=tree
+fn main() {
+ print(1)
+--- out
+error	3	1	line 3: missing '}'
+=== test_tree_matches[fn main() { match x {\n A => {}\n]
+--- src nlsc=tree
+fn main() { match x {
+ A => {}
+--- out
+error	3	1	line 3: missing '}'
+=== test_tree_matches[fn main() { a b }\n]
+--- src nlsc=tree
+fn main() { a b }
+--- out
+error	1	15	line 1: expected the end of the statement, found 'b'
+=== test_tree_matches[fn main() { f() = 1 }\n]
+--- src nlsc=tree
+fn main() { f() = 1 }
+--- out
+error	1	13	line 1: only a name, a field or a list element can be assigned to
+=== test_tree_matches[fn main() { 1 + 2 = 3 }\n]
+--- src nlsc=tree
+fn main() { 1 + 2 = 3 }
+--- out
+error	1	13	line 1: only a name, a field or a list element can be assigned to
+=== test_tree_matches[fn main() { match x { -y => {} } }\n]
+--- src nlsc=tree
+fn main() { match x { -y => {} } }
+--- out
+error	1	23	line 1: a pattern is a variant, a literal or _
+=== test_tree_matches[fn main() { match x { -"s" => {} } }\n]
+--- src nlsc=tree
+fn main() { match x { -"s" => {} } }
+--- out
+error	1	23	line 1: a pattern is a variant, a literal or _
+=== test_tree_matches[fn main() { match x { b"x" => {} } }\n]
+--- src nlsc=tree
+fn main() { match x { b"x" => {} } }
+--- out
+error	1	23	line 1: expected a name, found 'b"x"'
+=== test_tree_matches[fn main() { let x = ) }\n]
+--- src nlsc=tree
+fn main() { let x = ) }
+--- out
+error	1	21	line 1: expected a value, found ')'
+=== test_tree_matches[fn main() { let x = }\n]
+--- src nlsc=tree
+fn main() { let x = }
+--- out
+error	1	21	line 1: expected a value, found '}'
+=== test_tree_matches[fn main() { let x = 1 +\n 2 }\n]
+--- src nlsc=tree
+fn main() { let x = 1 +
+ 2 }
+--- out
+error	1	24	line 1: expected a value, found the end of the line
+=== test_tree_matches[fn main() { if x { } else }\n]
+--- src nlsc=tree
+fn main() { if x { } else }
+--- out
+error	1	27	line 1: expected '{', found '}'
+=== test_tree_matches[fn main() { for i 0..3 { } }\n]
+--- src nlsc=tree
+fn main() { for i 0..3 { } }
+--- out
+error	1	19	line 1: expected 'in', found '0'
+=== test_tree_matches[fn main() { let p = P { x: 1\n } }\n]
+--- src nlsc=tree
+fn main() { let p = P { x: 1
+ } }
+--- out
+(Program 1 [] [(Func 1 "main" [] nil [(Let 1 "p" false nil (StructLit 1 "P" [<"x" (Lit 1 1 "int")>]))] nil nil [] [] false false {} {} nil)] [] [] [] [] [] [])
+=== test_tree_matches[fn main() { let f = fn(x: ) => x }\n]
+--- src nlsc=tree
+fn main() { let f = fn(x: ) => x }
+--- out
+error	1	27	line 1: expected a name, found ')'
+=== test_tree_matches[fn f(x) { }\n]
+--- src nlsc=tree
+fn f(x) { }
+--- out
+error	1	7	line 1: expected ':', found ')'
+=== test_tree_matches[fn f(self) { }\n]
+--- src nlsc=tree
+fn f(self) { }
+--- out
+error	1	10	line 1: expected ':', found ')'
+=== test_tree_matches[impl S { fn f(var self y) { } }\n]
+--- src nlsc=tree
+impl S { fn f(var self y) { } }
+--- out
+error	1	24	line 1: expected ',', found 'y'
+=== test_tree_matches[struct S { x }\n]
+--- src nlsc=tree
+struct S { x }
+--- out
+error	1	14	line 1: expected ':', found '}'
+=== test_tree_matches[enum E { A(int B }\n]
+--- src nlsc=tree
+enum E { A(int B }
+--- out
+error	1	16	line 1: expected ',', found 'B'
+=== test_tree_matches[fn f() -> { }\n]
+--- src nlsc=tree
+fn f() -> { }
+--- out
+error	1	13	line 1: expected a name, found '}'
+=== test_tree_matches[fn f() -> Option<int { }\n]
+--- src nlsc=tree
+fn f() -> Option<int { }
+--- out
+error	1	22	line 1: expected ',', found '{'
+=== test_tree_matches[fn main() { print(1 $ 2) }\n]
+--- src nlsc=tree
+fn main() { print(1 $ 2) }
+--- out
+error	1	21	line 1: unexpected character '$'
+=== test_tree_matches[fn main() { let s = "\xe9" \xe9 }\n]
+--- src nlsc=tree
+fn main() { let s = "é" é }
+--- out
+error	1	25	line 1: unexpected character 'é'
+=== test_tree_matches[fn]
+--- src nlsc=tree nonl
+fn
+--- out
+error	1	3	line 1: expected a name, found the end of the file
+=== test_tree_matches[struct]
+--- src nlsc=tree nonl
+struct
+--- out
+error	1	7	line 1: expected a name, found the end of the file
+=== test_tree_matches[]
+--- src nlsc=tree
+--- out
+(Program 1 [] [] [] [] [] [] [] [])

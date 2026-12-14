@@ -1,0 +1,16 @@
+# Start N tasks that each give way once before returning, so all N are alive with a stack at the same time.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    var ts: [Task<int>] = []
+    for i in 0..n {
+        ts.push(task(fn() -> int {
+            os.sleep_ms(0)
+            return i % 7
+        }))
+    }
+    var s = 0
+    for t in ts { s += t.await }
+    print(s)
+}

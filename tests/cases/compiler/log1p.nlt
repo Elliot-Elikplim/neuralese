@@ -1,0 +1,22 @@
+# log1p, the builtin; expected values are Python's math.log1p. Format: tests/runner/README.md.
+=== test_log1p
+--- src
+fn main() {
+    print(log1p(0.0))
+    print(log1p(1e-300))
+    print(log1p(1e-17))
+    print(log1p(1e-08))
+    print(log1p(-0.5))
+    print(log1p(0.25))
+    print(log1p(3.0))
+    print(log1p(-0.9999999999999999))
+}
+--- out
+0.0
+1e-300
+1e-17
+9.999999950000001e-09
+-0.6931471805599453
+0.22314355131420976
+1.3862943611198906
+-36.7368005696771

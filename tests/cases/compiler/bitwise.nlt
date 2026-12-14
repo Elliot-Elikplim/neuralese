@@ -1,0 +1,394 @@
+# Moved from tests/compiler/test_bitwise.py. Format: tests/runner/README.md.
+=== test_operators
+--- src
+
+fn main() {
+
+let a = 0b1100
+let b = 0b1010
+print(a & b, a | b, a ^ b, ~a, ~0, ~(-1))
+print(1 << 4, 1 << 63, -16 >> 2, -1 >> 63, 16 >> 4, -1 >>> 60, -1 >>> 0, (1 << 63) >>> 63)
+print(0x7fff_ffff_ffff_ffff << 1, 3 << 62)
+}
+--- out
+8 14 6 -13 -1 0
+16 -9223372036854775808 -4 -1 1 15 -1 1
+-2 -4611686018427387904
+=== test_shift_counts_from_variables
+--- src
+
+fn main() {
+
+var ok = true
+for n in 0..64 {
+    if (1 << n) >>> n != 1 || -1 >> n != -1 || (-1 >>> n) << n != -1 << n { ok = false }
+}
+var outs: [int] = []
+for n in [0, 1, 31, 32, 62, 63] { outs.push(-1 >>> n) }
+print(ok, outs)
+}
+--- out
+true [-1, 9223372036854775807, 8589934591, 4294967295, 3, 1]
+=== test_compound_assignment
+--- src
+
+fn main() {
+
+var x = 0x0f
+x |= 0xf0
+x <<= 4
+x >>= 1
+x ^= 1
+x &= 0x7ff
+x >>>= 1
+var xs = [1, 2, 3]
+xs[1] <<= 3
+xs[2] ^= xs[1]
+let b = b"\x0f\xf0"
+b[0] ^= 0xff
+b[1] >>= 4
+var n = 2
+b[1] <<= n
+print(x, xs, b)
+}
+--- out
+1020 [1, 16, 19] b"\xf0<"
+=== test_precedence
+--- src
+
+fn main() {
+
+print(1 + 2 << 1, 1 << 2 + 1, 6 & 3 == 2, 1 | 2 ^ 3 & 4, 5 & 3 << 1, 2 * 3 << 1)
+print(1 | 6 & 3, 8 >> 1 + 1, ~1 + 1, -8 >>> 1 >>> 62, 3 ^ 1 < 3)
+}
+--- out
+6 8 true 3 4 12
+3 2 -1 1 true
+=== test_literals
+--- src
+
+fn main() {
+
+print(0xff, 0XFF, 0b1010, 0o17, 1_000_000, 0xdead_beef, 0x7fff_ffff_ffff_ffff)
+print(0xffff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 1_0.2_5, 1e3, -0x10)
+}
+--- out
+255 255 10 15 1000000 3735928559 9223372036854775807
+-1 -9223372036854775808 10.25 1000.0 -16
+=== test_nested_type_arguments_still_close
+--- src
+struct Box<T> { v: T }
+fn main() {
+
+var o: Option<Option<int>> = Some(Some(1))
+var r: Result<Box<Option<int>>, str>= Ok(Box { v: None })
+let xs: [Box<Box<Box<int>>>] = []
+print(o, len(xs), r.is_ok())
+print(8 >> 1, 8 >>> 1)
+}
+--- out
+Some(Some(1)) 0 true
+4 4
+=== test_real_algorithms
+--- src
+import std.bits
+fn crc32(data: bytes) -> int {
+    var crc = 0xffff_ffff
+    for x in data {
+        crc ^= x
+        for _k in 0..8 {
+            let mask = -(crc & 1)
+            crc = (crc >>> 1) ^ (0xedb8_8320 & mask)
+        }
+    }
+    return crc ^ 0xffff_ffff
+}
+fn fnv1a64(data: bytes) -> int {
+    var h = 0xcbf2_9ce4_8422_2325
+    for x in data { h = bits.wrapping_mul(h ^ x, 0x100_0000_01b3) }
+    return h
+}
+fn main() {
+    print(bits.hex(crc32(b"123456789")), bits.hex(fnv1a64(b"a")), bits.hex(fnv1a64(b"")))
+}
+--- out
+cbf43926 af63dc4c8601ec8c cbf29ce484222325
+=== test_panics[var n = 64\nprint(1 << n)-4-shift count 64 is out of range (0 to 63)]
+--- src run
+
+fn main() {
+var n = 64
+print(1 << n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count 64 is out of range (0 to 63)
+--- src asan
+
+fn main() {
+var n = 64
+print(1 << n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count 64 is out of range (0 to 63)
+=== test_panics[var n = -1\nprint(1 >> n)-4-shift count -1 is out of range (0 to 63)]
+--- src run
+
+fn main() {
+var n = -1
+print(1 >> n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count -1 is out of range (0 to 63)
+--- src asan
+
+fn main() {
+var n = -1
+print(1 >> n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count -1 is out of range (0 to 63)
+=== test_panics[var n = 100\nprint(1 >>> n)-4-shift count 100 is out of range (0 to 63)]
+--- src run
+
+fn main() {
+var n = 100
+print(1 >>> n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count 100 is out of range (0 to 63)
+--- src asan
+
+fn main() {
+var n = 100
+print(1 >>> n)
+}
+--- code
+101
+--- err-has
+panic at line 4: shift count 100 is out of range (0 to 63)
+=== test_panics[var x = 1\nvar n = 64\nx <<= n-5-shift count 64 is out of range (0 to 63)]
+--- src run
+
+fn main() {
+var x = 1
+var n = 64
+x <<= n
+}
+--- code
+101
+--- err-has
+panic at line 5: shift count 64 is out of range (0 to 63)
+--- src asan
+
+fn main() {
+var x = 1
+var n = 64
+x <<= n
+}
+--- code
+101
+--- err-has
+panic at line 5: shift count 64 is out of range (0 to 63)
+=== test_panics[let b = b"\\x01"\nb[0] <<= 8-4-256 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+let b = b"\x01"
+b[0] <<= 8
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+let b = b"\x01"
+b[0] <<= 8
+}
+--- code
+101
+--- err-has
+panic at line 4: 256 does not fit in a byte (0 to 255)
+=== test_panics[let b = b"\\x01"\nb[0] = ~b[0]-4--2 does not fit in a byte (0 to 255)]
+--- src run
+
+fn main() {
+let b = b"\x01"
+b[0] = ~b[0]
+}
+--- code
+101
+--- err-has
+panic at line 4: -2 does not fit in a byte (0 to 255)
+--- src asan
+
+fn main() {
+let b = b"\x01"
+b[0] = ~b[0]
+}
+--- code
+101
+--- err-has
+panic at line 4: -2 does not fit in a byte (0 to 255)
+=== test_type_errors[\nfn main() {\nprint(true & false)\n}\n-& needs two ints, found a bool and a bool (for bools, use && and ||)]
+--- src error
+
+fn main() {
+print(true & false)
+}
+--- error type
+& needs two ints, found a bool and a bool (for bools, use && and ||)
+=== test_type_errors[\nfn main() {\nprint(1.5 | 2)\n}\n-| needs two ints, found a float and an int]
+--- src error
+
+fn main() {
+print(1.5 | 2)
+}
+--- error type
+| needs two ints, found a float and an int
+=== test_type_errors[\nfn main() {\nprint(1 ^ "a")\n}\n-^ needs two ints, found an int and a str]
+--- src error
+
+fn main() {
+print(1 ^ "a")
+}
+--- error type
+^ needs two ints, found an int and a str
+=== test_type_errors[\nfn main() {\nprint(~true)\n}\n-~ needs an int, found a bool]
+--- src error
+
+fn main() {
+print(~true)
+}
+--- error type
+~ needs an int, found a bool
+=== test_type_errors[\nfn main() {\nprint(~1.0)\n}\n-~ needs an int, found a float]
+--- src error
+
+fn main() {
+print(~1.0)
+}
+--- error type
+~ needs an int, found a float
+=== test_type_errors[\nfn main() {\nprint(1 << 64)\n}\n-cannot shift by 64: the count must be from 0 to 63]
+--- src error
+
+fn main() {
+print(1 << 64)
+}
+--- error type
+cannot shift by 64: the count must be from 0 to 63
+=== test_type_errors[\nfn main() {\nprint(1 >> -1)\n}\n-cannot shift by -1: the count must be from 0 to 63]
+--- src error
+
+fn main() {
+print(1 >> -1)
+}
+--- error type
+cannot shift by -1: the count must be from 0 to 63
+=== test_type_errors[\nfn main() {\nvar x = 1.0\nx &= 1\n}\n-&= needs two ints, found a float and an int]
+--- src error
+
+fn main() {
+var x = 1.0
+x &= 1
+}
+--- error type
+&= needs two ints, found a float and an int
+=== test_type_errors[\nfn main() {\nvar s = "a"\ns <<= 1\n}\n-<<= needs two ints, found a str and an int]
+--- src error
+
+fn main() {
+var s = "a"
+s <<= 1
+}
+--- error type
+<<= needs two ints, found a str and an int
+=== test_type_errors[fn f<T>(a: T, b: T) -> T { return a & b }\nfn main() { }-& needs two ints, found a T and a T]
+--- src error nonl
+fn f<T>(a: T, b: T) -> T { return a & b }
+fn main() { }
+--- error type
+& needs two ints, found a T and a T
+=== test_syntax_errors[\nfn main() {\nprint(0x1_0000_0000_0000_0000)\n}\n-0x1_0000_0000_0000_0000 does not fit in 64 bits]
+--- src error
+
+fn main() {
+print(0x1_0000_0000_0000_0000)
+}
+--- error syntax
+0x1_0000_0000_0000_0000 does not fit in 64 bits
+=== test_syntax_errors[\nfn main() {\nprint(1__000)\n}\n-misplaced _ in 1__000]
+--- src error
+
+fn main() {
+print(1__000)
+}
+--- error syntax
+misplaced _ in 1__000
+=== test_syntax_errors[\nfn main() {\nprint(100_)\n}\n-misplaced _ in 100_]
+--- src error
+
+fn main() {
+print(100_)
+}
+--- error syntax
+misplaced _ in 100_
+=== test_syntax_errors[\nfn main() {\nprint(0x_ff)\n}\n-misplaced _ in 0x_ff]
+--- src error
+
+fn main() {
+print(0x_ff)
+}
+--- error syntax
+misplaced _ in 0x_ff
+=== test_syntax_errors[\nfn main() {\nprint(1_.5)\n}\n-misplaced _ in 1_.5]
+--- src error
+
+fn main() {
+print(1_.5)
+}
+--- error syntax
+misplaced _ in 1_.5
+=== test_constant_counts_need_no_check
+--- file a.nls
+
+fn main() {
+var x = 5
+print(x << 3, x >> 3, x >>> 3, x & 1, x << x)
+}
+--- src run
+import std.os
+
+fn c_of(name: str) -> str {
+    let f = os.env("NLTEST_WORK").unwrap() + "/" + name
+    let env = "NEURALESE_STD=lib/std NEURALESE_RUNTIME=src/neuralese/runtime NEURALESE_PACKAGES= "
+    return os.run(env + os.env("NLSC").unwrap() + " c " + f + " " + f).unwrap().out
+}
+
+fn count(s: str, part: str) -> int { return s.split(part).len() - 1 }
+
+fn after(s: str, mark: str) -> str {
+    match s.find(mark) {
+        Some(i) => return s.slice(i + mark.len(), s.len())
+        None => return ""
+    }
+}
+
+fn main() {
+    let p = after(c_of("a.nls"), "/* -- program -- */")
+    print("checked shifts:", count(p, "nls_shl("), count(p, "nls_sar("), count(p, "nls_shr("))
+}
+--- out
+checked shifts: 1 0 0

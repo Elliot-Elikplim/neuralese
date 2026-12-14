@@ -1,0 +1,71 @@
+# The NLZ reference interpreter (neuralese run --interp, compiler/nlzi.nls; decision 0039). Each step runs example
+# kernels on seeded random inputs twice, natively and in the interpreter, through bin/neuralese, and checks that the
+# outputs agree (rtol 1e-3, atol 1e-4: the two add in different orders). The interpreter's own results are saved as
+# each output's shape, the sum of its absolute values and its largest absolute value, to three significant digits.
+
+=== examples_agree_with_the_native_backend
+timeout: 300
+--- src asan
+import std.fs
+import std.npy
+import std.os
+import std.strings
+
+fn env(name: str) -> str { return os.env(name).unwrap_or("") }
+
+fn sig3(x: float) -> str {
+    if x == 0.0 { return "0" }
+    let k = 2 - int(floor(log(abs(x)) / log(10.0)))
+    let p = pow(10.0, float(k))
+    let r = floor(x * p + 0.5) / p
+    if k <= 0 { return str(int(r)) }
+    let s = str(r)
+    return s
+}
+
+struct In { name: str, shape: [int], index: bool }
+
+fn run(file: str, ins: [In]) {
+    let work = env("NLTEST_WORK")
+    let tag = file.replace("/", "_")
+    var args = ""
+    var seed = 1
+    for i in ins {
+        let f = work + "/" + tag + "_" + i.name + ".npy"
+        var t: Tensor<f32> = Tensor.randn(i.shape, seed) * 0.5
+        if i.index { t = (Tensor.rand(i.shape, seed) * 2.0).relu() }
+        let _ = npy.write_f32(f, t).unwrap()
+        args = args + " " + i.name + "=" + f
+        seed = seed + 1
+    }
+    let cmd = "NEURALESE_NLSC=" + env("NLSC") + " bin/neuralese run examples/kernels/" + file + args
+    let a = os.run(cmd + " -o " + work + "/" + tag + "_native 2>&1").unwrap()
+    let b = os.run(cmd + " --interp -o " + work + "/" + tag + "_interp 2>&1").unwrap()
+    if a.code != 0 || b.code != 0 {
+        print(file + ": native exited " + str(a.code) + ", the interpreter " + str(b.code))
+        print(a.out + b.out)
+        return
+    }
+    for line in b.out.trim().split("\n") {
+        let name = line.split("/")[line.split("/").len() - 1].replace(".npy", "")
+        let y = npy.read_f32(line).unwrap()
+        let x = npy.read_f32(work + "/" + tag + "_native/" + name + ".npy").unwrap()
+        var agree = "agree"
+        if !x.allclose(y, 0.001, 0.0001) { agree = "DIFFER" }
+        print(file + " " + name + " " + str(y.shape()) + " " + agree + " abs sum " + sig3(y.abs().sum()) + " max " + sig3(y.abs().max()))
+    }
+}
+
+fn main() {
+    run("hello.nls", [In { name: "x", shape: [5], index: false }])
+    run("attention.nls", [In { name: "q", shape: [4, 16, 8], index: false }, In { name: "k", shape: [4, 16, 8], index: false },
+        In { name: "v", shape: [4, 16, 8], index: false }, In { name: "mask", shape: [16, 16], index: false }])
+    run("gated_rnn.nls", [In { name: "x", shape: [64, 32], index: false }, In { name: "Wz", shape: [32, 16], index: false },
+        In { name: "Wh", shape: [32, 16], index: false }])
+}
+--- env
+NLSC=$NLSC
+--- out
+hello.nls p [5] agree abs sum 1.0 max 0.415
+attention.nls o [4, 16, 8] agree abs sum 48.5 max 0.366
+gated_rnn.nls h [64, 16] agree abs sum 709 max 3.27

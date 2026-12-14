@@ -1,0 +1,22 @@
+# Two tasks that each give way to the other N times: the cost of a switch between tasks.
+import std.os
+
+fn main() {
+    let n = int(os.args()[1])
+    var count: [int] = [0]
+    let a = task(fn() {
+        for i in 0..n {
+            count[0] += 1
+            os.sleep_ms(0)
+        }
+    })
+    let b = task(fn() {
+        for i in 0..n {
+            count[0] += 1
+            os.sleep_ms(0)
+        }
+    })
+    a.await
+    b.await
+    print(count[0])
+}

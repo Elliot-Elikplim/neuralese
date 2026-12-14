@@ -1,0 +1,134 @@
+# The tests still written in Python (tests/**/test_*.py), run by nltest beside the cases until they are moved
+# (docs/decisions/0026-test-runner.md). pytest collects them once; nltest runs each test file as a pytest process of
+# its own, several at once, the slowest first by the last run's times. tests/conftest.py writes each
+# test's outcome to the file NLTEST_PYRESULTS names, and nltest reports it with the cases.
+
+import std.os
+import std.fs
+import std.strings
+import check
+
+pub struct Chunk { file: str, ids: [str], est: int, group: str }
+
+pub struct Row { id: str, status: str, ms: int, message: str }
+
+pub struct Collected { ids: [str], error: str }
+
+# The node ids pytest collects with these arguments, or the text it printed when collecting failed.
+pub fn collect(root: str, python: str, args: [str], scratch: str) -> Result<Collected, str> {
+    let out = fs.join(scratch, "collect.txt")
+    var cmd = "cd " + check.quote(root) + " && " + python + " -m pytest --collect-only -q -p no:cacheprovider"
+    for a in args { cmd = cmd + " " + check.quote(a) }
+    let r = os.run(cmd + " > " + check.quote(out) + " 2>&1; echo $?")?
+    let code = int(r.out.trim())
+    let text = fs.read(out)?
+    var ids: [str] = []
+    for ln in text.split("\n") {
+        if ln.starts_with("tests/") && ln.contains(".py::") { ids.push(ln) }
+    }
+    # 0: collected; 5: nothing to collect (every test filtered out)
+    if code != 0 && code != 5 { return Ok(Collected { ids: ids, error: text }) }
+    return Ok(Collected { ids: ids, error: "" })
+}
+
+fn file_of(id: str) -> str {
+    match id.find("::") {
+        Some(i) => return id.slice(0, i)
+        None => return id
+    }
+}
+
+# Tests that check for files every run leaves in /dev/shm (tests/collectives) see each other's: one chunk of them at
+# a time.
+fn group_of(file: str) -> str {
+    if file.starts_with("tests/collectives/") { return "collectives" }
+    return ""
+}
+
+# One chunk per file, with its estimated time from the last run (2 s for a test not yet timed). A file is never
+# split: some test files keep state between their tests (a random generator made once for the module), so a test
+# that starts in a fresh process would see other values than it does after the tests before it. A file whose tests
+# are independent says so with the line "# nltest: one process per test", and then each of its tests is a chunk.
+pub fn chunks(root: str, ids: [str], durations: {str: int}) -> [Chunk] {
+    var out: [Chunk] = []
+    var cur = Chunk { file: "", ids: [], est: 0, group: "" }
+    var split: {str: bool} = {}
+    for id in ids {
+        let f = file_of(id)
+        let ms = durations.get(id, 2000)
+        if !split.has(f) { split[f] = fs.read(fs.join(root, f)).unwrap_or("").contains("\n# nltest: one process per test\n") }
+        if cur.ids.len() > 0 && (f != cur.file || split[f]) {
+            out.push(cur)
+            cur = Chunk { file: "", ids: [], est: 0, group: "" }
+        }
+        if cur.ids.len() == 0 { cur = Chunk { file: f, ids: [], est: 0, group: group_of(f) } }
+        cur.ids.push(id)
+        cur.est = cur.est + ms
+    }
+    if cur.ids.len() > 0 { out.push(cur) }
+    return out
+}
+
+# The shell command that runs a chunk: its ids from a file (pytest reads @FILE), output to log, results to rows.
+pub fn command(root: str, python: str, c: Chunk, tag: str) -> Result<str, str> {
+    var lines: [str] = []
+    for id in c.ids { lines.push(id + "\n") }
+    let _ = fs.write(tag + ".ids", strings.join(lines, ""))?
+    return Ok(
+        "cd " + check.quote(root) + " && NLTEST_PYRESULTS=" + check.quote(tag + ".rows") + " exec " + python +
+        " -m pytest -q -p no:cacheprovider @" + check.quote(tag + ".ids") + " > " + check.quote(tag + ".log") + " 2>&1"
+    )
+}
+
+fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s }
+    var parts: [str] = []
+    let cs = s.chars()
+    var i = 0
+    while i < cs.len() {
+        if cs[i] == "\\" && i + 1 < cs.len() {
+            let n = cs[i + 1]
+            if n == "n" { parts.push("\n") } else if n == "t" { parts.push("\t") } else if n == "r" { parts.push("\r") } else { parts.push(n) }
+            i += 2
+        } else {
+            parts.push(cs[i])
+            i += 1
+        }
+    }
+    return strings.join(parts, "")
+}
+
+pub fn rows(tag: str) -> [Row] {
+    var out: [Row] = []
+    match fs.read(tag + ".rows") {
+        Err(_) => {}
+        Ok(text) => {
+            for ln in text.split("\n") {
+                let p = ln.split("\t")
+                if p.len() == 4 {
+                    var ms = 0
+                    match strings.parse_int(p[2]) {
+                        Some(v) => { ms = v }
+                        None => {}
+                    }
+                    out.push(Row { id: unescape(p[0]), status: p[1], ms: ms, message: unescape(p[3]) })
+                }
+            }
+        }
+    }
+    return out
+}
+
+# The end of the chunk's pytest output, for a chunk that ended without results for every test.
+pub fn log_tail(tag: str) -> str {
+    match fs.read(tag + ".log") {
+        Err(_) => return ""
+        Ok(t) => {
+            let lines = t.split("\n")
+            if lines.len() <= 30 { return t }
+            var parts: [str] = []
+            for i in lines.len() - 30..lines.len() { parts.push(lines[i]) }
+            return strings.join(parts, "\n")
+        }
+    }
+}

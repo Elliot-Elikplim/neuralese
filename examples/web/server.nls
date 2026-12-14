@@ -1,0 +1,26 @@
+import std.http
+import std.os
+import std.strings
+
+fn route(req: http.Request, hits: [int]) -> http.Response {
+    hits[0] += 1
+    if req.path == "/" { return http.text(200, "hello from neuralese\n") }
+    if req.path == "/echo" && req.method == "POST" { return http.json(200, "{\"got\": " + str(req.body.len()) + "}") }
+    if req.path == "/greet" { return http.html(200, "<p>hi " + req.param("name").unwrap_or("stranger") + "</p>") }
+    if req.path == "/count" { return http.text(200, str(hits[0]) + "\n") }
+    if req.path == "/old" { return http.redirect("/") }
+    return http.not_found()
+}
+
+fn main() {
+    let args = os.args()
+    let port = strings.parse_int(args[1]).unwrap()
+    var workers = 1
+    if args.len() > 2 { workers = strings.parse_int(args[2]).unwrap() }
+    let hits = [0]
+    print("listening on", port)
+    match http.serve_workers(port, workers, fn(req) => route(req, hits)) {
+        Ok(_) => print("done")
+        Err(e) => print("error:", e)
+    }
+}

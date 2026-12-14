@@ -1,0 +1,183 @@
+# std.kernels: run a tensor kernel program (a file without fn main()) natively from a program.
+#
+#   import std.kernels
+#   let k = kernels.compile_c(c_source)?        # the C that `neuralese c kernel.nls` writes; built once, cached
+#   let outs = k.run({"x": x, "w": w})?         # {name: Tensor<f32>}, one entry for each output
+#
+# The C is built into a shared library with the system C compiler (cc, or $CC) under $NEURALESE_CACHE (or the
+# system's temporary directory), named by the hash of the source, and opened with dlopen. A program that uses
+# all_to_all or all_reduce_sum runs in std.dist's group: under `neuralese launch -n N`, rank r's program exchanges
+# with the other ranks' programs; started on its own, it is a group of one.
+
+import std.crypto
+import std.fs
+import std.json
+import std.os
+import std.path
+import std.strings
+
+extern fn nls_kernels_open(file: str) -> int
+extern fn nls_kernels_error() -> str
+extern fn nls_kernels_meta(h: int) -> str
+extern fn nls_kernels_arg(h: int, out: int, k: int, t: Tensor<f32>) -> bool
+extern fn nls_kernels_run(h: int) -> int
+extern fn nls_kernels_close(h: int)
+
+# An input or output: its name and shape.
+pub struct Arg {
+    name: str
+    shape: [int]
+}
+
+pub struct Program {
+    h: int
+    inputs: [Arg]    # what the program takes, in order
+    outputs: [Arg]   # what it gives, in order
+}
+
+fn shape_str(s: [int]) -> str {
+    var parts: [str] = []
+    for d in s { parts.push(str(d)) }
+    return "[" + strings.join(parts, ", ") + "]"
+}
+
+# x broadcast to shape as NumPy broadcasts (a scalar or size-1 axes), as a contiguous f32 tensor.
+fn fit(name: str, x: Tensor<f32>, shape: [int]) -> Result<Tensor<f32>, str> {
+    let have = x.shape()
+    if have.len() > shape.len() {
+        return Err("input " + name + " has shape " + shape_str(have) + ", the program takes " + shape_str(shape))
+    }
+    let pad = shape.len() - have.len()
+    for i in 0..have.len() {
+        if have[i] != 1 && have[i] != shape[pad + i] {
+            return Err("input " + name + " has shape " + shape_str(have) + ", the program takes " + shape_str(shape))
+        }
+    }
+    var lead: [int] = []
+    for i in 0..pad { lead.push(1) }
+    for d in have { lead.push(d) }
+    return Ok(x.reshape(lead).expand(shape).contiguous())
+}
+
+# What a nonzero return code of the program means.
+fn error_text(rc: int) -> str {
+    let known = ["negative loop count", "gather index out of range", "out of memory", "a collective failed",
+                 "all_to_all splits an axis that does not divide by the number of ranks"]
+    if rc < 0 && -rc <= known.len() { return known[-rc - 1] }
+    return "error " + str(rc)
+}
+
+impl Program {
+    # Run the program on the named inputs (each broadcast to its shape): the outputs by name.
+    pub fn run(self, ins: {str: Tensor<f32>}) -> Result<{str: Tensor<f32>}, str> {
+        var held: [Tensor<f32>] = []
+        for k in 0..self.inputs.len() {
+            let a = self.inputs[k]
+            if !ins.has(a.name) { return Err("missing input " + a.name) }
+            let t = fit(a.name, ins[a.name], a.shape)?
+            held.push(t)
+            let _ = nls_kernels_arg(self.h, 0, k, t)
+        }
+        var outs: {str: Tensor<f32>} = {}
+        for k in 0..self.outputs.len() {
+            let a = self.outputs[k]
+            let t: Tensor<f32> = Tensor.zeros(a.shape)
+            outs[a.name] = t
+            let _ = nls_kernels_arg(self.h, 1, k, t)
+        }
+        let rc = nls_kernels_run(self.h)
+        if rc == 0 { return Ok(outs) }
+        return Err(error_text(rc))
+    }
+
+    # Close the library. The program can't run after this.
+    pub fn close(self) { nls_kernels_close(self.h) }
+}
+
+fn args(v: json.Json, what: str) -> Result<[Arg], str> {
+    var out: [Arg] = []
+    match v.get(what) {
+        None => return Err("the program's description has no " + what)
+        Some(xs) => {
+            for x in xs.as_list().unwrap_or([]) {
+                let pair = x.as_list().unwrap_or([])
+                if pair.len() != 2 { return Err("the program's description is not as expected") }
+                var shape: [int] = []
+                for d in pair[1].as_list().unwrap_or([]) { shape.push(d.as_int().unwrap_or(0)) }
+                out.push(Arg { name: pair[0].as_str().unwrap_or(""), shape: shape })
+            }
+        }
+    }
+    return Ok(out)
+}
+
+# Open a kernel program built as a shared library.
+pub fn load(so: str) -> Result<Program, str> {
+    let h = nls_kernels_open(so)
+    if h == 0 { return Err(nls_kernels_error()) }
+    match json.parse(nls_kernels_meta(h)) {
+        Err(e) => {
+            nls_kernels_close(h)
+            return Err("the program's description is not JSON: " + e)
+        }
+        Ok(m) => {
+            match args(m, "inputs") {
+                Err(e) => {
+                    nls_kernels_close(h)
+                    return Err(e)
+                }
+                Ok(ins) => {
+                    match args(m, "outputs") {
+                        Err(e) => {
+                            nls_kernels_close(h)
+                            return Err(e)
+                        }
+                        Ok(outs) => return Ok(Program { h: h, inputs: ins, outputs: outs })
+                    }
+                }
+            }
+        }
+    }
+}
+
+# Where built programs are kept: $NEURALESE_CACHE, or neuralese-cache in the system's temporary directory.
+pub fn cache_dir() -> str {
+    match os.env("NEURALESE_CACHE") {
+        Some(d) => { if d != "" { return d } }
+        None => {}
+    }
+    var tmp = "/tmp"
+    match os.env("TMPDIR") {
+        Some(d) => { if d != "" { tmp = d } }
+        None => {}
+    }
+    return path.join(tmp, "neuralese-cache")
+}
+
+fn quote(s: str) -> str { return "'" + s.replace("'", "'\\''") + "'" }
+
+# Build the C of a kernel program into a shared library (once: the library is named by the source's hash) and open
+# it. The flags are the native backend's: -O3 -march=native -fopenmp.
+pub fn compile_c(source: str) -> Result<Program, str> {
+    let dir = cache_dir()
+    let _ = fs.mkdir(dir)
+    var cc = "cc"
+    match os.env("CC") {
+        Some(c) => { if c != "" { cc = c } }
+        None => {}
+    }
+    let flags = "-O3 -march=native -fopenmp -fPIC -shared"
+    let key = crypto.sha256(bytes(source + " " + flags)).hex().slice(0, 16)
+    let so = path.join(dir, "nls_" + key + ".so")
+    if !fs.is_file(so) {
+        # Names of this process's own: several ranks may build the same program at once.
+        let tmp = "." + str(os.pid()) + ".tmp"
+        let c = path.join(dir, "nls_" + key + ".c")
+        let _ = fs.write(c + tmp, source)?
+        let _ = fs.rename(c + tmp, c)?
+        let r = os.run(cc + " " + flags + " " + quote(c) + " -o " + quote(so + tmp) + " -lm 2>&1")?
+        if r.code != 0 { return Err("C compiler failed:\n" + r.out) }
+        let _ = fs.rename(so + tmp, so)?
+    }
+    return load(so)
+}

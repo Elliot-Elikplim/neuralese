@@ -1,0 +1,1237 @@
+# PTX from checked kernels (docs/decisions/0012-gpu.md). One module per program: every kernel, plus nls_err, the
+# record a failing check writes. Every value gets a fresh virtual register and the driver's compiler allocates
+# real ones. Bools are 32-bit registers holding 0 or 1. Integer checks match the CPU (nls_core.h): overflow in
+# + - * / and unary -, division by zero, shift counts out of range, float to int out of range, index out of range.
+#
+# A failing check jumps to an error block that stores the check's site number and up to two values into nls_err
+# (only the first failure is kept, by compare-and-swap) and ends the thread. The host reads nls_err when it waits
+# for the GPU and prints the site's message (Site.msg, a printf format taking the two values as long long).
+#
+# Decision 0014: a @device function is a .func that takes and returns its values through .param space and is called
+# with call.uni; a failed check in one ends the thread with exit. A shared array is a .shared variable of the kernel
+# that declares it, and barrier() is bar.sync 0.
+
+import std.strings
+import kir
+
+pub struct Site { line: int, msg: str }
+pub struct Module { text: str, sites: [Site] }
+
+fn sfx(t: str) -> str {
+    if t == "i32" { return "s32" }
+    if t == "i64" { return "s64" }
+    if t == "bool" { return "u32" }
+    return t
+}
+
+# How an array element of type e is loaded and stored: an f16, bf16 or FP8 element as its unsigned code, into and
+# from a 32-bit register (zero-extended on load, the low bits on store).
+fn mem_sfx(e: str) -> str {
+    if e == "f16" || e == "bf16" { return "u16" }
+    if e == "f8e4m3" || e == "f8e5m2" { return "u8" }
+    return sfx(e)
+}
+
+fn bw(t: str) -> str {
+    if t == "i64" || t == "f64" { return "b64" }
+    return "b32"
+}
+
+fn size(t: str) -> int {
+    if t == "i64" || t == "f64" { return 8 }
+    return 4
+}
+
+fn width(t: str) -> int {
+    if t == "i64" { return 64 }
+    return 32
+}
+
+fn min_hex(t: str) -> str {
+    if t == "i64" { return "0x8000000000000000" }
+    return "0x80000000"
+}
+
+fn axis(a: int) -> str {
+    if a == 0 { return "x" }
+    if a == 1 { return "y" }
+    return "z"
+}
+
+fn special_reg(name: str) -> str {
+    if name == "thread_id" { return "%tid" }
+    if name == "block_id" { return "%ctaid" }
+    if name == "block_dim" { return "%ntid" }
+    return "%nctaid"
+}
+
+# A check's message as the CPU's tensor operations put it (runtime/nls_tensor.h), for fuse.nls's kernels.
+fn tensor_msg(msg: str) -> str {
+    for op in ["+", "-", "*", "/"] {
+        if msg == "integer overflow in " + op { return "integer overflow in tensor " + op }
+    }
+    if msg == "division by zero" { return "division by zero in a tensor" }
+    return msg
+}
+
+# -- ranges: which checks can never fail ---------------------------------------------------------------------------
+# A check is left out only when the values that reach it are known to pass it on every run (docs/decisions/0016-own-
+# gemm.md, step 4): an add, subtract, multiply, negation or cast whose result always fits its type, a division by a
+# divisor that is never 0 or -1, a shift count always in range, a shared array index always inside the array. The
+# range of an integer expression is worked out from literals, the GPU's limits on thread and block numbers, tensor
+# counts, and locals never assigned after their let (or loop counters never assigned in their loop). Anything else is
+# unknown, and its check stays. Bounds are kept within -2^61 .. 2^61, so working them out never overflows.
+
+struct Rng { ok: bool, lo: int, hi: int }
+
+fn lim() -> int { return 2305843009213693952 }      # 2^61
+fn unknown() -> Rng { return Rng { ok: false, lo: 0, hi: 0 } }
+fn known(lo: int, hi: int) -> Rng {
+    if lo > hi || lo < 0 - lim() || hi > lim() { return unknown() }
+    return Rng { ok: true, lo: lo, hi: hi }
+}
+fn imin(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+fn imax(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+fn iabs(a: int) -> int {
+    if a < 0 { return 0 - a }
+    return a
+}
+
+# Whether every value in r fits type t. Bounds stay within +-2^61, so every known range fits i64; any other type
+# (one kernels may get later) is false until it is added here, so its checks stay.
+fn fits(r: Rng, t: str) -> bool {
+    if !r.ok { return false }
+    if t == "i32" { return r.lo >= -2147483648 && r.hi <= 2147483647 }
+    return t == "i64"
+}
+
+fn rng_mul(a: Rng, b: Rng) -> Rng {
+    if !a.ok || !b.ok { return unknown() }
+    let m = imax(iabs(a.lo), iabs(a.hi))
+    let n = imax(iabs(b.lo), iabs(b.hi))
+    if m == 0 || n == 0 { return known(0, 0) }
+    if m > lim() / n { return unknown() }
+    let p1 = a.lo * b.lo
+    let p2 = a.lo * b.hi
+    let p3 = a.hi * b.lo
+    let p4 = a.hi * b.hi
+    return known(imin(imin(p1, p2), imin(p3, p4)), imax(imax(p1, p2), imax(p3, p4)))
+}
+
+fn rng_binary(op: str, a: Rng, b: Rng) -> Rng {
+    if op == "*" { return rng_mul(a, b) }
+    if op == "&" {
+        if a.ok && a.lo >= 0 && b.ok && b.lo >= 0 { return known(0, imin(a.hi, b.hi)) }
+        if a.ok && a.lo >= 0 { return known(0, a.hi) }
+        if b.ok && b.lo >= 0 { return known(0, b.hi) }
+        return unknown()
+    }
+    if !a.ok || !b.ok { return unknown() }
+    if op == "+" { return known(a.lo + b.lo, a.hi + b.hi) }
+    if op == "-" { return known(a.lo - b.hi, a.hi - b.lo) }
+    if op == "/" && b.lo > 0 && a.lo >= 0 { return known(a.lo / b.hi, a.hi / b.lo) }
+    if op == "%" && b.lo > 0 {
+        if a.lo >= 0 { return known(0, imin(a.hi, b.hi - 1)) }
+        return known(1 - b.hi, b.hi - 1)                # the remainder takes the dividend's sign
+    }
+    if (op == ">>" || op == ">>>") && a.lo >= 0 && b.lo >= 0 { return known(0, a.hi) }
+    return unknown()
+}
+
+# The range of thread_id, block_dim, block_id, grid_dim and global_id on axis a: CUDA's limits on every GPU it runs
+# on (blocks of at most 1024 threads, 64 along z; grids of 2^31 - 1 blocks along x, 65,535 along y and z), which the
+# runtime also checks against the GPU's own before each launch.
+fn rng_special(name: str, a: int) -> Rng {
+    var tmax = 1024
+    var gmax = 2147483647
+    if a == 2 { tmax = 64 }
+    if a > 0 { gmax = 65535 }
+    if name == "thread_id" { return known(0, tmax - 1) }
+    if name == "block_dim" { return known(1, tmax) }
+    if name == "block_id" { return known(0, gmax - 1) }
+    if name == "grid_dim" { return known(1, gmax) }
+    return known(0, (gmax - 1) * tmax + tmax - 1)       # global_id
+}
+
+# The names the statements assign after their let (KSet), loops and branches included.
+fn assigned(ss: [kir.KS]) -> [str] {
+    var out: [str] = []
+    for s in ss {
+        var subs: [[kir.KS]] = []
+        match s {
+            KSet(u, _, _) => out.push(u)
+            KIf(_, a, b, _) => { subs.push(a); subs.push(b) }
+            KWhile(_, b, _) => subs.push(b)
+            KFor(_, _, _, b, _) => subs.push(b)
+            _ => {}
+        }
+        for b in subs { for u in assigned(b) { out.push(u) } }
+    }
+    return out
+}
+
+struct Emit {
+    body: [str]
+    errs: [str]
+    sites: [Site]
+    first_site: int
+    shown: str
+    kind: str               # "kernel" or "device function", for messages
+    tensor_msgs: bool       # the CPU's tensor messages for integer checks (kir.KFunc)
+    nr: int
+    nrd: int
+    nf: int
+    nfd: int
+    np: int
+    nl: int
+    vars: {str: str}
+    bases: {str: str}       # tensor parameter -> register with its global address
+    counts: {str: str}      # tensor parameter -> register with its element count
+    loops: [[str]]          # [break label, continue label], innermost last
+    rlo: {str: int}         # locals with a known range (see "ranges" above): lowest value
+    rhi: {str: int}         # and highest
+    set: {str: bool}        # locals assigned after their let: their range is unknown
+    shn: {str: int}         # shared array -> its element count
+}
+
+fn new_emit(shown: str, kind: str, first_site: int, tensor_msgs: bool, body: [kir.KS]) -> Emit {
+    var v: {str: str} = {}
+    var b: {str: str} = {}
+    var c: {str: str} = {}
+    var lp: [[str]] = []
+    var e: [str] = []
+    var e2: [str] = []
+    var s: [Site] = []
+    var lo: {str: int} = {}
+    var hi: {str: int} = {}
+    var st: {str: bool} = {}
+    for u in assigned(body) { st[u] = true }
+    var sh: {str: int} = {}
+    return Emit { body: e, errs: e2, sites: s, first_site: first_site, shown: shown, kind: kind,
+                  tensor_msgs: tensor_msgs, nr: 0, nrd: 0, nf: 0, nfd: 0,
+                  np: 0, nl: 0, vars: v, bases: b, counts: c, loops: lp, rlo: lo, rhi: hi, set: st, shn: sh }
+}
+
+impl Emit {
+    fn o(var self, line: str) { self.body.push("\t" + line + ";") }
+    fn label(var self, l: str) { self.body.push(l + ":") }
+
+    fn reg(var self, t: str) -> str {
+        if t == "i64" {
+            self.nrd += 1
+            return "%rd" + str(self.nrd)
+        }
+        if t == "f32" {
+            self.nf += 1
+            return "%f" + str(self.nf)
+        }
+        if t == "f64" {
+            self.nfd += 1
+            return "%fd" + str(self.nfd)
+        }
+        self.nr += 1
+        return "%r" + str(self.nr)
+    }
+
+    fn pred(var self) -> str {
+        self.np += 1
+        return "%p" + str(self.np)
+    }
+
+    fn new_label(var self, what: str) -> str {
+        self.nl += 1
+        return "$L" + what + str(self.nl)
+    }
+
+    # A check that fails when p is true: msg (with %lld for a and b, the registers given, i64 or i32) at line.
+    # What overflow in unary - (and abs) says.
+    fn neg_msg(self) -> str {
+        if self.tensor_msgs { return "integer overflow in a tensor" }
+        return "integer overflow in -"
+    }
+
+    # Stop with msg at line when predicate p holds; always when p is "".
+    fn fail_if(var self, p: str, line: int, msg: str, vals: [str], vtypes: [str]) {
+        let site = self.first_site + self.sites.len()
+        if self.tensor_msgs {
+            self.sites.push(Site { line: line, msg: tensor_msg(msg) })
+        } else {
+            self.sites.push(Site { line: line, msg: msg + " (in " + self.kind + " " + self.shown + ")" })
+        }
+        let l = self.new_label("err")
+        if p == "" { self.o("bra.uni " + l) } else { self.o("@" + p + " bra " + l) }
+        self.errs.push(l + ":")
+        self.errs.push("\tmov.u64 %rd_es, " + str(site + 1) + ";")
+        var slots = ["%rd_ea", "%rd_eb"]
+        var i = 0
+        while i < 2 {
+            if i < vals.len() {
+                if vtypes[i] == "i64" { self.errs.push("\tmov.b64 " + slots[i] + ", " + vals[i] + ";") }
+                else { self.errs.push("\tcvt.s64.s32 " + slots[i] + ", " + vals[i] + ";") }
+            } else {
+                self.errs.push("\tmov.u64 " + slots[i] + ", 0;")
+            }
+            i += 1
+        }
+        self.errs.push("\tbra.uni $Lfail;")
+    }
+
+    # The values an integer expression can have on any run ("ranges" above); unknown for anything else.
+    fn range_of(self, e: kir.K) -> Rng {
+        match e {
+            KLit(v, t, _) => {
+                if !kir.is_int(t) { return unknown() }
+                match strings.parse_int(v) {
+                    Some(n) => return known(n, n)
+                    None => return unknown()
+                }
+            }
+            KVar(u, t, _) => {
+                if kir.is_int(t) && self.rlo.has(u) { return known(self.rlo[u], self.rhi[u]) }
+                return unknown()
+            }
+            KUnary(op, xs, t, _) => {
+                let a = self.range_of(xs[0])
+                if op == "-" && kir.is_int(t) && a.ok { return known(0 - a.hi, 0 - a.lo) }
+                return unknown()
+            }
+            KBinary(op, xs, t, _) => {
+                if !kir.is_int(t) { return unknown() }
+                return rng_binary(op, self.range_of(xs[0]), self.range_of(xs[1]))
+            }
+            KCast(to, xs, _) => {
+                let from = kir.ty_of(xs[0])
+                if !kir.is_int(from) || !kir.is_int(to) { return unknown() }
+                let a = self.range_of(xs[0])
+                if fits(a, to) { return a }
+                return unknown()
+            }
+            KLen(_, _) => return known(0, lim())
+            KSpecial(name, a, _) => return rng_special(name, a)
+            KMath(f, xs, t, _) => {
+                if !kir.is_int(t) { return unknown() }
+                let a = self.range_of(xs[0])
+                if !a.ok { return unknown() }
+                if f == "abs" { return known(imax(0, imax(0 - a.hi, a.lo)), imax(0 - a.lo, a.hi)) }
+                if f == "min" || f == "max" {
+                    let b = self.range_of(xs[1])
+                    if !b.ok { return unknown() }
+                    if f == "min" { return known(imin(a.lo, b.lo), imin(a.hi, b.hi)) }
+                    return known(imax(a.lo, b.lo), imax(a.hi, b.hi))
+                }
+                return unknown()
+            }
+            _ => return unknown()
+        }
+    }
+
+    # Whether indexes in r, plus up to extra more, always fall inside array tn: only shared arrays have a count known
+    # when the kernel is compiled.
+    fn inside(self, tn: str, r: Rng, extra: int) -> bool {
+        return self.shn.has(tn) && r.ok && r.lo >= 0 && r.hi + extra < self.shn[tn]
+    }
+
+    # Remember u's range when it is never assigned after its let, so later uses of it are known.
+    fn note_range(var self, u: str, r: Rng) {
+        if r.ok && !self.set.has(u) {
+            self.rlo[u] = r.lo
+            self.rhi[u] = r.hi
+        }
+    }
+
+    fn expr(var self, e: kir.K) -> str {
+        match e {
+            KLit(v, t, _) => {
+                let r = self.reg(t)
+                self.o("mov." + sfx(t) + " " + r + ", " + v)
+                return r
+            }
+            KVar(u, _, _) => return self.vars[u]
+            KUnary(op, xs, t, l) => {
+                let a = self.expr(xs[0])
+                let r = self.reg(t)
+                if op == "!" {
+                    self.o("xor.b32 " + r + ", " + a + ", 1")
+                    return r
+                }
+                if op == "~" {
+                    self.o("not." + bw(t) + " " + r + ", " + a)
+                    return r
+                }
+                if kir.is_int(t) && !fits(self.range_of(e), t) {
+                    let p = self.pred()
+                    self.o("setp.eq." + bw(t) + " " + p + ", " + a + ", " + min_hex(t))
+                    self.fail_if(p, l, self.neg_msg(), [], [])
+                }
+                self.o("neg." + sfx(t) + " " + r + ", " + a)
+                return r
+            }
+            KBinary(op, xs, t, l) => {
+                let a = self.expr(xs[0])
+                let b = self.expr(xs[1])
+                if kir.is_float(t) {
+                    let r = self.reg(t)
+                    var name = "add"
+                    if op == "-" { name = "sub" }
+                    if op == "*" { name = "mul" }
+                    if op == "/" { name = "div" }
+                    self.o(name + ".rn." + t + " " + r + ", " + a + ", " + b)
+                    return r
+                }
+                return self.int_binary(op, a, b, t, l, self.range_of(xs[0]), self.range_of(xs[1]))
+            }
+            KCmp(op, xs, t, _) => {
+                let a = self.expr(xs[0])
+                let b = self.expr(xs[1])
+                var c = op
+                if op == "==" { c = "eq" }
+                if op == "!=" { c = "ne" }
+                if op == "<" { c = "lt" }
+                if op == ">" { c = "gt" }
+                if op == "<=" { c = "le" }
+                if op == ">=" { c = "ge" }
+                if kir.is_float(t) && c == "ne" { c = "neu" }   # NaN != NaN is true, as in C
+                let p = self.pred()
+                self.o("setp." + c + "." + sfx(t) + " " + p + ", " + a + ", " + b)
+                let r = self.reg("bool")
+                self.o("selp.u32 " + r + ", 1, 0, " + p)
+                return r
+            }
+            KLogic(op, xs, _) => {
+                let r = self.reg("bool")
+                let a = self.expr(xs[0])
+                self.o("mov.b32 " + r + ", " + a)
+                let done = self.new_label("sc")
+                let p = self.pred()
+                if op == "&&" { self.o("setp.eq.u32 " + p + ", " + r + ", 0") }
+                else { self.o("setp.ne.u32 " + p + ", " + r + ", 0") }
+                self.o("@" + p + " bra " + done)
+                let b = self.expr(xs[1])
+                self.o("mov.b32 " + r + ", " + b)
+                self.label(done)
+                return r
+            }
+            KCast(to, xs, l) => return self.cast(to, xs[0], l)
+            KIndex(tn, xs, t, l) => {
+                let addr = self.address(tn, xs[0], t, l)
+                let r = self.reg(t)
+                self.o("ld." + space(tn) + "." + mem_sfx(kir.elem(self.tensor_type(tn))) + " " + r + ", [" + addr + "]")
+                return r
+            }
+            KLen(tn, _) => return self.counts[tn]
+            KSpecial(name, a, _) => {
+                let x = axis(a)
+                if name == "global_id" {
+                    let b = self.reg("i32")
+                    let d = self.reg("i32")
+                    let t = self.reg("i32")
+                    self.o("mov.u32 " + b + ", %ctaid." + x)
+                    self.o("mov.u32 " + d + ", %ntid." + x)
+                    self.o("mov.u32 " + t + ", %tid." + x)
+                    let t64 = self.reg("i64")
+                    self.o("cvt.u64.u32 " + t64 + ", " + t)
+                    let r = self.reg("i64")
+                    self.o("mad.wide.u32 " + r + ", " + b + ", " + d + ", " + t64)
+                    return r
+                }
+                let s = self.reg("i32")
+                self.o("mov.u32 " + s + ", " + special_reg(name) + "." + x)
+                let r = self.reg("i64")
+                self.o("cvt.u64.u32 " + r + ", " + s)
+                return r
+            }
+            KCall(name, xs, t, _) => {
+                var vals: [str] = []
+                for x in xs { vals.push(self.expr(x)) }
+                let r = self.reg(t)
+                self.body.push("\t{")
+                var names: [str] = []
+                for i in 0..xs.len() {
+                    let pt = ptype(kir.ty_of(xs[i]))
+                    let pn = "$a" + str(i)
+                    self.o(".param ." + pt + " " + pn)
+                    self.o("st.param." + pt + " [" + pn + "], " + vals[i])
+                    names.push(pn)
+                }
+                self.o(".param ." + ptype(t) + " $r")
+                self.o("call.uni ($r), " + name + ", (" + strings.join(names, ", ") + ")")
+                self.o("ld.param." + ptype(t) + " " + r + ", [$r]")
+                self.body.push("\t}")
+                return r
+            }
+            KMath(f, xs, t, l) => {
+                let a = self.expr(xs[0])
+                let r = self.reg(t)
+                if f == "f32_bits" || f == "f32_from_bits" || f == "f64_bits" || f == "f64_from_bits" {
+                    self.o("mov." + bw(t) + " " + r + ", " + a)
+                    return r
+                }
+                if f == "fma" {
+                    let b = self.expr(xs[1])
+                    let c = self.expr(xs[2])
+                    self.o("fma.rn." + t + " " + r + ", " + a + ", " + b + ", " + c)
+                    return r
+                }
+                if f == "min" || f == "max" {
+                    let b = self.expr(xs[1])
+                    self.o(f + "." + sfx(t) + " " + r + ", " + a + ", " + b)
+                    return r
+                }
+                if f == "abs" {
+                    if kir.is_int(t) && !fits(self.range_of(e), t) {
+                        let p = self.pred()
+                        self.o("setp.eq." + bw(t) + " " + p + ", " + a + ", " + min_hex(t))
+                        self.fail_if(p, l, self.neg_msg(), [], [])
+                    }
+                    self.o("abs." + sfx(t) + " " + r + ", " + a)
+                    return r
+                }
+                if f == "sqrt" { self.o("sqrt.rn." + t + " " + r + ", " + a) }
+                if f == "floor" { self.o("cvt.rmi." + t + "." + t + " " + r + ", " + a) }
+                if f == "ceil" { self.o("cvt.rpi." + t + "." + t + " " + r + ", " + a) }
+                return r
+            }
+        }
+    }
+
+    # The global address of tensor tn's element at index x, after checking the index against the count.
+    fn address(var self, tn: str, x: kir.K, t: str, l: int) -> str {
+        let i = self.expr(x)
+        let n = self.counts[tn]
+        if !self.inside(tn, self.range_of(x), 0) {
+            let p = self.pred()
+            self.o("setp.ge.u64 " + p + ", " + i + ", " + n)
+            self.fail_if(p, l, "index %lld is out of range for " + kir.shown_array(tn) + " of %lld elements", [i, n],
+                         ["i64", "i64"])
+        }
+        let b = kir.elem_bytes(kir.elem(self.tensor_type(tn)))
+        var off = i
+        if b > 1 {
+            off = self.reg("i64")
+            var sh = 1
+            if b == 4 { sh = 2 }
+            if b == 8 { sh = 3 }
+            self.o("shl.b64 " + off + ", " + i + ", " + str(sh))
+        }
+        let addr = self.reg("i64")
+        self.o("add.s64 " + addr + ", " + self.bases[tn] + ", " + off)
+        return addr
+    }
+
+    # The address of tensor tn's elements base .. base + 3 for one vector access, after checking base + 3 against
+    # the count. base is a multiple of 4 and the tensor starts on a 16-byte boundary (GPU tensors start at their
+    # storage), so the access is aligned.
+    fn address4(var self, tn: str, b: kir.K, t: str, l: int) -> str {
+        let i = self.expr(b)
+        let n = self.counts[tn]
+        if !self.inside(tn, self.range_of(b), 3) {
+            let last = self.reg("i64")
+            self.o("add.s64 " + last + ", " + i + ", 3")
+            let p = self.pred()
+            self.o("setp.ge.u64 " + p + ", " + last + ", " + n)
+            self.fail_if(p, l, "index %lld is out of range for " + kir.shown_array(tn) + " of %lld elements", [last, n],
+                         ["i64", "i64"])
+        }
+        let off = self.reg("i64")
+        var sh = 2
+        if size(t) == 8 { sh = 3 }
+        self.o("shl.b64 " + off + ", " + i + ", " + str(sh))
+        let addr = self.reg("i64")
+        self.o("add.s64 " + addr + ", " + self.bases[tn] + ", " + off)
+        return addr
+    }
+
+    # ra and rb are the operands' ranges: a check they show can never fail is left out.
+    fn int_binary(var self, op: str, a: str, b: str, t: str, l: int, ra: Rng, rb: Rng) -> str {
+        let s = sfx(t)
+        let w = bw(t)
+        let r = self.reg(t)
+        if (op == "+" || op == "-" || op == "*") && fits(rng_binary(op, ra, rb), t) {
+            var name = "add"
+            if op == "-" { name = "sub" }
+            if op == "*" { name = "mul.lo" }
+            self.o(name + "." + s + " " + r + ", " + a + ", " + b)
+            return r
+        }
+        if op == "+" || op == "-" {
+            if op == "+" { self.o("add." + s + " " + r + ", " + a + ", " + b) }
+            else { self.o("sub." + s + " " + r + ", " + a + ", " + b) }
+            # + overflows when both operands' signs differ from the result's; - when a and b differ in sign
+            # and the result's sign differs from a's.
+            let x1 = self.reg(t)
+            let x2 = self.reg(t)
+            if op == "+" {
+                self.o("xor." + w + " " + x1 + ", " + a + ", " + r)
+                self.o("xor." + w + " " + x2 + ", " + b + ", " + r)
+            } else {
+                self.o("xor." + w + " " + x1 + ", " + a + ", " + b)
+                self.o("xor." + w + " " + x2 + ", " + a + ", " + r)
+            }
+            self.o("and." + w + " " + x1 + ", " + x1 + ", " + x2)
+            let p = self.pred()
+            self.o("setp.lt." + s + " " + p + ", " + x1 + ", 0")
+            self.fail_if(p, l, "integer overflow in " + op, [], [])
+            return r
+        }
+        if op == "*" {
+            let p = self.pred()
+            if t == "i64" {
+                let hi = self.reg("i64")
+                let sign = self.reg("i64")
+                self.o("mul.lo.s64 " + r + ", " + a + ", " + b)
+                self.o("mul.hi.s64 " + hi + ", " + a + ", " + b)
+                self.o("shr.s64 " + sign + ", " + r + ", 63")
+                self.o("setp.ne.s64 " + p + ", " + hi + ", " + sign)
+            } else {
+                let wide = self.reg("i64")
+                let back = self.reg("i64")
+                self.o("mul.wide.s32 " + wide + ", " + a + ", " + b)
+                self.o("cvt.u32.u64 " + r + ", " + wide)
+                self.o("cvt.s64.s32 " + back + ", " + r)
+                self.o("setp.ne.s64 " + p + ", " + wide + ", " + back)
+            }
+            self.fail_if(p, l, "integer overflow in *", [], [])
+            return r
+        }
+        if (op == "/" || op == "%") && rb.ok && (rb.lo > 0 || rb.hi < -1) {
+            # never 0 and never -1: no division by zero, no MIN / -1, and % needs no care for -1
+            if op == "/" { self.o("div." + s + " " + r + ", " + a + ", " + b) }
+            else { self.o("rem." + s + " " + r + ", " + a + ", " + b) }
+            return r
+        }
+        if op == "/" || op == "%" {
+            let z = self.pred()
+            self.o("setp.eq." + w + " " + z + ", " + b + ", 0")
+            if op == "/" { self.fail_if(z, l, "division by zero", [], []) }
+            else { self.fail_if(z, l, "division by zero in %", [], []) }
+            let m1 = self.pred()
+            self.o("setp.eq." + w + " " + m1 + ", " + b + ", -1")
+            if op == "/" {
+                let mn = self.pred()
+                self.o("setp.eq." + w + " " + mn + ", " + a + ", " + min_hex(t))
+                let both = self.pred()
+                self.o("and.pred " + both + ", " + mn + ", " + m1)
+                self.fail_if(both, l, "integer overflow in /", [], [])
+                self.o("div." + s + " " + r + ", " + a + ", " + b)
+                return r
+            }
+            # x % -1 is 0 (as on the CPU), without asking the hardware for MIN % -1.
+            let b2 = self.reg(t)
+            self.o("selp." + s + " " + b2 + ", 1, " + b + ", " + m1)
+            self.o("rem." + s + " " + r + ", " + a + ", " + b2)
+            return r
+        }
+        if op == "&" || op == "|" || op == "^" {
+            var name = "and"
+            if op == "|" { name = "or" }
+            if op == "^" { name = "xor" }
+            self.o(name + "." + w + " " + r + ", " + a + ", " + b)
+            return r
+        }
+        # Shifts: the count must be 0 to width-1; << and >>> move bits, >> copies the sign bit in.
+        let top = width(t) - 1
+        if !(rb.ok && rb.lo >= 0 && rb.hi <= top) {
+            let p = self.pred()
+            self.o("setp.gt.u" + str(width(t)) + " " + p + ", " + b + ", " + str(top))
+            self.fail_if(p, l, "shift count %lld is out of range (0 to " + str(top) + ")", [b], [t])
+        }
+        var count = b
+        if t == "i64" {
+            count = self.reg("i32")
+            self.o("cvt.u32.u64 " + count + ", " + b)
+        }
+        if op == "<<" { self.o("shl." + w + " " + r + ", " + a + ", " + count) }
+        if op == ">>" { self.o("shr." + s + " " + r + ", " + a + ", " + count) }
+        if op == ">>>" { self.o("shr.u" + str(width(t)) + " " + r + ", " + a + ", " + count) }
+        return r
+    }
+
+    fn cast(var self, to: str, x: kir.K, l: int) -> str {
+        let from = kir.ty_of(x)
+        let a = self.expr(x)
+        let r = self.reg(to)
+        if from == to {
+            self.o("mov." + bw(to) + " " + r + ", " + a)
+            return r
+        }
+        if from == "i32" && to == "i64" {
+            self.o("cvt.s64.s32 " + r + ", " + a)
+            return r
+        }
+        if from == "i64" && to == "i32" && fits(self.range_of(x), "i32") {
+            self.o("cvt.u32.u64 " + r + ", " + a)
+            return r
+        }
+        if from == "i64" && to == "i32" {
+            let lo = self.pred()
+            let hi = self.pred()
+            let out = self.pred()
+            self.o("setp.lt.s64 " + lo + ", " + a + ", -2147483648")
+            self.o("setp.gt.s64 " + hi + ", " + a + ", 2147483647")
+            self.o("or.pred " + out + ", " + lo + ", " + hi)
+            self.fail_if(out, l, "%lld does not fit in an i32", [a], ["i64"])
+            self.o("cvt.u32.u64 " + r + ", " + a)
+            return r
+        }
+        if kir.is_int(from) && kir.is_float(to) {
+            self.o("cvt.rn." + to + "." + sfx(from) + " " + r + ", " + a)
+            return r
+        }
+        if from == "f64" && to == "f32" {
+            self.o("cvt.rn.f32.f64 " + r + ", " + a)
+            return r
+        }
+        if from == "f32" && to == "f64" {
+            self.o("cvt.f64.f32 " + r + ", " + a)
+            return r
+        }
+        # float to integer: truncated toward zero, and an error outside the integer's range or for NaN.
+        var lo = "0dC3E0000000000000"   # -2^63
+        var hi = "0d43E0000000000000"   # 2^63
+        if to == "i32" {
+            lo = "0dC1E0000000000000"   # -2^31
+            hi = "0d41E0000000000000"   # 2^31
+        }
+        var v = a
+        if from == "f32" {
+            v = self.reg("f64")
+            self.o("cvt.f64.f32 " + v + ", " + a)
+        }
+        let ok1 = self.pred()
+        let ok2 = self.pred()
+        let ok = self.pred()
+        self.o("setp.ge.f64 " + ok1 + ", " + v + ", " + lo)
+        self.o("setp.lt.f64 " + ok2 + ", " + v + ", " + hi)
+        self.o("and.pred " + ok + ", " + ok1 + ", " + ok2)
+        let bad = self.pred()
+        self.o("not.pred " + bad + ", " + ok)
+        if to == "i32" { self.fail_if(bad, l, "float too large for i32", [], []) }
+        else { self.fail_if(bad, l, "float too large for int", [], []) }
+        self.o("cvt.rzi." + sfx(to) + ".f64 " + r + ", " + v)
+        return r
+    }
+
+    fn branch_false(var self, c: kir.K, target: str) {
+        let r = self.expr(c)
+        let p = self.pred()
+        self.o("setp.eq.u32 " + p + ", " + r + ", 0")
+        self.o("@" + p + " bra " + target)
+    }
+
+    fn stmts(var self, ss: [kir.KS]) {
+        for s in ss { self.stmt(s) }
+    }
+
+    fn stmt(var self, s: kir.KS) {
+        match s {
+            KLet(u, t, x, _) => {
+                let v = self.expr(x)
+                let r = self.reg(t)
+                self.vars[u] = r
+                self.note_range(u, self.range_of(x))
+                self.o("mov." + bw(t) + " " + r + ", " + v)
+            }
+            KSet(u, x, _) => {
+                let v = self.expr(x)
+                let r = self.vars[u]
+                var t = "i32"
+                if r.starts_with("%rd") { t = "i64" }
+                if r.starts_with("%fd") { t = "f64" }
+                if r.starts_with("%f") && !r.starts_with("%fd") { t = "f32" }
+                self.o("mov." + bw(t) + " " + r + ", " + v)
+            }
+            KStore(tn, i, x, l) => {
+                let t = kir.elem(self.tensor_type(tn))
+                let addr = self.address(tn, i, t, l)
+                let v = self.expr(x)
+                self.o("st." + space(tn) + "." + mem_sfx(t) + " [" + addr + "], " + v)
+            }
+            KShared(u, t, n, _) => {
+                # Declared with the kernel's registers (entry); here the array gets its address and count.
+                let base = self.reg("i64")
+                let cnt = self.reg("i64")
+                self.o("mov.u64 " + base + ", " + shared_sym(u))
+                self.o("mov.u64 " + cnt + ", " + str(n))
+                self.vars["type:" + u] = "S:" + t
+                self.bases[u] = base
+                self.counts[u] = cnt
+                self.shn[u] = n
+            }
+            KBarrier(_) => self.o("bar.sync 0")
+            KLoad4(tn, b, us, t, l) => {
+                let addr = self.address4(tn, b, t, l)
+                var rs: [str] = []
+                for u in us {
+                    let r = self.reg(t)
+                    self.vars[u] = r
+                    rs.push(r)
+                }
+                let sp = space(tn)
+                if size(t) == 4 {
+                    self.o("ld." + sp + ".v4." + sfx(t) + " {" + strings.join(rs, ", ") + "}, [" + addr + "]")
+                } else {
+                    self.o("ld." + sp + ".v2." + sfx(t) + " {" + rs[0] + ", " + rs[1] + "}, [" + addr + "]")
+                    self.o("ld." + sp + ".v2." + sfx(t) + " {" + rs[2] + ", " + rs[3] + "}, [" + addr + "+16]")
+                }
+            }
+            KStore4(tn, b, xs, l) => {
+                let t = kir.elem(self.tensor_type(tn))
+                let addr = self.address4(tn, b, t, l)
+                var vs: [str] = []
+                for x in xs { vs.push(self.expr(x)) }
+                let sp = space(tn)
+                if size(t) == 4 {
+                    self.o("st." + sp + ".v4." + sfx(t) + " [" + addr + "], {" + strings.join(vs, ", ") + "}")
+                } else {
+                    self.o("st." + sp + ".v2." + sfx(t) + " [" + addr + "], {" + vs[0] + ", " + vs[1] + "}")
+                    self.o("st." + sp + ".v2." + sfx(t) + " [" + addr + "+16], {" + vs[2] + ", " + vs[3] + "}")
+                }
+            }
+            KIf(c, a, b, _) => {
+                let other = self.new_label("else")
+                let end = self.new_label("endif")
+                self.branch_false(c, other)
+                self.stmts(a)
+                self.o("bra.uni " + end)
+                self.label(other)
+                self.stmts(b)
+                self.label(end)
+            }
+            KWhile(c, body, _) => {
+                let top = self.new_label("while")
+                let end = self.new_label("wend")
+                self.label(top)
+                self.branch_false(c, end)
+                self.loops.push([end, top])
+                self.stmts(body)
+                let _ = self.loops.pop()
+                self.o("bra.uni " + top)
+                self.label(end)
+            }
+            KFor(u, from, to, body, _) => {
+                let a = self.expr(from)
+                let lim0 = self.expr(to)
+                let i = self.reg("i64")
+                let lim = self.reg("i64")
+                self.o("mov.b64 " + i + ", " + a)
+                self.o("mov.b64 " + lim + ", " + lim0)
+                self.vars[u] = i
+                # inside the body the counter is from .. to - 1; the step's + 1 stops at to, so it cannot overflow
+                let rf = self.range_of(from)
+                let rt = self.range_of(to)
+                if rf.ok && rt.ok { self.note_range(u, known(rf.lo, rt.hi - 1)) }
+                let top = self.new_label("for")
+                let step = self.new_label("fstep")
+                let end = self.new_label("fend")
+                self.label(top)
+                let p = self.pred()
+                self.o("setp.ge.s64 " + p + ", " + i + ", " + lim)
+                self.o("@" + p + " bra " + end)
+                self.loops.push([end, step])
+                self.stmts(body)
+                let _ = self.loops.pop()
+                self.label(step)
+                self.o("add.s64 " + i + ", " + i + ", 1")
+                self.o("bra.uni " + top)
+                self.label(end)
+            }
+            KReturn(xs, _) => {
+                if xs.len() == 0 {
+                    self.o("bra.uni $Lret")
+                } else {
+                    let t = kir.ty_of(xs[0])
+                    let v = self.expr(xs[0])
+                    self.o("st.param." + ptype(t) + " [$ret], " + v)
+                    self.o("ret")
+                }
+            }
+            KFrag(op, ns, xs, l) => self.frag(op, ns, xs, l)
+            KBreak(_) => self.o("bra.uni " + self.loops[self.loops.len() - 1][0])
+            KContinue(_) => self.o("bra.uni " + self.loops[self.loops.len() - 1][1])
+            KFail(msg, xs, l) => {
+                var vals: [str] = []
+                var vtypes: [str] = []
+                for x in xs {
+                    vals.push(self.expr(x))
+                    vtypes.push(kir.ty_of(x))
+                }
+                self.fail_if("", l, msg, vals, vtypes)
+            }
+        }
+    }
+
+    fn tensor_type(self, tn: str) -> str { return self.vars["type:" + tn] }
+
+    # This thread's lane in its warp, as an i64.
+    fn lane(var self) -> str {
+        let r = self.reg("i32")
+        self.o("mov.u32 " + r + ", %laneid")
+        let l = self.reg("i64")
+        self.o("cvt.u64.u32 " + l + ", " + r)
+        return l
+    }
+
+    # x op y into a new i64 register.
+    fn op64(var self, op: str, x: str, y: str) -> str {
+        let r = self.reg("i64")
+        self.o(op + " " + r + ", " + x + ", " + y)
+        return r
+    }
+
+    # Element (row + r) * ld + col + c, in the wrapping 64-bit arithmetic nls_kcpu.h's nls_kfrag_at also uses.
+    fn frag_at(var self, row: str, r: str, ld: str, col: str, c: str) -> str {
+        let a = self.op64("add.s64", row, r)
+        let b = self.op64("mul.lo.s64", a, ld)
+        let d = self.op64("add.s64", b, col)
+        return self.op64("add.s64", d, c)
+    }
+
+    # A tensor-core fragment operation (decision 0030). Loads: each thread checks the 16-byte row it gives ldmatrix
+    # (inside the shared array and starting on 16 bytes); a thread whose row is bad records the failure, and since
+    # ldmatrix needs the whole warp, the rest of the warp then leaves too.
+    fn frag(var self, op: str, ns: [str], xs: [kir.K], l: int) {
+        if op == "store" {
+            self.frag_store(ns, xs, l)
+            return
+        }
+        let u = ns[0]
+        let t = ns[1]
+        if !self.vars.has("frag:" + u) {
+            var n = 4
+            var rt = "i32"
+            if t.starts_with("FB:") { n = 2 }
+            if t == "FC" { rt = "f32" }
+            var rs: [str] = []
+            for _ in 0..n { rs.push(self.reg(rt)) }
+            self.vars["frag:" + u] = strings.join(rs, ", ")
+            self.vars["ftype:" + u] = t
+        }
+        let d = self.vars["frag:" + u]
+        if op == "zero" {
+            for r in d.split(", ") { self.o("mov.f32 " + r + ", 0f00000000") }
+            return
+        }
+        if op == "mma" {
+            let ea = kir.elem(self.vars["ftype:" + ns[2]])
+            let eb = kir.elem(self.vars["ftype:" + ns[3]])
+            var shape = "m16n8k16"
+            if kir.is_fp8(ea) { shape = "m16n8k32" }
+            self.o("mma.sync.aligned." + shape + ".row.col.f32." + mma_type(ea) + "." + mma_type(eb) + ".f32 {" + d +
+                   "}, {" + self.vars["frag:" + ns[2]] + "}, {" + self.vars["frag:" + ns[3]] + "}, {" +
+                   self.vars["frag:" + ns[4]] + "}")
+            return
+        }
+        let tn = ns[2]
+        let e = kir.elem(t)
+        let per = 16 / kir.elem_bytes(e)
+        let row = self.expr(xs[0])
+        let col = self.expr(xs[1])
+        let ld = self.expr(xs[2])
+        let lane = self.lane()
+        var r = ""
+        var h = ""
+        if op == "a" {
+            r = self.op64("and.b64", lane, "15")
+            h = self.op64("shr.u64", lane, "4")
+        } else if op == "b" {
+            r = self.op64("and.b64", lane, "15")
+            h = self.op64("and.b64", lane, "0")
+        } else {
+            r = self.op64("and.b64", lane, "7")
+            let h0 = self.op64("shr.u64", lane, "3")
+            h = self.op64("and.b64", h0, "1")
+        }
+        let c = self.op64("mul.lo.s64", h, str(per))
+        let idx = self.frag_at(row, r, ld, col, c)
+        let last = self.op64("add.s64", idx, str(per - 1))
+        let n = self.counts[tn]
+        let p1 = self.pred()
+        let p2 = self.pred()
+        let out = self.pred()
+        self.o("setp.ge.u64 " + p1 + ", " + idx + ", " + n)
+        self.o("setp.ge.u64 " + p2 + ", " + last + ", " + n)
+        self.o("or.pred " + out + ", " + p1 + ", " + p2)
+        let bad = self.reg("i64")
+        self.o("selp.b64 " + bad + ", " + idx + ", " + last + ", " + p1)
+        let m = self.op64("and.b64", idx, str(per - 1))
+        let pm = self.pred()
+        self.o("setp.ne.u64 " + pm + ", " + m + ", 0")
+        let any = self.pred()
+        self.o("or.pred " + any + ", " + out + ", " + pm)
+        let warp = self.pred()
+        self.o("vote.sync.any.pred " + warp + ", " + any + ", 0xffffffff")
+        let f = frag_fn(op)
+        let shown = kir.shown_array(tn)
+        self.fail_if(out, l, f + "() reads element %lld of " + shown + ", which has %lld elements", [bad, n],
+                     ["i64", "i64"])
+        self.fail_if(pm, l, f + "() needs each row of the piece to start on 16 bytes, which element %lld of " + shown +
+                     " does not (its rows are %lld elements apart)", [idx, ld], ["i64", "i64"])
+        self.o("@" + warp + " bra $Lret")
+        var off = idx
+        if per == 8 { off = self.op64("shl.b64", idx, "1") }
+        let addr = self.op64("add.s64", self.bases[tn], off)
+        var shape = ".x4"
+        if op != "a" { shape = ".x2" }
+        if op == "b" { shape = ".x2.trans" }
+        self.o("ldmatrix.sync.aligned.m8n8" + shape + ".shared.b16 {" + d + "}, [" + addr + "]")
+    }
+
+    # frag_store: this thread's accumulators, rows g and g + 8 and columns 2t and 2t + 1 for lane 4g + t, each index
+    # checked as x[i] = v checks it and rounded with the element type's enc function.
+    fn frag_store(var self, ns: [str], xs: [kir.K], l: int) {
+        let e = ns[1]
+        let tn = ns[2]
+        let vs = self.vars["frag:" + ns[3]].split(", ")
+        let row = self.expr(xs[0])
+        let col = self.expr(xs[1])
+        let ld = self.expr(xs[2])
+        let lane = self.lane()
+        let g = self.op64("shr.u64", lane, "2")
+        let t0 = self.op64("and.b64", lane, "3")
+        let t2 = self.op64("shl.b64", t0, "1")
+        let g8 = self.op64("add.s64", g, "8")
+        let t21 = self.op64("add.s64", t2, "1")
+        let rows = [g, g, g8, g8]
+        let cols = [t2, t21, t2, t21]
+        let n = self.counts[tn]
+        for i in 0..4 {
+            let idx = self.frag_at(row, rows[i], ld, col, cols[i])
+            let p = self.pred()
+            self.o("setp.ge.u64 " + p + ", " + idx + ", " + n)
+            self.fail_if(p, l, "index %lld is out of range for " + kir.shown_array(tn) + " of %lld elements",
+                         [idx, n], ["i64", "i64"])
+            let b = kir.elem_bytes(e)
+            var off = idx
+            if b > 1 {
+                var sh = "1"
+                if b == 4 { sh = "2" }
+                off = self.op64("shl.b64", idx, sh)
+            }
+            let addr = self.op64("add.s64", self.bases[tn], off)
+            var v = vs[i]
+            if kir.is_narrow(e) {
+                let fake = "frag_v" + str(i)
+                self.vars[fake] = vs[i]
+                v = self.expr(kir.K.KCall(kir.cname("nlsd_", "std.gpu." + e + "_enc"), [kir.K.KVar(fake, "f32", l)],
+                                          "i32", l))
+            }
+            self.o("st." + space(tn) + "." + mem_sfx(e) + " [" + addr + "], " + v)
+        }
+    }
+}
+
+# The PTX name of an mma operand type.
+fn mma_type(e: str) -> str {
+    if e == "f8e4m3" { return "e4m3" }
+    if e == "f8e5m2" { return "e5m2" }
+    return e
+}
+
+fn frag_fn(op: str) -> str {
+    if op == "a" { return "frag_a" }
+    if op == "b" { return "frag_b" }
+    return "frag_bt"
+}
+
+fn ptype(t: str) -> str {
+    if t == "bool" { return "u32" }
+    return sfx(t)
+}
+
+# The state space an array lives in: a tensor parameter in global memory, a shared array ($ name) in the block's.
+fn space(tn: str) -> str {
+    if tn.starts_with("$") { return "shared" }
+    return "global"
+}
+
+# The PTX name of a shared array.
+fn shared_sym(u: str) -> str { return "nls_" + u.slice(1, u.len()) }
+
+fn decl(kind: str, prefix: str, n: int) -> str {
+    return "\t.reg ." + kind + " " + prefix + "<" + str(n + 1) + ">;"
+}
+
+# One kernel as a PTX .entry; first_site is the number of check sites in the kernels before it.
+pub fn entry(k: kir.KFunc, first_site: int) -> Module {
+    if k.device { return device_func(k, first_site) }
+    var em = new_emit(k.shown, "kernel", first_site, k.tensor_msgs, k.body)
+    var plist: [str] = []
+    var loads: [str] = []
+    var i = 0
+    for p in k.params {
+        let t = k.ptypes[i]
+        let pn = k.name + "_p" + str(plist.len())
+        if kir.is_tensor(t) {
+            em.vars["type:" + p] = t
+            let raw = em.reg("i64")
+            let base = em.reg("i64")
+            let n = em.reg("i64")
+            plist.push("\t.param .u64 " + pn)
+            loads.push("\tld.param.u64 " + raw + ", [" + pn + "];")
+            loads.push("\tcvta.to.global.u64 " + base + ", " + raw + ";")
+            let cn = k.name + "_p" + str(plist.len())
+            plist.push("\t.param .u64 " + cn)
+            loads.push("\tld.param.u64 " + n + ", [" + cn + "];")
+            em.bases[p] = base
+            em.counts[p] = n
+        } else {
+            let r = em.reg(t)
+            em.vars[p] = r
+            plist.push("\t.param ." + ptype(t) + " " + pn)
+            loads.push("\tld.param." + ptype(t) + " " + r + ", [" + pn + "];")
+        }
+        i += 1
+    }
+    em.stmts(k.body)
+    var out: [str] = []
+    out.push("// kernel " + k.shown)
+    out.push(".visible .entry " + k.name + "(")
+    out.push(strings.join(plist, ",\n"))
+    out.push(")")
+    out.push("{")
+    out.push(decl("pred", "%p", em.np))
+    out.push(decl("b32", "%r", em.nr))
+    out.push(decl("b64", "%rd", em.nrd))
+    out.push(decl("f32", "%f", em.nf))
+    out.push(decl("f64", "%fd", em.nfd))
+    out.push("\t.reg .b64 %rd_es, %rd_ea, %rd_eb, %rd_ep, %rd_eo;")
+    for sh in kir.shared_arrays(k.body) {
+        match sh {
+            KShared(u, t, n, _) => {
+                # f16, bf16 and FP8 arrays start on 16 bytes, which loading tensor-core fragments from them needs
+                var al = "8"
+                if kir.is_narrow(t) { al = "16" }
+                out.push("\t.shared .align " + al + " .b8 " + shared_sym(u) + "[" + str(n * kir.elem_bytes(t)) + "];")
+            }
+            _ => {}
+        }
+    }
+    for l in loads { out.push(l) }
+    for l in em.body { out.push(l) }
+    out.push("\tbra.uni $Lret;")
+    for l in em.errs { out.push(l) }
+    out.push("$Lfail:")
+    # Keep the first failure only: claim the record by swapping 0 for the site number.
+    out.push("\tmov.u64 %rd_ep, nls_err;")
+    out.push("\tatom.global.cas.b64 %rd_eo, [%rd_ep], 0, %rd_es;")
+    out.push("\tsetp.ne.u64 %p0, %rd_eo, 0;")
+    out.push("\t@%p0 bra $Lret;")
+    out.push("\tst.global.u64 [%rd_ep+8], %rd_ea;")
+    out.push("\tst.global.u64 [%rd_ep+16], %rd_eb;")
+    out.push("$Lret:")
+    out.push("\tret;")
+    out.push("}")
+    return Module { text: strings.join(out, "\n") + "\n", sites: em.sites }
+}
+
+# One @device function as a PTX .func: values in and out through .param space. A failed check records itself as in
+# a kernel and ends the thread with exit, since the caller has no value to go on with.
+fn device_func(k: kir.KFunc, first_site: int) -> Module {
+    var em = new_emit(k.shown, "device function", first_site, false, k.body)
+    var plist: [str] = []
+    var loads: [str] = []
+    var i = 0
+    for p in k.params {
+        let t = k.ptypes[i]
+        let pn = k.name + "_p" + str(i)
+        let r = em.reg(t)
+        em.vars[p] = r
+        plist.push("\t.param ." + ptype(t) + " " + pn)
+        loads.push("\tld.param." + ptype(t) + " " + r + ", [" + pn + "];")
+        i += 1
+    }
+    em.stmts(k.body)
+    var out: [str] = []
+    out.push("// device function " + k.shown)
+    out.push(".func (.param ." + ptype(k.ret) + " $ret) " + k.name + "(")
+    out.push(strings.join(plist, ",\n"))
+    out.push(")")
+    out.push("{")
+    out.push(decl("pred", "%p", em.np))
+    out.push(decl("b32", "%r", em.nr))
+    out.push(decl("b64", "%rd", em.nrd))
+    out.push(decl("f32", "%f", em.nf))
+    out.push(decl("f64", "%fd", em.nfd))
+    out.push("\t.reg .b64 %rd_es, %rd_ea, %rd_eb, %rd_ep, %rd_eo;")
+    for l in loads { out.push(l) }
+    for l in em.body { out.push(l) }
+    out.push("\tret;")   # not reached: every path returns a value (kcheck)
+    for l in em.errs { out.push(l) }
+    out.push("$Lfail:")
+    out.push("\tmov.u64 %rd_ep, nls_err;")
+    out.push("\tatom.global.cas.b64 %rd_eo, [%rd_ep], 0, %rd_es;")
+    out.push("\tsetp.ne.u64 %p0, %rd_eo, 0;")
+    out.push("\t@%p0 bra $Lexit;")
+    out.push("\tst.global.u64 [%rd_ep+8], %rd_ea;")
+    out.push("\tst.global.u64 [%rd_ep+16], %rd_eb;")
+    out.push("$Lexit:")
+    out.push("\texit;")
+    out.push("}")
+    return Module { text: strings.join(out, "\n") + "\n", sites: em.sites }
+}
+
+# The kinds of module a program's kernels need, in increasing order: 0 for plain kernels, 80 and 89 for kernels with
+# tensor-core fragments (decision 0030). Always at least one, so a program without kernels has its empty module.
+pub fn levels(ks: [kir.KFunc]) -> [int] {
+    var has0 = ks.len() == 0
+    var has80 = false
+    var has89 = false
+    for k in ks {
+        let w = kir.warp_level(k.body)
+        if w == 0 { has0 = true } else if w == 80 { has80 = true } else { has89 = true }
+    }
+    var out: [int] = []
+    if has0 { out.push(0) }
+    if has80 { out.push(80) }
+    if has89 { out.push(89) }
+    return out
+}
+
+# One of the program's PTX modules: the kernels of ks at warp level `level` (see levels), after all the @device
+# functions (ds, each after the ones it calls). Tensor-core fragments need ldmatrix and mma.sync: compute capability
+# 8.0 for f16 and bf16, and PTX 8.4 on 8.9 for FP8 (decision 0030); the other kernels keep the oldest target, so they
+# run on any GPU the driver supports, and a program whose tensor-core kernels a GPU cannot run still runs the rest
+# there (decision 0031). Check sites are numbered from first; the kernels' are numbered first, so a program's site
+# numbers do not move when std.gpu's @device functions are added.
+pub fn module_at(ks: [kir.KFunc], ds: [kir.KFunc], level: int, first: int) -> Module {
+    var head = [".version 7.0", ".target sm_52"]
+    if level == 80 { head = [".version 7.0", ".target sm_80"] }
+    if level == 89 { head = [".version 8.4", ".target sm_89"] }
+    var parts = [head[0], head[1], ".address_size 64", "",
+                 "// first failed check: site number + 1 (0: none), then two values for its message",
+                 ".visible .global .align 8 .u64 nls_err[3];", ""]
+    var sites: [Site] = []
+    var ktext: [str] = []
+    for k in ks {
+        if kir.warp_level(k.body) == level {
+            let m = entry(k, first + sites.len())
+            ktext.push(m.text)
+            for s in m.sites { sites.push(s) }
+        }
+    }
+    for d in ds {
+        let m = entry(d, first + sites.len())
+        parts.push(m.text)
+        for s in m.sites { sites.push(s) }
+    }
+    for t in ktext { parts.push(t) }
+    return Module { text: strings.join(parts, "\n"), sites: sites }
+}
+
+# All of the program's PTX modules (module_at for each of levels), one after the other, for reading.
+pub fn module(ks: [kir.KFunc], ds: [kir.KFunc]) -> Module {
+    var texts: [str] = []
+    var sites: [Site] = []
+    for lv in levels(ks) {
+        let m = module_at(ks, ds, lv, sites.len())
+        texts.push(m.text)
+        for s in m.sites { sites.push(s) }
+    }
+    return Module { text: strings.join(texts, "\n"), sites: sites }
+}

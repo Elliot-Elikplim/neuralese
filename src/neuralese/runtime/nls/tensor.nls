@@ -1,0 +1,811 @@
+# Tensor views, facts, comparing and printing of the tensor runtime, written in Neuralese (decisions 0018 and 0019).
+#
+# Compiled to C by `nlsc rt` into the generated part at the end of nls_tensor.h; `make regen` rewrites that part
+# after a change here. A function named nls_x is the C function nls_x that both compilers call for a method of a
+# tensor (t.permute(axes) is nls_t_permute(t, axes, line)), with the line of the call last. The results, and the
+# errors with their messages, are the same as the C these replaced. Tensor<f32> only names the C type every tensor
+# shares; these serve tensors of any element type.
+
+extern fn nls_panic_at(line: int, msg: str)
+extern fn nls_bytes_add(b: bytes, s: str, a: int, c: int)
+extern fn nls_bytes_text(b: bytes, a: int, c: int) -> str
+extern fn nls_tv_cpu(t: Tensor<f32>, what: str, line: int)
+extern fn nls_tv_view(t: Tensor<f32>) -> Tensor<f32>
+extern fn nls_tv_ndim(t: Tensor<f32>) -> int
+extern fn nls_tv_numel(t: Tensor<f32>) -> int
+extern fn nls_tv_offset(t: Tensor<f32>) -> int
+extern fn nls_tv_shape(t: Tensor<f32>, i: int) -> int
+extern fn nls_tv_stride(t: Tensor<f32>, i: int) -> int
+extern fn nls_tv_set_ndim(t: Tensor<f32>, n: int)
+extern fn nls_tv_set_numel(t: Tensor<f32>, n: int)
+extern fn nls_tv_set_offset(t: Tensor<f32>, n: int)
+extern fn nls_tv_set_axis(t: Tensor<f32>, i: int, size: int, stride: int)
+extern fn nls_tv_shape_text(t: Tensor<f32>) -> str
+extern fn nls_tv_count(t: Tensor<f32>, shape: [int], line: int) -> int
+# axis as a position from 0, where -1 is the last of the tensor's axes plus extra (C's nls_taxis, which the C still
+# uses).
+extern fn nls_tv_axis(t: Tensor<f32>, axis: int, extra: int, line: int) -> int
+extern fn nls_tv_dtype(t: Tensor<f32>) -> int
+# the index of the GPU that holds t's elements, or -1 when they are on the CPU
+extern fn nls_tv_gpu(t: Tensor<f32>) -> int
+# t itself, or a copy in f32 (in i64 for an integer type) when its element type is a low precision one (C's
+# nls_tup_any)
+extern fn nls_tv_up(t: Tensor<f32>) -> Tensor<f32>
+# the element at position at of the storage (counting the view's offset) as text; shown is the element type to
+# print it as, a low precision one when t is its copy in f32
+extern fn nls_tv_item_text(t: Tensor<f32>, at: int, shown: int) -> str
+# t itself when its elements are in order without gaps, else a copy that is (C's nls_t_contiguous)
+extern fn nls_tv_contig(t: Tensor<f32>, line: int) -> Tensor<f32>
+extern fn nls_tv_low(t: Tensor<f32>) -> bool
+extern fn nls_tv_float(t: Tensor<f32>) -> bool
+# element i of a tensor whose elements are in order, as a float or as an int
+extern fn nls_tv_flat_f(t: Tensor<f32>, i: int) -> float
+extern fn nls_tv_flat_i(t: Tensor<f32>, i: int) -> int
+# a new tensor holding t spread to the shape that t and other broadcast to, failing as comparing them would
+extern fn nls_tv_spread(t: Tensor<f32>, other: Tensor<f32>, line: int) -> Tensor<f32>
+extern fn nls_t_is_contiguous(t: Tensor<f32>, line: int) -> bool
+# the sum of every element, in double for floats (C's 16-lane sum, which runs at memory speed)
+extern fn nls_t_sum_f(t: Tensor<f32>, line: int) -> float
+# a new tensor of element type dt with the axes of t but axis a, holding zeros when zero
+extern fn nls_tv_new_without(t: Tensor<f32>, a: int, dt: int, zero: bool, line: int) -> Tensor<f32>
+# element e of out = the reduction op of the n elements of t from position off (from t's offset) along axis a; the
+# C loop that the C reductions over every element use too
+extern fn nls_tv_reduce_into(t: Tensor<f32>, out: Tensor<f32>, e: int, off: int, n: int, a: int, op: int, line: int)
+# out = a op b with a and b broadcast to out, for op one of the codes below (C's elementwise kernels)
+extern fn nls_tv_combine(op: int, out: Tensor<f32>, a: Tensor<f32>, b: Tensor<f32>, line: int)
+# out = x broadcast to out
+extern fn nls_tv_copy_into(out: Tensor<f32>, x: Tensor<f32>, line: int)
+# t rounded into a new tensor of low precision type dt
+extern fn nls_tv_down(t: Tensor<f32>, dt: int, line: int) -> Tensor<f32>
+extern fn nls_tv_clone(t: Tensor<f32>, line: int) -> Tensor<f32>
+# a tensor with no axes holding v, of float type dt
+extern fn nls_tv_scalar(v: float, dt: int) -> Tensor<f32>
+extern fn nls_tv_binop(op: int, a: Tensor<f32>, b: Tensor<f32>, line: int) -> Tensor<f32>
+# the n elements of contiguous t from position at scanned in place with op; true when an integer overflowed
+extern fn nls_tv_scan_row(t: Tensor<f32>, at: int, n: int, op: int) -> bool
+extern fn nls_tv_new_shape(dt: int, shape: [int], zero: bool, line: int) -> Tensor<f32>
+extern fn nls_tv_new_line(dt: int, n: int, line: int) -> Tensor<f32>
+extern fn nls_tv_new_square(dt: int, n: int, line: int) -> Tensor<f32>
+extern fn nls_tv_low_type(dt: int) -> bool
+extern fn nls_tv_plus_zero(v: float) -> bool
+extern fn nls_tv_make_type(dt: int) -> int
+extern fn nls_tv_fill_f(t: Tensor<f32>, v: float, line: int)
+extern fn nls_tv_fill_i(t: Tensor<f32>, v: int, line: int)
+extern fn nls_tv_store_f(t: Tensor<f32>, i: int, v: float)
+extern fn nls_tv_store_i(t: Tensor<f32>, i: int, v: int, line: int)
+extern fn nls_tv_arange_count_i(start: int, end: int, step: int, line: int) -> int
+
+# The most axes a tensor has (NLS_TMAX).
+fn max_axes() -> int { return 8 }
+
+# The C's codes for the elementwise operations (NLS_OP_) and the reductions (NLS_R_).
+fn op_add() -> int { return 0 }
+fn op_mul() -> int { return 2 }
+fn op_div() -> int { return 3 }
+fn op_max() -> int { return 4 }
+fn op_min() -> int { return 5 }
+fn r_sum() -> int { return 0 }
+fn r_max() -> int { return 1 }
+fn r_min() -> int { return 2 }
+fn r_argmax() -> int { return 3 }
+
+# The errors of slice and select, built in functions of their own so that the views stay small enough for the C
+# compiler to inline.
+fn bad_slice(start: int, end: int, a: int, size: int, line: int) {
+    nls_panic_at(line, "slice " + str(start) + ".." + str(end) + " is out of range for axis " + str(a) + " of size " +
+                 str(size))
+}
+
+fn bad_index(i: int, a: int, size: int, line: int) {
+    nls_panic_at(line, "index " + str(i) + " is out of range for axis " + str(a) + " of size " + str(size))
+}
+
+# The axes of t in the order axes names them.
+fn nls_t_permute(t: Tensor<f32>, axes: [int], line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "permute", line)
+    let n = nls_tv_ndim(t)
+    if axes.len() != n { nls_panic_at(line, "permute needs " + str(n) + " axes, got " + str(axes.len())) }
+    let v = nls_tv_view(t)
+    var seen = 0   # a bit for each axis named so far
+    for i in 0..n {
+        let a = nls_tv_axis(t, axes[i], 0, line)
+        if (seen >> a) & 1 == 1 { nls_panic_at(line, "permute names axis " + str(a) + " twice") }
+        seen = seen | (1 << a)
+        nls_tv_set_axis(v, i, nls_tv_shape(t, a), nls_tv_stride(t, a))
+    }
+    return v
+}
+
+# t with axes a and b swapped.
+fn nls_t_transpose(t: Tensor<f32>, a0: int, b0: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "transpose", line)
+    let a = nls_tv_axis(t, a0, 0, line)
+    let b = nls_tv_axis(t, b0, 0, line)
+    let v = nls_tv_view(t)
+    nls_tv_set_axis(v, a, nls_tv_shape(t, b), nls_tv_stride(t, b))
+    nls_tv_set_axis(v, b, nls_tv_shape(t, a), nls_tv_stride(t, a))
+    return v
+}
+
+# A matrix transposed; a vector or a scalar as it is.
+fn nls_t_t(t: Tensor<f32>, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "t", line)
+    let n = nls_tv_ndim(t)
+    if n > 2 {
+        nls_panic_at(line, "t() needs at most 2 axes, this tensor has " + str(n) + "; use transpose or permute")
+    }
+    if n < 2 { return t }
+    return nls_t_transpose(t, 0, 1, line)
+}
+
+# Positions start..end of axis.
+fn nls_t_slice(t: Tensor<f32>, ax: int, start: int, end: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "slice", line)
+    let a = nls_tv_axis(t, ax, 0, line)
+    let size = nls_tv_shape(t, a)
+    if start < 0 || end < start || end > size { bad_slice(start, end, a, size, line) }
+    let v = nls_tv_view(t)
+    nls_tv_set_offset(v, nls_tv_offset(t) + start * nls_tv_stride(t, a))
+    nls_tv_set_axis(v, a, end - start, nls_tv_stride(t, a))
+    if size == 0 {
+        nls_tv_set_numel(v, 0)
+    } else {
+        nls_tv_set_numel(v, nls_tv_numel(t) / size * (end - start))
+    }
+    return v
+}
+
+# Position i of axis, with that axis gone.
+fn nls_t_select(t: Tensor<f32>, ax: int, i: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "select", line)
+    let a = nls_tv_axis(t, ax, 0, line)
+    let size = nls_tv_shape(t, a)
+    if i < 0 || i >= size { bad_index(i, a, size, line) }
+    let n = nls_tv_ndim(t)
+    let v = nls_tv_view(t)
+    nls_tv_set_offset(v, nls_tv_offset(t) + i * nls_tv_stride(t, a))
+    for k in a..n - 1 { nls_tv_set_axis(v, k, nls_tv_shape(t, k + 1), nls_tv_stride(t, k + 1)) }
+    nls_tv_set_ndim(v, n - 1)
+    nls_tv_set_numel(v, nls_tv_numel(t) / size)
+    return v
+}
+
+# t with a new axis of size 1 at ax.
+fn nls_t_unsqueeze(t: Tensor<f32>, ax: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "unsqueeze", line)
+    let n = nls_tv_ndim(t)
+    if n >= max_axes() { nls_panic_at(line, "a tensor has at most " + str(max_axes()) + " axes") }
+    let a = nls_tv_axis(t, ax, 1, line)
+    let v = nls_tv_view(t)
+    var k = n
+    while k > a {
+        nls_tv_set_axis(v, k, nls_tv_shape(t, k - 1), nls_tv_stride(t, k - 1))
+        k -= 1
+    }
+    if a < n {
+        nls_tv_set_axis(v, a, 1, nls_tv_stride(t, a) * nls_tv_shape(t, a))
+    } else {
+        nls_tv_set_axis(v, a, 1, 1)
+    }
+    nls_tv_set_ndim(v, n + 1)
+    return v
+}
+
+# t without axis ax, which has size 1.
+fn nls_t_squeeze(t: Tensor<f32>, ax: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "squeeze", line)
+    let a = nls_tv_axis(t, ax, 0, line)
+    let size = nls_tv_shape(t, a)
+    if size != 1 { nls_panic_at(line, "squeeze needs axis " + str(a) + " to have size 1, it has " + str(size)) }
+    return nls_t_select(t, a, 0, line)
+}
+
+# t repeated along its axes of size 1 (and new leading axes) to shape, without copying.
+fn nls_t_expand(t: Tensor<f32>, shape: [int], line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "expand", line)
+    let nd = shape.len()
+    if nd > max_axes() {
+        nls_panic_at(line, "a tensor has at most " + str(max_axes()) + " axes, this shape has " + str(nd))
+    }
+    for x in shape {
+        if x < 0 { nls_panic_at(line, "tensor size " + str(x) + " is negative") }
+    }
+    let n = nls_tv_ndim(t)
+    if nd < n {
+        nls_panic_at(line, "expand cannot remove axes: shape " + nls_tv_shape_text(t) + " has " + str(n) +
+                     ", the new shape " + str(nd))
+    }
+    let v = nls_tv_view(t)
+    let lead = nd - n
+    for i in 0..nd {
+        let j = i - lead
+        if j >= 0 && nls_tv_shape(t, j) != 1 && nls_tv_shape(t, j) != shape[i] {
+            nls_panic_at(line, "cannot expand a tensor of shape " + nls_tv_shape_text(t) + " to this shape")
+        }
+        if j < 0 || nls_tv_shape(t, j) == 1 {
+            nls_tv_set_axis(v, i, shape[i], 0)
+        } else {
+            nls_tv_set_axis(v, i, shape[i], nls_tv_stride(t, j))
+        }
+    }
+    nls_tv_set_ndim(v, nd)
+    nls_tv_set_numel(v, nls_tv_count(t, shape, line))
+    return v
+}
+
+# -- views with a new shape: the same elements in order, copied first when reshape gets a tensor that is not --------
+
+# a * b, or the largest int when that does not fit (the C's product wrapped around)
+fn times(a: int, b: int) -> int {
+    if b != 0 && a > 9223372036854775807 / b { return 9223372036854775807 }
+    return a * b
+}
+
+# t with shape (one -1 in it stands for what the rest leaves). what names the
+# operation in the errors; a t whose elements are not in order is copied when copy_ok and refused otherwise.
+fn view_shape(t: Tensor<f32>, shape: [int], copy_ok: bool, what: str, line: int) -> Tensor<f32> {
+    let numel = nls_tv_numel(t)
+    var nd = shape.len()
+    var known = 1
+    var zero = false
+    var neg = -1
+    for i in 0..nd {
+        let x = shape[i]
+        if x == -1 && neg < 0 {
+            neg = i
+        } else {
+            if x < 0 { nls_panic_at(line, what + ": size " + str(x) + " is negative") }
+            if x == 0 { zero = true }
+            known = times(known, x)
+        }
+    }
+    if zero { known = 0 }
+    var fill = 0   # the size at neg
+    if neg >= 0 {
+        if known == 0 || numel % known != 0 {
+            nls_panic_at(line, what + ": cannot fit " + str(numel) + " elements into this shape")
+        }
+        fill = numel / known
+        known = known * fill
+    }
+    if known != numel {
+        nls_panic_at(line, what + ": a tensor of shape " + nls_tv_shape_text(t) + " has " + str(numel) +
+                     " elements, the new shape has " + str(known))
+    }
+    var src = t
+    if !nls_t_is_contiguous(t, line) {
+        if !copy_ok { nls_panic_at(line, "view needs a contiguous tensor; use reshape or contiguous()") }
+        src = nls_tv_clone(t, line)
+    }
+    let v = nls_tv_view(src)
+    nls_tv_set_ndim(v, nd)
+    var step = 1   # strides of elements in order, from the last axis
+    var i = nd - 1
+    while i >= 0 {
+        var x = fill
+        if i != neg { x = shape[i] }
+        nls_tv_set_axis(v, i, x, step)
+        if x != 0 { step = times(step, x) }
+        i -= 1
+    }
+    return v
+}
+
+fn too_many_axes(shape: [int], line: int) {
+    if shape.len() > max_axes() { nls_panic_at(line, "a tensor has at most " + str(max_axes()) + " axes") }
+}
+
+# The same elements with another shape, copied first when they are not in order (GPU tensors too: they are).
+fn nls_t_reshape(t: Tensor<f32>, shape: [int], line: int) -> Tensor<f32> {
+    too_many_axes(shape, line)
+    return view_shape(t, shape, true, "reshape", line)
+}
+
+# reshape that never copies: a tensor whose elements are not in order is an error.
+fn nls_t_view(t: Tensor<f32>, shape: [int], line: int) -> Tensor<f32> {
+    too_many_axes(shape, line)
+    return view_shape(t, shape, false, "view", line)
+}
+
+# Every element along one axis.
+fn nls_t_flatten(t: Tensor<f32>, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "flatten", line)
+    var src = t
+    if !nls_t_is_contiguous(t, line) { src = nls_tv_clone(t, line) }
+    let v = nls_tv_view(src)
+    nls_tv_set_ndim(v, 1)
+    nls_tv_set_axis(v, 0, nls_tv_numel(t), 1)
+    return v
+}
+
+# -- making tensors -------------------------------------------------------------------------------------------------
+
+# A tensor of shape filled with v; zeros come from storage that is cleared already (-0.0 is not one of them).
+fn nls_t_full_f(shape: [int], v: float, dtype: int, line: int) -> Tensor<f32> {
+    let zero = nls_tv_plus_zero(v)
+    let t = nls_tv_new_shape(dtype, shape, zero, line)
+    if !zero { nls_tv_fill_f(t, v, line) }
+    return t
+}
+
+fn nls_t_full_i(shape: [int], v: int, dtype: int, line: int) -> Tensor<f32> {
+    let t = nls_tv_new_shape(dtype, shape, v == 0, line)
+    if v != 0 { nls_tv_fill_i(t, v, line) }
+    return t
+}
+
+# start, start + step, ... up to end and without it. The low precision types are made in f64 or i64 and rounded once.
+fn nls_t_arange_f(start: float, end: float, step: float, dtype: int, line: int) -> Tensor<f32> {
+    if nls_tv_low_type(dtype) {
+        return nls_tv_down(nls_t_arange_f(start, end, step, nls_tv_make_type(dtype), line), dtype, line)
+    }
+    if step == 0.0 || step != step || start != start || end != end {
+        nls_panic_at(line, "arange needs a step that is not 0")
+    }
+    var cnt = ceil((end - start) / step)
+    if cnt < 0.0 { cnt = 0.0 }
+    if cnt > float(1 << 40) { nls_panic_at(line, "arange would make too many elements") }
+    var n = 1 << 63   # what the C made of a count that is not a number (infinity minus infinity): a negative size
+    if cnt == cnt { n = int(cnt) }
+    let t = nls_tv_new_line(dtype, n, line)
+    for i in 0..n { nls_tv_store_f(t, i, start + float(i) * step) }
+    return t
+}
+
+fn nls_t_arange_i(start: int, end: int, step: int, dtype: int, line: int) -> Tensor<f32> {
+    if nls_tv_low_type(dtype) {
+        return nls_tv_down(nls_t_arange_i(start, end, step, nls_tv_make_type(dtype), line), dtype, line)
+    }
+    if step == 0 { nls_panic_at(line, "arange needs a step that is not 0") }
+    let n = nls_tv_arange_count_i(start, end, step, line)
+    let t = nls_tv_new_line(dtype, n, line)
+    if n > 0 {
+        var x = start   # each value is in the range, so adding step never overflows before the last
+        nls_tv_store_i(t, 0, x, line)
+        for i in 1..n {
+            x += step
+            nls_tv_store_i(t, i, x, line)
+        }
+    }
+    return t
+}
+
+# n numbers from a to b, b itself last.
+fn nls_t_linspace(a: float, b: float, n: int, dtype: int, line: int) -> Tensor<f32> {
+    if nls_tv_low_type(dtype) {
+        return nls_tv_down(nls_t_linspace(a, b, n, nls_tv_make_type(dtype), line), dtype, line)
+    }
+    if n < 0 { nls_panic_at(line, "linspace needs a count that is not negative") }
+    let t = nls_tv_new_line(dtype, n, line)
+    if n > 1 {
+        let step = (b - a) / float(n - 1)
+        for i in 0..n - 1 { nls_tv_store_f(t, i, a + float(i) * step) }
+        nls_tv_store_f(t, n - 1, b)
+    } else if n == 1 {
+        nls_tv_store_f(t, 0, a + 0.0)
+    }
+    return t
+}
+
+# n by n with ones on the diagonal.
+fn nls_t_eye(n: int, dtype: int, line: int) -> Tensor<f32> {
+    if nls_tv_low_type(dtype) { return nls_tv_down(nls_t_eye(n, nls_tv_make_type(dtype), line), dtype, line) }
+    let t = nls_tv_new_square(dtype, n, line)
+    if nls_tv_float(t) {
+        for i in 0..n { nls_tv_store_f(t, i * n + i, 1.0) }
+    } else {
+        for i in 0..n { nls_tv_store_i(t, i * n + i, 1, line) }
+    }
+    return t
+}
+
+# -- facts --------------------------------------------------------------------------------------------------------
+
+fn nls_t_ndim(t: Tensor<f32>, line: int) -> int { return nls_tv_ndim(t) }
+
+fn nls_t_numel(t: Tensor<f32>, line: int) -> int { return nls_tv_numel(t) }
+
+fn nls_t_len(t: Tensor<f32>, line: int) -> int {
+    if nls_tv_ndim(t) == 0 { nls_panic_at(line, "len of a tensor with no axes") }
+    return nls_tv_shape(t, 0)
+}
+
+fn nls_t_shape(t: Tensor<f32>, line: int) -> [int] {
+    var out: [int] = []
+    for i in 0..nls_tv_ndim(t) { out.push(nls_tv_shape(t, i)) }
+    return out
+}
+
+fn nls_t_strides(t: Tensor<f32>, line: int) -> [int] {
+    var out: [int] = []
+    for i in 0..nls_tv_ndim(t) { out.push(nls_tv_stride(t, i)) }
+    return out
+}
+
+# The name of an element type, by its number in the C (nls_dtype_name).
+fn dtype_name(d: int) -> str {
+    if d == 0 { return "f32" }
+    if d == 1 { return "f64" }
+    if d == 2 { return "i32" }
+    if d == 3 { return "i64" }
+    if d == 4 { return "f16" }
+    if d == 5 { return "bf16" }
+    if d == 6 { return "f8e4m3" }
+    if d == 7 { return "f8e5m2" }
+    if d == 8 { return "f4e2m1" }
+    if d == 9 { return "i8" }
+    if d == 10 { return "u8" }
+    return "i4"
+}
+
+fn nls_t_dtype(t: Tensor<f32>, line: int) -> str { return dtype_name(nls_tv_dtype(t)) }
+
+fn nls_t_device(t: Tensor<f32>, line: int) -> str {
+    let g = nls_tv_gpu(t)
+    if g < 0 { return "cpu" }
+    return "cuda:" + str(g)
+}
+
+# -- comparing ----------------------------------------------------------------------------------------------------
+
+fn same_shape(a: Tensor<f32>, b: Tensor<f32>) -> bool {
+    let n = nls_tv_ndim(a)
+    if n != nls_tv_ndim(b) { return false }
+    for i in 0..n {
+        if nls_tv_shape(a, i) != nls_tv_shape(b, i) { return false }
+    }
+    return true
+}
+
+# The same shape and the same elements; NaN equals nothing.
+fn nls_t_equal(a: Tensor<f32>, b: Tensor<f32>, line: int) -> bool {
+    nls_tv_cpu(a, "equal", line)
+    nls_tv_cpu(b, "equal", line)
+    if !same_shape(a, b) { return false }
+    if nls_tv_low(a) { return nls_t_equal(nls_tv_up(a), nls_tv_up(b), line) }
+    let x = nls_tv_contig(a, line)
+    let y = nls_tv_contig(b, line)
+    let n = nls_tv_numel(a)
+    if nls_tv_float(a) {
+        for i in 0..n {
+            if nls_tv_flat_f(x, i) != nls_tv_flat_f(y, i) { return false }
+        }
+    } else {
+        for i in 0..n {
+            if nls_tv_flat_i(x, i) != nls_tv_flat_i(y, i) { return false }
+        }
+    }
+    return true
+}
+
+# NumPy's allclose: |a - b| <= atol + rtol * |b| everywhere, shapes broadcast; NaN is never close.
+fn nls_t_allclose(a: Tensor<f32>, b: Tensor<f32>, rtol: float, atol: float, line: int) -> bool {
+    nls_tv_cpu(a, "allclose", line)
+    nls_tv_cpu(b, "allclose", line)
+    if nls_tv_low(a) { return nls_t_allclose(nls_tv_up(a), nls_tv_up(b), rtol, atol, line) }
+    let x = nls_tv_spread(a, b, line)
+    let y = nls_tv_spread(b, a, line)
+    for i in 0..nls_tv_numel(x) {
+        let p = nls_tv_flat_f(x, i)
+        let q = nls_tv_flat_f(y, i)
+        if !(abs(p - q) <= atol + rtol * abs(q) || p == q) { return false }
+    }
+    return true
+}
+
+# -- reducing every element to one number (sums stay in C, see nls_t_sum_f) ---------------------------------------
+
+fn empty_reduce(what: str, line: int) { nls_panic_at(line, what + " of an empty tensor") }
+
+# Where element at (counted in row-major order) of t is, from the view's offset.
+fn place(t: Tensor<f32>, at: int) -> int {
+    var pos = 0
+    var rest = at
+    var a = nls_tv_ndim(t) - 1
+    while a >= 0 {
+        let n = nls_tv_shape(t, a)
+        pos += rest % n * nls_tv_stride(t, a)
+        rest = rest / n
+        a -= 1
+    }
+    return pos
+}
+
+# The row-major position of the largest element of t, or of the smallest when smallest; the first NaN when there is
+# one, as NumPy does. t has elements and no low precision type. Each row along the last axis is one loop, and a
+# tensor whose elements are in order is a single row.
+fn extreme_at(t: Tensor<f32>, smallest: bool, line: int) -> int {
+    let nd = nls_tv_ndim(t)
+    let total = nls_tv_numel(t)
+    var len = total
+    var step = 1
+    if nd > 0 && !nls_t_is_contiguous(t, line) {
+        len = nls_tv_shape(t, nd - 1)
+        step = nls_tv_stride(t, nd - 1)
+    }
+    var idx: [int] = []
+    for i in 0..nd { idx.push(0) }
+    let fl = nls_tv_float(t)
+    var bf = 0.0
+    var bi = 0
+    if fl {
+        bf = nls_tv_flat_f(t, 0)
+        if bf != bf { return 0 }
+    } else {
+        bi = nls_tv_flat_i(t, 0)
+    }
+    var at = 0
+    var base = 0   # where the row starts, from the view's offset
+    var r = 0      # row-major position of the row's first element
+    while r < total {
+        if fl && smallest {
+            for k in 0..len {
+                let v = nls_tv_flat_f(t, base + k * step)
+                if v != v { return r + k }
+                if v < bf { bf = v; at = r + k }
+            }
+        } else if fl {
+            for k in 0..len {
+                let v = nls_tv_flat_f(t, base + k * step)
+                if v != v { return r + k }
+                if v > bf { bf = v; at = r + k }
+            }
+        } else if smallest {
+            for k in 0..len {
+                let v = nls_tv_flat_i(t, base + k * step)
+                if v < bi { bi = v; at = r + k }
+            }
+        } else {
+            for k in 0..len {
+                let v = nls_tv_flat_i(t, base + k * step)
+                if v > bi { bi = v; at = r + k }
+            }
+        }
+        r += len
+        var a = nd - 2   # on to the next row
+        while a >= 0 {
+            idx[a] = idx[a] + 1
+            base += nls_tv_stride(t, a)
+            if idx[a] < nls_tv_shape(t, a) { break }
+            base -= idx[a] * nls_tv_stride(t, a)
+            idx[a] = 0
+            a -= 1
+        }
+    }
+    return at
+}
+
+# The largest or smallest element, with the name the error gives the reduction (what).
+fn extreme_f(t: Tensor<f32>, smallest: bool, what: str, line: int) -> float {
+    if nls_tv_low(t) { return extreme_f(nls_tv_up(t), smallest, what, line) }
+    if nls_tv_numel(t) == 0 { empty_reduce(what, line) }
+    return nls_tv_flat_f(t, place(t, extreme_at(t, smallest, line)))
+}
+
+fn extreme_i(t: Tensor<f32>, smallest: bool, what: str, line: int) -> int {
+    if nls_tv_low(t) { return extreme_i(nls_tv_up(t), smallest, what, line) }
+    if nls_tv_numel(t) == 0 { empty_reduce(what, line) }
+    return nls_tv_flat_i(t, place(t, extreme_at(t, smallest, line)))
+}
+
+fn nls_t_max_f(t: Tensor<f32>, line: int) -> float {
+    nls_tv_cpu(t, "max_f", line)
+    return extreme_f(t, false, "max", line)
+}
+
+fn nls_t_max_i(t: Tensor<f32>, line: int) -> int {
+    nls_tv_cpu(t, "max_i", line)
+    return extreme_i(t, false, "max", line)
+}
+
+fn nls_t_min_f(t: Tensor<f32>, line: int) -> float {
+    nls_tv_cpu(t, "min_f", line)
+    return extreme_f(t, true, "min", line)
+}
+
+fn nls_t_min_i(t: Tensor<f32>, line: int) -> int {
+    nls_tv_cpu(t, "min_i", line)
+    return extreme_i(t, true, "min", line)
+}
+
+# The row-major position of the largest element; of the first NaN when there is one.
+fn nls_t_argmax(t: Tensor<f32>, line: int) -> int {
+    nls_tv_cpu(t, "argmax", line)
+    if nls_tv_low(t) { return nls_t_argmax(nls_tv_up(t), line) }
+    if nls_tv_numel(t) == 0 { empty_reduce("argmax", line) }
+    return extreme_at(t, false, line)
+}
+
+# The sum over the number of elements; NaN when there are none.
+fn nls_t_mean_f(t: Tensor<f32>, line: int) -> float {
+    nls_tv_cpu(t, "mean_f", line)
+    let n = nls_tv_numel(t)
+    if n == 0 {
+        let z = 0.0
+        return z / z
+    }
+    return nls_t_sum_f(t, line) / float(n)
+}
+
+# -- reducing along one axis: the result has the other axes, and that axis at size 1 when keep ---------------------
+
+fn reduce_name(op: int) -> str {
+    if op == r_max() { return "max" }
+    if op == r_min() { return "min" }
+    return "argmax"
+}
+
+# Where element e of the result is in t, from t's offset, when the result has t's axes but axis a.
+fn place_without(t: Tensor<f32>, a: int, e: int) -> int {
+    var pos = 0
+    var rest = e
+    var i = nls_tv_ndim(t) - 1
+    while i >= 0 {
+        if i != a {
+            let n = nls_tv_shape(t, i)
+            pos += rest % n * nls_tv_stride(t, i)
+            rest = rest / n
+        }
+        i -= 1
+    }
+    return pos
+}
+
+# When the axis is the innermost in memory, each element of the result reduces one run of t; otherwise whole slices
+# are combined with the elementwise kernels, which read memory in order.
+fn reduce_axis(t: Tensor<f32>, axis: int, keep: bool, op: int, line: int) -> Tensor<f32> {
+    if nls_tv_low(t) {
+        let r = reduce_axis(nls_tv_up(t), axis, keep, op, line)
+        if op == r_argmax() { return r }
+        return nls_tv_down(r, nls_tv_dtype(t), line)
+    }
+    let a = nls_tv_axis(t, axis, 0, line)
+    let n = nls_tv_shape(t, a)
+    if op != r_sum() && n == 0 { nls_panic_at(line, reduce_name(op) + " over an axis of size 0") }
+    var dt = nls_tv_dtype(t)
+    if op == r_argmax() { dt = 3 }   # positions are i64 (NLS_I64)
+    let out = nls_tv_new_without(t, a, dt, op == r_sum(), line)
+    let nd = nls_tv_ndim(t)
+    var inner = nls_tv_stride(t, a) == 1 || n == 1
+    for i in 0..nd {
+        if i != a && nls_tv_stride(t, i) == 1 && nls_tv_shape(t, i) > 1 { inner = false }
+    }
+    if op != r_argmax() && !inner && n > 0 {
+        var with = op_add()
+        if op == r_sum() {
+            nls_tv_combine(with, out, out, nls_t_select(t, a, 0, line), line)
+        } else {
+            nls_tv_copy_into(out, nls_t_select(t, a, 0, line), line)
+            with = op_max()
+            if op == r_min() { with = op_min() }
+        }
+        for k in 1..n { nls_tv_combine(with, out, out, nls_t_select(t, a, k, line), line) }
+    } else if n > 0 {
+        for e in 0..nls_tv_numel(out) { nls_tv_reduce_into(t, out, e, place_without(t, a, e), n, a, op, line) }
+    }
+    if keep { return nls_t_unsqueeze(out, a, line) }
+    return out
+}
+
+fn nls_t_sum_axis(t: Tensor<f32>, axis: int, keep: bool, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "sum_axis", line)
+    return reduce_axis(t, axis, keep, r_sum(), line)
+}
+
+fn nls_t_max_axis(t: Tensor<f32>, axis: int, keep: bool, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "max_axis", line)
+    return reduce_axis(t, axis, keep, r_max(), line)
+}
+
+fn nls_t_min_axis(t: Tensor<f32>, axis: int, keep: bool, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "min_axis", line)
+    return reduce_axis(t, axis, keep, r_min(), line)
+}
+
+fn nls_t_argmax_axis(t: Tensor<f32>, axis: int, keep: bool, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "argmax_axis", line)
+    return reduce_axis(t, axis, keep, r_argmax(), line)
+}
+
+fn nls_t_mean_axis(t: Tensor<f32>, axis: int, keep: bool, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "mean_axis", line)
+    if nls_tv_low(t) { return nls_tv_down(nls_t_mean_axis(nls_tv_up(t), axis, keep, line), nls_tv_dtype(t), line) }
+    let a = nls_tv_axis(t, axis, 0, line)
+    let s = reduce_axis(t, axis, keep, r_sum(), line)
+    return nls_tv_binop(op_div(), s, nls_tv_scalar(float(nls_tv_shape(t, a)), nls_tv_dtype(t)), line)
+}
+
+# -- scans: out[..., k, ...] combines every element up to k along one axis -----------------------------------------
+# The result is a new contiguous tensor. When the axis is the last one each row is one running loop (in C);
+# otherwise whole slices are combined with the elementwise kernels, which read memory in order and vectorize.
+
+fn scan(t: Tensor<f32>, axis: int, op: int, line: int) -> Tensor<f32> {
+    if nls_tv_low(t) { return nls_tv_down(scan(nls_tv_up(t), axis, op, line), nls_tv_dtype(t), line) }
+    let a = nls_tv_axis(t, axis, 0, line)
+    let out = nls_tv_clone(t, line)
+    let n = nls_tv_shape(out, a)
+    if nls_tv_numel(out) == 0 || n < 2 { return out }
+    if a == nls_tv_ndim(out) - 1 {
+        var bad = false
+        for r in 0..nls_tv_numel(out) / n {
+            if nls_tv_scan_row(out, r * n, n, op) { bad = true }
+        }
+        if bad {
+            var name = "cumprod"
+            if op == op_add() { name = "cumsum" }
+            nls_panic_at(line, "integer overflow in tensor " + name)
+        }
+        return out
+    }
+    var prev = nls_t_select(out, a, 0, line)
+    for k in 1..n {
+        let cur = nls_t_select(out, a, k, line)
+        nls_tv_combine(op, cur, cur, prev, line)
+        prev = cur
+    }
+    return out
+}
+
+fn nls_t_cumsum(t: Tensor<f32>, axis: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "cumsum", line)
+    return scan(t, axis, op_add(), line)
+}
+
+fn nls_t_cumprod(t: Tensor<f32>, axis: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "cumprod", line)
+    return scan(t, axis, op_mul(), line)
+}
+
+fn nls_t_cummax(t: Tensor<f32>, axis: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "cummax", line)
+    return scan(t, axis, op_max(), line)
+}
+
+fn nls_t_cummin(t: Tensor<f32>, axis: int, line: int) -> Tensor<f32> {
+    nls_tv_cpu(t, "cummin", line)
+    return scan(t, axis, op_min(), line)
+}
+
+# -- printing: Tensor<f32>[2, 3] [[1, 2, 3], [4, 5, 6]]; axes longer than 6 show their first and last 3 when the
+# tensor has more than 1000 elements, like NumPy --------------------------------------------------------------------
+
+fn add(b: bytes, s: str) { nls_bytes_add(b, s, 0, s.len()) }
+
+# The elements of u from axis d on, starting at position at of its storage.
+fn repr_at(b: bytes, u: Tensor<f32>, d: int, at: int, summarize: bool, shown: int) {
+    if d == nls_tv_ndim(u) {
+        add(b, nls_tv_item_text(u, at, shown))
+        return
+    }
+    add(b, "[")
+    let n = nls_tv_shape(u, d)
+    let step = nls_tv_stride(u, d)
+    var i = 0
+    while i < n {
+        if summarize && n > 6 && i == 3 {
+            add(b, ", ...")
+            i = n - 3
+        }
+        if i > 0 { add(b, ", ") }
+        repr_at(b, u, d + 1, at + i * step, summarize, shown)
+        i += 1
+    }
+    add(b, "]")
+}
+
+fn nls_t_repr(t: Tensor<f32>) -> str {
+    var b = bytes.with_capacity(64)
+    let d = nls_tv_dtype(t)
+    add(b, "Tensor<")
+    add(b, dtype_name(d))
+    add(b, ">")
+    add(b, nls_tv_shape_text(t))
+    add(b, " ")
+    if nls_tv_gpu(t) >= 0 {   # the elements stay on the GPU: print where they are
+        add(b, nls_t_device(t, 0))
+        return nls_bytes_text(b, 0, b.len())
+    }
+    let u = nls_tv_up(t)
+    repr_at(b, u, 0, nls_tv_offset(u), nls_tv_numel(t) > 1000, d)
+    return nls_bytes_text(b, 0, b.len())
+}

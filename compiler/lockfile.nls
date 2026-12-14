@@ -1,0 +1,178 @@
+# neuralese.lock: the exact packages a project builds with. Ported from src/neuralese/pkg/lock.py.
+#
+# A lock file with a missing key is damaged, with the same message as lock.py. One with a value of the wrong type is
+# damaged too, where lock.py either says so with a Python error message or stops with a Python exception.
+
+import std.fs
+import std.json
+import std.lists
+import std.strings
+import source
+import toml
+import semver
+import pkgutil
+
+pub fn file_name() -> str { return "neuralese.lock" }
+
+pub fn header() -> str { return "# neuralese.lock: written by neuralese fetch. Commit it; do not edit it by hand.\n" }
+
+pub struct Locked {
+    name: str
+    version: semver.Version
+    source: str                 # "git+https://..." or "path+relative/folder"
+    commit: str
+    hash: str
+    dependencies: [str]
+}
+
+impl Locked {
+    pub fn git(self) -> Option<str> {
+        if self.source.starts_with("git+") { return Some(self.source.slice(4, self.source.len())) }
+        return None
+    }
+
+    pub fn path(self) -> Option<str> {
+        if self.source.starts_with("path+") { return Some(self.source.slice(5, self.source.len())) }
+        return None
+    }
+}
+
+pub struct Lock {
+    inputs: str                 # hash of every manifest's dependency tables the resolution started from
+    packages: {str: Locked}
+}
+
+fn damaged(path: str, why: str) -> str {
+    return path + " is damaged (" + why + "); delete it and run neuralese fetch"
+}
+
+# The string under key, or why not: the key's repr when it is missing (a KeyError in lock.py).
+fn text(t: {str: toml.Val}, key: str, default: Option<str>, path: str) -> Result<str, str> {
+    if !t.has(key) {
+        match default {
+            Some(d) => return Ok(d)
+            None => return Err(damaged(path, source.py_repr(key)))
+        }
+    }
+    match t[key] {
+        Str(s) => return Ok(s)
+        _ => return Err(damaged(path, key + " is not a string"))
+    }
+}
+
+# The lock file in folder root, or None when there is none.
+pub fn read(root: str) -> Result<Option<Lock>, str> {
+    let path = pkgutil.join(root, file_name())
+    if !fs.exists(path) { return Ok(None) }
+    let data = toml.loads(fs.read(path)?, path)?
+    var list: [toml.Val] = []
+    if data.has("package") {
+        match data["package"] {
+            Arr(xs) => { list = xs }
+            _ => return Err(damaged(path, "package is not an array of tables"))
+        }
+    }
+    var pkgs: {str: Locked} = {}
+    for item in list {
+        var p: {str: toml.Val} = {}
+        match item {
+            Table(t) => { p = t }
+            _ => return Err(damaged(path, "a package is not a table"))
+        }
+        let name = text(p, "name", None, path)?
+        let version = semver.parse_version(text(p, "version", None, path)?, "version")?
+        let src = text(p, "source", None, path)?
+        let commit = text(p, "commit", Some(""), path)?
+        let hash = text(p, "hash", Some(""), path)?
+        var deps: [str] = []
+        if p.has("dependencies") {
+            match p["dependencies"] {
+                Arr(xs) => {
+                    for x in xs {
+                        match x {
+                            Str(s) => deps.push(s)
+                            _ => return Err(damaged(path, "a dependency is not a string"))
+                        }
+                    }
+                }
+                _ => return Err(damaged(path, "dependencies is not an array"))
+            }
+        }
+        pkgs[name] = Locked { name: name, version: version, source: src, commit: commit, hash: hash,
+                              dependencies: deps }
+    }
+    let inputs = text(data, "inputs", Some(""), path)?
+    return Ok(Some(Lock { inputs: inputs, packages: pkgs }))
+}
+
+# The text of the lock file for lock.
+pub fn render(lock: Lock) -> str {
+    var out: [str] = [header(), "inputs = " + toml.quote(lock.inputs) + "\n"]
+    for name in lists.sorted(lock.packages.keys()) {
+        let e = lock.packages[name]
+        out.push("\n[[package]]\n")
+        out.push("name = " + toml.quote(e.name) + "\nversion = " + toml.quote(e.version.text()) + "\n")
+        out.push("source = " + toml.quote(e.source) + "\n")
+        if e.commit != "" { out.push("commit = " + toml.quote(e.commit) + "\n") }
+        if e.hash != "" { out.push("hash = " + toml.quote(e.hash) + "\n") }
+        var deps: [toml.Val] = []
+        for d in lists.sorted(e.dependencies) { deps.push(toml.Val.Str(d)) }
+        out.push("dependencies = " + toml.value(toml.Val.Arr(deps)) + "\n")
+    }
+    return strings.join(out, "")
+}
+
+# Write the lock file in folder root, leaving the file alone when it already says the same.
+pub fn write(root: str, lock: Lock) -> Result<int, str> {
+    let t = render(lock)
+    let path = pkgutil.join(root, file_name())
+    if fs.exists(path) {
+        if fs.read(path)? == t { return Ok(0) }
+    }
+    let _ = fs.write(path, t)?
+    return Ok(0)
+}
+
+# For nlsc lock: the lock file in DIR as one line of JSON (null when there is none), or error TAB message; with
+# rewrite, also writes it back.
+pub fn dump(root: str, rewrite: bool) -> str {
+    match read(root) {
+        Err(e) => return "error\t" + e
+        Ok(found) => {
+            match found {
+                None => return "null"
+                Some(l) => {
+                    if rewrite {
+                        match write(root, l) {
+                            Err(e) => return "error\t" + e
+                            Ok(_) => {}
+                        }
+                    }
+                    var pk: [json.Json] = []
+                    for n in l.packages.keys() {
+                        let e = l.packages[n]
+                        var ds: [json.Json] = []
+                        for d in e.dependencies { ds.push(json.Json.Str(d)) }
+                        var git = json.Json.Null
+                        match e.git() {
+                            Some(g) => { git = json.Json.Str(g) }
+                            None => {}
+                        }
+                        var p = json.Json.Null
+                        match e.path() {
+                            Some(x) => { p = json.Json.Str(x) }
+                            None => {}
+                        }
+                        let fields = [json.Json.Str(n), json.Json.Str(e.version.text()), json.Json.Str(e.source),
+                                      json.Json.Str(e.commit), json.Json.Str(e.hash), json.Json.Arr(ds), git, p]
+                        pk.push(json.Json.Arr(fields))
+                    }
+                    var o: {str: json.Json} = {}
+                    o["inputs"] = json.Json.Str(l.inputs)
+                    o["packages"] = json.Json.Arr(pk)
+                    return json.stringify(json.Json.Obj(o))
+                }
+            }
+        }
+    }
+}

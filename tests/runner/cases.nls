@@ -1,0 +1,420 @@
+# Case files (tests/cases/**/*.nlt): the tests nltest runs, as plain text. See tests/runner/README.md for the format.
+#
+#   === name                 a test case; header lines (key: value) follow until the first section
+#   skip: reason             always skipped
+#   needs: node              skipped when the tool is missing (node, tsan, web: the tests/web packages; gpu: a
+#                            GPU the driver finds, else the programs are only built)
+#   fake: cuda cublas nccl   run against tests/gpu's stand-in libraries instead of a GPU's own (cuda always)
+#   timeout: 120             seconds for the whole case (default: nltest --timeout, 600)
+#   serve: CMD               a server started in the case's folder before the steps and stopped after them; $PORT is
+#                            a free port, which the steps read as NLTEST_PORT, and $NLSC the compiler
+#   --- file NAME, dir NAME  a file or folder made in the case's own folder: before anything runs when written
+#                            before the first step, else just before the step it follows
+#   --- src KIND [at=PATH]   a program, and the start of a step; KIND is ok, run, asan, tsan, error, error-js or web
+#   --- src nlsc=CMD [at=P]  what `nlsc CMD FILE [P]` prints for the program, run in the case's folder
+#   --- out-close RTOL [ATOL]  out, with each number within ATOL + RTOL * |expected| (ATOL defaults to RTOL)
+#   --- stdin | out | code | panic | error [type|syntax] | out-has | out-not | err-has | err-not | args | env
+#
+# $WORK in a step stands for the case's own folder (a new one for every run), and $NLSC in its args and env for the
+# compiler nltest runs with.
+#
+# The text of a section is its lines, each ending with a newline; "nonl" after a section's name drops the last one,
+# and "escaped" reads \r, \t, \0, \xNN and \\ in it as the characters they stand for.
+# A line that starts with a backslash loses it, so "\=== x" is the text "=== x" and "\\n" is "\n" at the start of a
+# line.
+
+import std.fs
+import std.strings
+import close
+import std.lists
+
+pub struct Step {
+    kind: str,
+    nlsc_cmd: str,   # kind nlsc: the nlsc command whose output is checked (tokens, tree, resolved, checked, c)
+    at: str,
+    line: int,
+    src: str,
+    stdin: str,
+    has_out: bool,
+    out: str,
+    close: bool,    # out-close: numbers compared with a tolerance
+    rtol: float,
+    atol: float,
+    has_code: bool,
+    code: int,
+    panic: str,
+    error: str,
+    error_class: str,    # "type", "syntax" or "" for either
+    out_has: [str],
+    out_not: [str],
+    err_has: [str],
+    err_not: [str],
+    args: [str],
+    env: [str],
+    files: [File],    # written into the case's folder just before this step runs
+    dirs: [str],
+    dom: str          # a web step's steps for tests/web/dom.mjs, as JSON ("" for the page as it loads)
+    built: [Built],   # a web step's checks on the files the build wrote
+    js_has: [str],    # a web step: lines the JavaScript module (neuralese web) contains, or not
+    js_not: [str]
+}
+
+# --- built NAME: lines a file the web build wrote must contain (has), or with built-not must not; a built-not with
+# no lines says the file is not there. NAME is a path in the output folder, and a * in its last part matches.
+pub struct Built { name: str, lines: [str], has: bool }
+
+pub struct File { name: str, text: str }
+
+pub struct Case {
+    path: str,
+    name: str,
+    line: int,
+    skip: str,
+    needs: [str],
+    fakes: [str],        # tests/gpu's stand-in libraries the case runs against: cuda, cublas, nccl
+    timeout: int,
+    serve: str,    # the serve: header's command, "" for none
+    files: [File],
+    dirs: [str],
+    steps: [Step]
+}
+
+impl Case {
+    # The id a person types: the case file's path from tests/cases without .nlt, two colons, the name.
+    pub fn id(self) -> str { return short(self.path) + "::" + self.name }
+}
+
+pub fn short(path: str) -> str {
+    var p = path
+    match p.find("tests/cases/") {
+        Some(i) => { p = p.slice(i + 12, p.len()) }
+        None => {}
+    }
+    if p.ends_with(".nlt") { p = p.slice(0, p.len() - 4) }
+    return p
+}
+
+pub fn kinds() -> [str] { return ["ok", "run", "asan", "tsan", "error", "error-js", "web"] }
+
+pub fn new_step(kind: str, at: str, line: int) -> Step {
+    return Step {
+        kind: kind, nlsc_cmd: "", at: at, line: line, src: "", stdin: "", has_out: false, out: "", close: false, rtol: 0.0, atol: 0.0, has_code: false, code: 0,
+        panic: "", error: "", error_class: "", out_has: [], out_not: [], err_has: [], err_not: [], args: [], env: [],
+        files: [], dirs: [], dom: "", built: [], js_has: [], js_not: []
+    }
+}
+
+fn new_case(path: str, name: str, line: int) -> Case {
+    return Case { path: path, name: name, line: line, skip: "", needs: [], fakes: [], timeout: 0, serve: "", files: [],
+                  dirs: [], steps: [] }
+}
+
+fn hex_digit(c: str) -> int {
+    let digits = "0123456789abcdef"
+    match digits.find(c.lower()) {
+        Some(i) => return i
+        None => return -1
+    }
+}
+
+# The text of an "escaped" section: \\, \r, \t, \0 and \xNN (below 80) stand for the characters git or an editor
+# would change or hide, such as the carriage returns of a Windows line end.
+fn unescape_text(t: str) -> Result<str, str> {
+    var parts: [str] = []
+    let cs = t.chars()
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c != "\\" {
+            parts.push(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= cs.len() { return Err("a backslash at the end of an escaped section") }
+        let n = cs[i + 1]
+        if n == "\\" { parts.push("\\") } else if n == "r" { parts.push("\r") } else if n == "t" { parts.push("\t") } else if n == "0" {
+            parts.push(chr(0))
+        } else if n == "x" && i + 3 < cs.len() && hex_digit(cs[i + 2]) >= 0 && hex_digit(cs[i + 3]) >= 0 {
+            let v = hex_digit(cs[i + 2]) * 16 + hex_digit(cs[i + 3])
+            if v >= 128 { return Err("\\x" + cs[i + 2] + cs[i + 3] + " is not ASCII; write the character itself") }
+            parts.push(chr(v))
+            i += 2
+        } else {
+            return Err("unknown escape \\" + n + " (\\\\, \\r, \\t, \\0, \\xNN)")
+        }
+        i += 2
+    }
+    return Ok(strings.join(parts, ""))
+}
+
+fn unescape(ln: str) -> str {
+    if ln.starts_with("\\") { return ln.slice(1, ln.len()) }
+    return ln
+}
+
+# The lines of a section as text: each followed by a newline.
+fn body(lines: [str]) -> str {
+    var parts: [str] = []
+    for ln in lines { parts.push(ln + "\n") }
+    return strings.join(parts, "")
+}
+
+fn nonempty(lines: [str]) -> [str] {
+    var r: [str] = []
+    for ln in lines {
+        if ln != "" { r.push(ln) }
+    }
+    return r
+}
+
+pub struct Parsed { cases: [Case], errors: [str] }
+
+# Read a case file. Mistakes in it are errors that name the file and line; the cases before a mistake still run.
+pub fn parse(path: str, text: str) -> Parsed {
+    var cases: [Case] = []
+    var errors: [str] = []
+    let lines = text.split("\n")
+    var n = lines.len()
+    if n > 0 && lines[n - 1] == "" { n = n - 1 }  # the newline at the end of the file
+    var cur = new_case(path, "", 0)
+    var have = false
+    var bad = false
+    var sec = ""  # the open section: its name and attributes as written
+    var sec_line = 0
+    var acc: [str] = []
+    var i = 0
+    while i <= n {
+        let at_end = i == n
+        var ln = ""
+        if !at_end { ln = lines[i] }
+        let header = at_end || ln.starts_with("=== ") || ln.starts_with("--- ")
+        if header && sec != "" {
+            match close(cur, sec, sec_line, acc) {
+                Ok(c) => { cur = c }
+                Err(e) => {
+                    errors.push(path + ":" + str(sec_line) + ": " + e)
+                    bad = true
+                }
+            }
+            sec = ""
+            acc = []
+        }
+        if header && (at_end || ln.starts_with("=== ")) && have {
+            if !bad {
+                if cur.steps.len() == 0 && cur.skip == "" {
+                    errors.push(path + ":" + str(cur.line) + ": case " + cur.name + " has no program (--- src)")
+                } else {
+                    cases.push(cur)
+                }
+            }
+            have = false
+        }
+        if at_end { break }
+        if ln.starts_with("=== ") {
+            let name = ln.slice(4, ln.len()).trim()
+            if name == "" { errors.push(path + ":" + str(i + 1) + ": a case needs a name after ===") }
+            cur = new_case(path, name, i + 1)
+            have = true
+            bad = false
+        } else if ln.starts_with("--- ") {
+            if !have {
+                errors.push(path + ":" + str(i + 1) + ": a section before the first case (=== name)")
+            } else {
+                sec = ln.slice(4, ln.len()).trim()
+                sec_line = i + 1
+                if sec.starts_with("src") {
+                    match start_step(sec, i + 1) {
+                        Ok(st) => { cur.steps.push(st) }
+                        Err(e) => {
+                            errors.push(path + ":" + str(i + 1) + ": " + e)
+                            bad = true
+                        }
+                    }
+                }
+            }
+        } else if sec != "" {
+            acc.push(unescape(ln))
+        } else if have && ln.trim() != "" && !ln.starts_with("#") {
+            match header_line(cur, ln) {
+                Ok(c) => { cur = c }
+                Err(e) => {
+                    errors.push(path + ":" + str(i + 1) + ": " + e)
+                    bad = true
+                }
+            }
+        }
+        i = i + 1
+    }
+    return Parsed { cases: cases, errors: errors }
+}
+
+fn start_step(sec: str, line: int) -> Result<Step, str> {
+    let words = strings.words(sec)
+    var kind = "ok"
+    var cmd = ""
+    var at = ""
+    for k in 1..words.len() {
+        let w = words[k]
+        if w == "nonl" || w == "escaped" { continue }
+        if w.starts_with("nlsc=") {
+            kind = "nlsc"
+            cmd = w.slice(5, w.len())
+            if cmd == "" { return Err("nlsc= needs a command, such as nlsc=tokens") }
+        } else if w.starts_with("at=") { at = w.slice(3, w.len()) } else {
+            var known = false
+            for x in kinds() {
+                if x == w { known = true }
+            }
+            if !known { return Err("unknown kind " + w + " (ok, run, asan, tsan, error, web, nlsc=CMD)") }
+            kind = w
+        }
+    }
+    var st = new_step(kind, at, line)
+    st.nlsc_cmd = cmd
+    return Ok(st)
+}
+
+fn header_line(c: Case, ln: str) -> Result<Case, str> {
+    var cur = c
+    let at = ln.find(":")
+    if at.is_none() { return Err("expected key: value, a section (--- name) or a case (=== name)") }
+    let k = at.unwrap()
+    let key = ln.slice(0, k).trim()
+    let value = ln.slice(k + 1, ln.len()).trim()
+    if key == "skip" { cur.skip = value } else if key == "needs" {
+        for w in strings.words(value) { cur.needs.push(w) }
+    } else if key == "fake" {
+        for w in strings.words(value) {
+            if w != "cuda" && w != "cublas" && w != "nccl" { return Err("fake: " + w + " is not one of cuda, cublas, nccl") }
+            cur.fakes.push(w)
+        }
+        if !lists.contains(cur.fakes, "cuda") { cur.fakes.push("cuda") }   # the others need the stand-in driver too
+    } else if key == "timeout" {
+        match strings.parse_int(value) {
+            Some(t) => { cur.timeout = t }
+            None => return Err("timeout: expected seconds, not " + value)
+        }
+    } else if key == "serve" {
+        if value == "" { return Err("serve: expected a command") }
+        cur.serve = value
+    } else {
+        return Err("unknown header " + key + " (skip, needs, fake, timeout, serve)")
+    }
+    return Ok(cur)
+}
+
+fn close(c: Case, sec: str, line: int, lines: [str]) -> Result<Case, str> {
+    var cur = c
+    var words = strings.words(sec)
+    let name = words[0]
+    var text = body(lines)
+    var nonl = false
+    var escaped = false
+    while words.len() > 1 && (words[words.len() - 1] == "nonl" || words[words.len() - 1] == "escaped") {
+        if words.pop() == "nonl" { nonl = true } else { escaped = true }
+    }
+    if nonl && text.ends_with("\n") { text = text.slice(0, text.len() - 1) }
+    if escaped { text = unescape_text(text)? }
+    if name == "file" || name == "dir" {
+        if words.len() != 2 { return Err("--- " + name + " takes one name") }
+        if words[1].starts_with("/") || words[1].contains("..") { return Err("--- " + name + ": a name inside the case's folder") }
+        if cur.steps.len() == 0 {
+            if name == "file" { cur.files.push(File { name: words[1], text: text }) } else { cur.dirs.push(words[1]) }
+        } else {
+            var st = cur.steps.pop()
+            if name == "file" { st.files.push(File { name: words[1], text: text }) } else { st.dirs.push(words[1]) }
+            cur.steps.push(st)
+        }
+        return Ok(cur)
+    }
+    if name == "src" {
+        var st = cur.steps.pop()
+        st.src = text
+        cur.steps.push(st)
+        return Ok(cur)
+    }
+    if cur.steps.len() == 0 { return Err("--- " + name + " before the first --- src") }
+    var st = cur.steps.pop()
+    if name == "stdin" { st.stdin = text } else if name == "out" {
+        st.has_out = true
+        st.out = text
+    } else if name == "out-close" {
+        if words.len() < 2 || words.len() > 3 { return Err("--- out-close takes RTOL and an optional ATOL") }
+        if st.kind != "run" && st.kind != "asan" { return Err("--- out-close is for run and asan steps") }
+        st.has_out = true
+        st.out = text
+        st.close = true
+        match close.tolerance(words[1]) {
+            Some(v) => { st.rtol = v }
+            None => return Err("--- out-close: RTOL is a number such as 2e-6")
+        }
+        st.atol = st.rtol
+        if words.len() == 3 {
+            match close.tolerance(words[2]) {
+                Some(v) => { st.atol = v }
+                None => return Err("--- out-close: ATOL is a number such as 1e-3")
+            }
+        }
+    } else if name == "code" {
+        match strings.parse_int(text.trim()) {
+            Some(v) => {
+                st.has_code = true
+                st.code = v
+            }
+            None => return Err("--- code: expected a number")
+        }
+    } else if name == "panic" {
+        st.panic = text.trim()
+    } else if name == "error" {
+        if text.ends_with("\n") { text = text.slice(0, text.len() - 1) }
+        st.error = text
+        if words.len() == 2 && (words[1] == "type" || words[1] == "syntax") { st.error_class = words[1] } else if words.len() != 1 {
+            return Err("--- error takes nothing, type or syntax")
+        }
+    } else if name == "out-has" {
+        for ln in nonempty(lines) { st.out_has.push(ln) }
+    } else if name == "out-not" {
+        for ln in nonempty(lines) { st.out_not.push(ln) }
+    } else if name == "err-has" {
+        for ln in nonempty(lines) { st.err_has.push(ln) }
+    } else if name == "err-not" {
+        for ln in nonempty(lines) { st.err_not.push(ln) }
+    } else if name == "args" {
+        for ln in lines { st.args.push(ln) }
+    } else if name == "env" {
+        for ln in nonempty(lines) { st.env.push(ln) }
+    } else if name == "dom" {
+        st.dom = text
+    } else if name == "built" || name == "built-not" {
+        if words.len() != 2 { return Err("--- " + name + " takes one file name") }
+        st.built.push(Built { name: words[1], lines: nonempty(lines), has: name == "built" })
+    } else if name == "js-has" {
+        for ln in nonempty(lines) { st.js_has.push(ln) }
+    } else if name == "js-not" {
+        for ln in nonempty(lines) { st.js_not.push(ln) }
+    } else {
+        cur.steps.push(st)
+        return Err("unknown section " + name)
+    }
+    cur.steps.push(st)
+    return Ok(cur)
+}
+
+# Every .nlt file under dir, sorted, as paths.
+pub fn discover(dir: str) -> [str] {
+    var found: [str] = []
+    walk(dir, found)
+    return found
+}
+
+fn walk(dir: str, found: [str]) {
+    match fs.list(dir) {
+        Err(_) => {}
+        Ok(names) => {
+            for name in names {
+                let p = fs.join(dir, name)
+                if fs.is_dir(p) { walk(p, found) } else if name.ends_with(".nlt") { found.push(p) }
+            }
+        }
+    }
+}

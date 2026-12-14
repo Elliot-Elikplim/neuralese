@@ -1,0 +1,49 @@
+# Threads: spawn starts a thread, join waits for its result. Each thread gets its own copy of what it captured.
+import std.os
+
+fn count_words(lines: [str]) -> {str: int} {
+    var counts: {str: int} = {}
+    for line in lines {
+        for w in line.split(" ") {
+            if w != "" {
+                counts[w] = counts.get(w, 0) + 1
+            }
+        }
+    }
+    return counts
+}
+
+fn main() {
+    var lines: [str] = []
+    for i in 0..4000 {
+        lines.push("the quick brown fox " + str(i % 5) + " jumps over the lazy dog " + str(i % 3))
+    }
+    # split the lines into one batch per processor; each thread captures only its batch
+    let n = os.cpus()
+    var ts: [Thread<{str: int}>] = []
+    for k in 0..n {
+        var batch: [str] = []
+        var i = k
+        while i < len(lines) {
+            batch.push(lines[i])
+            i += n
+        }
+        ts.push(spawn(fn() => count_words(batch)))
+    }
+    var total: {str: int} = {}
+    for t in ts {
+        let part = t.join()
+        for w in part.keys() {
+            total[w] = total.get(w, 0) + part[w]
+        }
+    }
+    print(total["the"], total["fox"], total["0"], len(total))
+
+    # the thread changed its copy; the caller's list is as it was
+    let xs = [1, 2, 3]
+    let t = spawn(fn() -> [int] {
+        xs.push(4)
+        return xs
+    })
+    print(t.join(), xs)
+}

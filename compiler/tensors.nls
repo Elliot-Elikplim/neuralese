@@ -1,0 +1,164 @@
+# Tensor<D>: the tables behind the tensor rules, ported from src/neuralese/compiler/tensors.py
+# (docs/decisions/0008-tensors.md). The checking is in check.nls and the C in cgen.nls; this module holds what both
+# read: the element types, the forms of each method and the Tensor.name(...) functions.
+
+import std.strings
+import tast
+
+pub fn floats() -> [str] { return ["f32", "f64", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1"] }
+pub fn ints() -> [str] { return ["i32", "i64", "i8", "u8", "i4"] }
+
+pub fn dtypes() -> [str] {
+    var out = floats()
+    for d in ints() { out.push(d) }
+    return out
+}
+
+fn has(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+pub fn is_dtype(d: str) -> bool { return has(dtypes(), d) }
+pub fn is_float(d: str) -> bool { return has(floats(), d) }
+pub fn is_int(d: str) -> bool { return has(ints(), d) }
+
+# NLS_F32 for f32: the element type's code in runtime/nls_tensor.h.
+pub fn code(d: str) -> str { return "NLS_" + d.upper() }
+
+# The C name of an elementwise operator, "" for one tensors do not take.
+pub fn op_code(op: str) -> str {
+    if op == "+" { return "NLS_OP_ADD" }
+    if op == "-" { return "NLS_OP_SUB" }
+    if op == "*" { return "NLS_OP_MUL" }
+    if op == "/" { return "NLS_OP_DIV" }
+    return ""
+}
+
+# "float" for a float tensor's elements, "int" for an integer tensor's.
+pub fn elem(d: str) -> str {
+    if is_float(d) { return "float" }
+    return "int"
+}
+
+pub fn sfx(d: str) -> str {
+    if is_float(d) { return "_f" }
+    return "_i"
+}
+
+# One form of a tensor method; tast.TensorOp says what each part means.
+fn op(params: [str], ret: str, c: str) -> tast.TensorOp {
+    return tast.TensorOp { params: params, ret: ret, c: c, float_only: false, lead: [], extra: [] }
+}
+
+fn fop(params: [str], ret: str, c: str) -> tast.TensorOp {
+    var o = op(params, ret, c)
+    o.float_only = true
+    return o
+}
+
+fn with_lead(o: tast.TensorOp, lead: str) -> tast.TensorOp {
+    var out = o
+    out.lead = [lead]
+    return out
+}
+
+fn with_extra(o: tast.TensorOp, extra: [str]) -> tast.TensorOp {
+    var out = o
+    out.extra = extra
+    return out
+}
+
+# The forms of value.name(...) on a tensor, in the order they are tried; [] for a name tensors have no method for.
+pub fn forms(name: str) -> [tast.TensorOp] {
+    # facts
+    if name == "shape" || name == "strides" { return [op([], "shape", "nls_t_" + name)] }
+    if name == "ndim" || name == "numel" { return [op([], "int", "nls_t_" + name)] }
+    if name == "dtype" || name == "device" { return [op([], "str", "nls_t_" + name)] }
+    if name == "is_contiguous" { return [op([], "bool", "nls_t_is_contiguous")] }
+    # elements
+    if name == "at" { return [op(["ints*"], "S", "nls_t_at{s}")] }
+    if name == "set" { return [op(["ints*S"], "void", "nls_t_set{s}")] }
+    if name == "item" { return [op([], "S", "nls_t_item{s}")] }
+    if name == "to_list" { return [op([], "list", "nls_t_to_list")] }
+    if name == "to_bytes" { return [op([], "bytes", "nls_t_to_bytes")] }
+    # views: no copy
+    if name == "reshape" || name == "view" || name == "permute" || name == "expand" {
+        return [op(["shape"], "T", "nls_t_" + name)]
+    }
+    if name == "transpose" || name == "select" { return [op(["int", "int"], "T", "nls_t_" + name)] }
+    if name == "t" || name == "flatten" || name == "contiguous" || name == "clone" {
+        return [op([], "T", "nls_t_" + name)]
+    }
+    if name == "slice" { return [op(["int", "int", "int"], "T", "nls_t_slice")] }
+    if name == "to" { return [op(["str"], "T", "nls_t_to")] }  # a copy on a device: "cpu", "cuda", "cuda:N"
+    if name == "unsqueeze" || name == "squeeze" { return [op(["int"], "T", "nls_t_" + name)] }
+    # copies to another element type
+    if is_dtype(name) { return [with_extra(op([], "T:" + name, "nls_t_cast"), [code(name)])] }
+    # elementwise
+    if has(["exp", "log", "sqrt", "tanh", "sigmoid", "sin", "cos"], name) { return [fop([], "T", "nls_t_" + name)] }
+    if name == "abs" || name == "relu" { return [op([], "T", "nls_t_" + name)] }
+    if name == "pow" { return [fop(["float"], "T", "nls_t_pow")] }
+    if name == "maximum" { return [with_lead(op(["TS"], "T", "nls_t_binop"), "NLS_OP_MAX")] }
+    if name == "minimum" { return [with_lead(op(["TS"], "T", "nls_t_binop"), "NLS_OP_MIN")] }
+    if name == "clamp" { return [op(["S", "S"], "T", "nls_t_clamp{s}")] }
+    # in place
+    if name == "fill" { return [op(["S"], "void", "nls_t_fill{s}")] }
+    if name == "copy_" { return [op(["T"], "void", "nls_t_copy_")] }
+    if name == "add_" { return [with_lead(op(["TS"], "void", "nls_t_inplace"), "NLS_OP_ADD")] }
+    if name == "sub_" { return [with_lead(op(["TS"], "void", "nls_t_inplace"), "NLS_OP_SUB")] }
+    if name == "mul_" { return [with_lead(op(["TS"], "void", "nls_t_inplace"), "NLS_OP_MUL")] }
+    if name == "div_" { return [with_lead(op(["TS"], "void", "nls_t_inplace"), "NLS_OP_DIV")] }
+    # reductions: all elements to a number, or one axis to a tensor (keep holds that axis at size 1)
+    if has(["sum", "mean", "max", "min"], name) {
+        var whole = op([], "S", "nls_t_" + name + "{s}")
+        var axis = with_extra(op(["int"], "T", "nls_t_" + name + "_axis"), ["false"])
+        var keep = op(["int", "bool"], "T", "nls_t_" + name + "_axis")
+        if name == "mean" {
+            whole.float_only = true
+            axis.float_only = true
+            keep.float_only = true
+        }
+        return [whole, axis, keep]
+    }
+    # scans: same shape, each element combining everything before it along the axis
+    if has(["cumsum", "cumprod", "cummax", "cummin"], name) { return [op(["int"], "T", "nls_t_" + name)] }
+    if name == "argmax" {
+        return [op([], "int", "nls_t_argmax"), with_extra(op(["int"], "T:i64", "nls_t_argmax_axis"), ["false"]),
+                op(["int", "bool"], "T:i64", "nls_t_argmax_axis")]
+    }
+    # products
+    if name == "matmul" { return [op(["T"], "T", "nls_t_matmul")] }
+    # comparing
+    if name == "equal" { return [op(["T"], "bool", "nls_t_equal")] }
+    if name == "allclose" {
+        return [with_extra(op(["T"], "bool", "nls_t_allclose"), ["1e-05", "1e-08"]),
+                op(["T", "float", "float"], "bool", "nls_t_allclose")]
+    }
+    return []
+}
+
+# Tensor.name(...): its parameters (a trailing ? marks one that can be left out), whether it makes float tensors
+# only, and the element type when nothing says otherwise ("" to work it out from the values given).
+pub struct Static { params: [str], float_only: bool, default: str }
+
+pub fn static_names() -> [str] { return ["zeros", "ones", "full", "from", "from_bytes", "arange", "linspace", "eye", "rand", "randn"] }
+
+pub fn static_of(name: str) -> Static {
+    if name == "zeros" || name == "ones" { return Static { params: ["shape"], float_only: false, default: "f32" } }
+    if name == "full" { return Static { params: ["shape", "S"], float_only: false, default: "" } }
+    if name == "from" { return Static { params: ["nested"], float_only: false, default: "" } }
+    if name == "from_bytes" { return Static { params: ["bytes", "shape"], float_only: false, default: "f32" } }
+    if name == "arange" { return Static { params: ["S", "S?", "S?"], float_only: false, default: "" } }
+    if name == "linspace" { return Static { params: ["float", "float", "int"], float_only: true, default: "f32" } }
+    if name == "eye" { return Static { params: ["int"], float_only: false, default: "f32" } }
+    return Static { params: ["shape", "int"], float_only: true, default: "f32" }  # rand, randn
+}
+
+# "f32, f64, ... or i4": the element types as the error for a wrong one lists them.
+pub fn dtype_list() -> str {
+    let ds = dtypes()
+    var head: [str] = []
+    for i in 0..ds.len() - 1 { head.push(ds[i]) }
+    return strings.join(head, ", ") + " or " + ds[ds.len() - 1]
+}

@@ -1,0 +1,802 @@
+# Running one case: build each step's program with nlsc and the C compiler, run it, and check what it printed. This
+# is what tests/support.py does for the pytest suite (ok, run, tsan), step for step, so a case passes here exactly
+# when the same test passes there. The executables go in the same cache as the Python build, under the same keys.
+
+import std.os
+import std.fs
+import std.crypto
+import std.strings
+import std.json
+import std.net
+import std.lists
+import cases
+import report
+import close
+
+pub struct Env {
+    root: str,     # the repository
+    nlsc: str,     # the compiler
+    node: str,     # node, or "" when JavaScript runs are off
+    cache: str,    # the build cache (NEURALESE_CACHE)
+    work: str,     # a folder of this case's own ($WORK), for the files the case and its programs make
+    scratch: str,  # the runner's own files for the case: programs, their input and output
+    run_timeout: int,
+    port: int,     # the case's server's port (serve:), 0 for none
+    gpu: bool,     # the driver found a GPU (nltest asks once per run, for cases with needs: gpu)
+    fakes: str,    # the folder of tests/gpu's stand-in libraries, built once per run; "" when none were built
+    fake: [str]    # the stand-ins this case runs against (its fake: header), or none
+}
+
+pub struct Outcome { status: str, message: str }
+
+pub fn passed() -> Outcome { return Outcome { status: "passed", message: "" } }
+
+fn failed(msg: str) -> Outcome { return Outcome { status: "failed", message: msg } }
+
+fn errored(msg: str) -> Outcome { return Outcome { status: "error", message: msg } }
+
+pub fn quote(s: str) -> str { return "'" + s.replace("'", "'\\''") + "'" }
+
+pub fn release() -> [str] { return ["-O2", "-std=c11", "-w"] }
+
+fn sanitize() -> [str] {
+    return ["-O1", "-g", "-std=c11", "-w", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+}
+
+fn thread_sanitizer() -> [str] {
+    return ["-O1", "-g", "-std=c11", "-w", "-fsanitize=thread", "-fno-omit-frame-pointer"]
+}
+
+# What the program needs on top of the flags: -pthread when the runtime starts threads (as build() in
+# src/neuralese/compiler/__init__.py).
+fn with_threads(c: str, base: [str]) -> [str] {
+    var fl: [str] = []
+    for f in base { fl.push(f) }
+    let threads = c.starts_with("#define NLS_THREADS") || c.contains("#define NLS_DATA_RUNTIME")
+    if threads || c.contains("\n#define NLS_TENSOR_RUNTIME 1\n") { fl.push("-pthread") }
+    return fl
+}
+
+fn libs(c: str) -> str {
+    if c.contains("\n#define NLS_GPU_RUNTIME 1\n") || c.contains("\n#define NLS_DIST_RUNTIME 1\n") { return " -lm -ldl" }
+    return " -lm"
+}
+
+fn hex16(text: str) -> str { return crypto.sha256(bytes(text)).hex().slice(0, 16) }
+
+# The executable for C built with flags, from the cache or built now (written under a temporary name and renamed
+# into place, so workers building the same program at once do not see half a file).
+fn build(e: Env, c: str, base: [str]) -> Result<str, str> {
+    let fl = with_threads(c, base)
+    let key = hex16(c + strings.join(fl, " "))
+    let exe = fs.join(e.cache, "prog_" + key)
+    if fs.exists(exe) {
+        let _ = fs.touch(exe)
+        return Ok(exe)
+    }
+    let tmp = "." + str(os.pid()) + ".tmp"
+    let cfile = fs.join(e.cache, "prog_" + key + ".c")
+    let _ = fs.write(cfile + tmp, c)?
+    let _ = fs.rename(cfile + tmp, cfile)?
+    let cmd = "cc " + strings.join(fl, " ") + " " + quote(cfile) + " -o " + quote(exe + tmp) + libs(c) + " 2>&1"
+    let r = os.run(cmd)?
+    if r.code != 0 {
+        var msg = r.out
+        if msg.len() > 4000 { msg = msg.slice(0, 4000) }
+        return Err("the C compiler failed (a compiler bug):\n" + msg)
+    }
+    let _ = fs.rename(exe + tmp, exe)?
+    return Ok(exe)
+}
+
+# tests/gpu's stand-in libraries, built into one folder of the cache (by their sources' hash, so a changed fake is
+# built again): the driver as libcuda.so.1, cuBLAS as libcublas.so.12, NCCL as libnccl.so.2. The folder, or why
+# they could not be built.
+pub fn build_fakes(root: str, cache: str) -> Result<str, str> {
+    let names = [["fake_cuda.c", "libcuda.so.1"], ["fake_cublas.c", "libcublas.so.12"], ["fake_nccl.c", "libnccl.so.2"]]
+    var all = ""
+    for n in names { all = all + fs.read(fs.join(root, "tests/gpu/" + n[0]))? }
+    let dir = fs.join(cache, "fakes_" + hex16(all))
+    if fs.is_dir(dir) { return Ok(dir) }
+    let tmp = dir + "." + str(os.pid()) + ".tmp"
+    let _ = os.run("rm -rf " + quote(tmp) + " && mkdir -p " + quote(tmp))?
+    for n in names {
+        let cmd = "cc -shared -fPIC -O1 -o " + quote(fs.join(tmp, n[1])) + " " + quote(fs.join(root, "tests/gpu/" + n[0])) + " 2>&1"
+        let r = os.run(cmd)?
+        if r.code != 0 { return Err("cannot build " + n[0] + ":\n" + r.out) }
+    }
+    let r = os.run("mv " + quote(tmp) + " " + quote(dir) + " 2>/dev/null || rm -rf " + quote(tmp))?
+    return Ok(dir)
+}
+
+# Whether the GPU driver finds a GPU here: a program that prints gpu.count(), built and run once. Its own environment
+# is the run's, so a GPU a person hides (CUDA_VISIBLE_DEVICES) stays hidden.
+pub fn has_gpu(e: Env) -> bool {
+    var st = cases.new_step("run", "", 0)
+    st.src = "import std.gpu as gpu\n\nfn main() {\n    print(gpu.count())\n}\n"
+    match compile(e, st, "c", 0) {
+        Ok(cc) => {
+            if !cc.ok { return false }
+            match build(e, cc.text, release()) {
+                Ok(exe) => {
+                    match os.run(quote(exe) + " 2>/dev/null") {
+                        Ok(r) => return r.code == 0 && r.out.trim() != "" && r.out.trim() != "0"
+                        Err(_) => return false
+                    }
+                }
+                Err(_) => return false
+            }
+        }
+        Err(_) => return false
+    }
+}
+
+pub struct Compiled { ok: bool, text: str, line: int, col: int, message: str }
+
+fn at_path(e: Env, st: cases.Step) -> str {
+    if st.at == "" { return "-" }
+    if st.at.starts_with("/") { return st.at }
+    return fs.join(e.root, st.at)
+}
+
+# nlsc CMD on the step's program: the C or JavaScript, or the error it reports (error, line, column, message) or why
+# JavaScript cannot run it (unsupported, line, message, text).
+fn compile(e: Env, st: cases.Step, cmd: str, index: int) -> Result<Compiled, str> {
+    let file = fs.join(e.scratch, "step" + str(index) + ".nls")
+    let _ = fs.write(file, st.src)?
+    let env = (
+        "NEURALESE_STD=" + quote(fs.join(e.root, "lib/std")) + " NEURALESE_RUNTIME=" +
+        quote(fs.join(e.root, "src/neuralese/runtime")) + " NEURALESE_PACKAGES= "
+    )
+    let errf = fs.join(e.scratch, "nlsc.err")
+    let r = os.run(env + quote(e.nlsc) + " " + cmd + " " + quote(file) + " " + quote(at_path(e, st)) + " 2> " + quote(errf))?
+    if r.code != 0 {
+        var why = fs.read(errf).unwrap_or("")
+        if why.len() > 2000 { why = why.slice(0, 2000) }
+        return Err("nlsc " + cmd + " stopped with exit code " + str(r.code) + ": " + why.trim())
+    }
+    var out = r.out
+    if out.ends_with("\n") { out = out.slice(0, out.len() - 1) }
+    if out.starts_with("error\t") || out.starts_with("unsupported\t") {
+        let parts = out.split("\t")
+        var msg = ""
+        if parts.len() >= 4 {
+            # error: the message is the last field; unsupported: the message, then the text shown to people, which
+            # also names the line
+            if parts[0] == "error" { msg = strings.join(rest(parts, 3), "\t") } else { msg = parts[3] }
+        }
+        var col = -1
+        if parts[0] == "error" && parts.len() >= 4 { col = int(parts[2]) }
+        return Ok(Compiled { ok: false, text: out, line: int(parts[1]), col: col, message: msg })
+    }
+    return Ok(Compiled { ok: true, text: out, line: 0, col: -1, message: "" })
+}
+
+fn rest(xs: [str], from: int) -> [str] {
+    var r: [str] = []
+    for i in from..xs.len() { r.push(xs[i]) }
+    return r
+}
+
+pub struct Ran { out: str, err: str, code: int, timed_out: bool }
+
+# Python's text mode turns \r\n and \r into \n (subprocess.run(text=True)); the native runs are read the same way.
+fn universal(s: str) -> str { return s.replace("\r\n", "\n").replace("\r", "\n") }
+
+fn env_prefix(e: Env, extra: [str]) -> str {
+    var p = ""
+    if e.fake.len() > 0 {
+        # Against the stand-in libraries: none of the runtime's settings (NLS_*) or the fakes' (FAKE_*) that the person
+        # running nltest has set, so a real cuBLAS in NLS_CUDA_LIBS cannot stand in for the fake. The driver is found
+        # on the library path; cuBLAS and NCCL only in NLS_CUDA_LIBS, which names the fakes' folder only for a case
+        # that asks for them (fake: cublas, nccl), so the others run as on a machine without them.
+        p = (
+            "unset $(env | grep -oE '^(NLS|FAKE)_[A-Za-z0-9_]+') 2>/dev/null; LD_LIBRARY_PATH=" + quote(e.fakes) +
+            " NLS_CUDA_SEARCH=off "
+        )
+        if lists.contains(e.fake, "cublas") || lists.contains(e.fake, "nccl") { p = p + "NLS_CUDA_LIBS=" + quote(e.fakes) + " " }
+    }
+    # NLTEST_WORK: the case's own folder, where its --- file sections are, for programs that read them
+    p = p + "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1 NLTEST_WORK=" + quote(e.work) + " "
+    # NLTEST_PORT: the port of the case's server (serve:)
+    if e.port != 0 { p = p + "NLTEST_PORT=" + str(e.port) + " " }
+    for kv in extra {
+        match kv.find("=") {
+            Some(i) => { p = p + kv.slice(0, i) + "=" + quote(kv.slice(i + 1, kv.len())) + " " }
+            None => {}
+        }
+    }
+    return p
+}
+
+fn execute(e: Env, argv: [str], st: cases.Step, native: bool) -> Result<Ran, str> {
+    let inf = fs.join(e.scratch, "stdin")
+    let outf = fs.join(e.scratch, "stdout")
+    let errf = fs.join(e.scratch, "stderr")
+    let _ = fs.write(inf, st.stdin)?
+    var cmd = "cd " + quote(e.root) + " && " + env_prefix(e, st.env) + "timeout -k 5 " + str(e.run_timeout)
+    for a in argv { cmd = cmd + " " + quote(a) }
+    for a in st.args { cmd = cmd + " " + quote(a) }
+    cmd = cmd + " < " + quote(inf) + " > " + quote(outf) + " 2> " + quote(errf) + "; echo $?"
+    let r = os.run(cmd)?
+    let code = int(r.out.trim())
+    var out = fs.read(outf)?
+    var err = fs.read(errf)?
+    if native {
+        out = universal(out)
+        err = universal(err)
+    }
+    return Ok(Ran { out: out, err: err, code: code, timed_out: code == 124 || code == 137 })
+}
+
+fn panic_line(err: str) -> str {
+    for ln in err.split("\n") {
+        if ln.starts_with("panic at ") { return ln }
+    }
+    return ""
+}
+
+fn tail(s: str) -> str {
+    let lines = s.split("\n")
+    if lines.len() <= 40 { return s }
+    var parts: [str] = ["... (" + str(lines.len() - 40) + " lines before)"]
+    for i in lines.len() - 40..lines.len() { parts.push(lines[i]) }
+    return strings.join(parts, "\n")
+}
+
+fn exit_text(code: int) -> str { return report.exit_text(code) }
+
+fn timeout_text(e: Env, what: str) -> str {
+    return what + " did not finish in " + str(e.run_timeout) + " s and was stopped"
+}
+
+# The program's JavaScript run on node: None when there is no node or the JavaScript target cannot run the program.
+fn run_js(e: Env, st: cases.Step, index: int) -> Result<Option<Ran>, str> {
+    if e.node == "" { return Ok(None) }
+    let js = compile(e, st, "js", index)?
+    if !js.ok {
+        if js.text.starts_with("unsupported\t") { return Ok(None) }
+        return Err("nlsc js: line " + str(js.line) + ": " + js.message)
+    }
+    let dir = fs.join(e.cache, "js")
+    if !fs.is_dir(dir) { let _ = fs.mkdir(dir) }
+    let f = fs.join(dir, hex16(js.text) + ".js")
+    if fs.exists(f) { let _ = fs.touch(f) } else {
+        let tmp = f + "." + str(os.pid()) + ".tmp"
+        let _ = fs.write(tmp, js.text)?
+        let _ = fs.rename(tmp, f)?
+    }
+    let r = execute(e, [e.node, "--stack-size=4000", f], st, false)?
+    return Ok(Some(r))
+}
+
+# The JavaScript build prints the same, exits the same and panics with the same line as the native one.
+fn same_on_js(e: Env, st: cases.Step, index: int, native: Ran) -> Result<str, str> {
+    return Ok(same_as_native(e, run_js(e, st, index)?, native))
+}
+
+fn same_as_native(e: Env, js: Option<Ran>, native: Ran) -> str {
+    match js {
+        None => return ""
+        Some(j) => {
+            if j.timed_out { return timeout_text(e, "the JavaScript build") }
+            if j.code != native.code {
+                return ("the JavaScript build exited " + exit_text(j.code) + ", the native one " + exit_text(native.code) +
+                    "\n" + report.block("JavaScript stderr", tail(j.err)))
+            }
+            if j.out != native.out {
+                return "the JavaScript build printed something else than the native one\n" + report.diff("native", native.out, "JavaScript", j.out)
+            }
+            if panic_line(j.err) != panic_line(native.err) {
+                return "the JavaScript build panicked differently\n  native:     " + panic_line(native.err) + "\n  JavaScript: " + panic_line(j.err)
+            }
+        }
+    }
+    return ""
+}
+
+fn compile_failed(c: Compiled) -> str {
+    return "the program did not compile: " + c.message
+}
+
+# The packages a web step bundles with (npm ci --prefix tests/web).
+pub fn web_modules(root: str) -> str { return fs.join(root, "tests/web/node_modules") }
+
+fn jlist(j: Option<json.Json>) -> [json.Json] {
+    match j {
+        Some(v) => return v.as_list().unwrap_or([])
+        None => return []
+    }
+}
+
+# A web step: `neuralese build --web` on the program (written as app.nls in the case's folder, next to its --- file
+# sections, unless at= names a path) into dist/ there, as a development build (React's warnings show), then
+# tests/web/dom.mjs on the built script in jsdom with the step's --- dom steps. The step's output is what the build
+# printed ("build: " and each line), then the page: "html: " and the markup of each {"html": true} step, "title: "
+# for {"title": true}, and "log: " for each console line; the page's errors are its stderr. An --- error section
+# expects the build to fail with that text; --- built checks the files it wrote, --- js-has the module itself.
+fn web_step(e: Env, st: cases.Step, index: int) -> Result<str, str> {
+    var file = fs.join(e.work, "app.nls")
+    if st.at != "" { file = at_path(e, st) }
+    let dir = parent(file)
+    if !fs.is_dir(dir) { let _ = os.run("mkdir -p " + quote(dir))? }
+    let _ = fs.write(file, st.src)?
+    let dist = fs.join(dir, "dist")
+    let errf = fs.join(e.scratch, "build.err")
+    let outf = fs.join(e.scratch, "build.out")
+    var env = (
+        "NEURALESE_STD=" + quote(fs.join(e.root, "lib/std")) + " NEURALESE_RUNTIME=" +
+        quote(fs.join(e.root, "src/neuralese/runtime")) + " NEURALESE_PACKAGES= NEURALESE_WEB_DEV=1 " +
+        "NEURALESE_WEB_MODULES=" + quote(web_modules(e.root)) + " "
+    )
+    for kv in st.env {
+        match kv.find("=") {
+            Some(k) => { env = env + kv.slice(0, k) + "=" + quote(kv.slice(k + 1, kv.len())) + " " }
+            None => {}
+        }
+    }
+    let nlsc = "cd " + quote(dir) + " && " + env + "timeout -k 5 " + str(e.run_timeout) + " " + quote(e.nlsc) + " neuralese "
+    if st.js_has.len() > 0 || st.js_not.len() > 0 {
+        let mod = fs.join(e.scratch, "app" + str(index) + ".mjs")
+        let m = os.run(nlsc + "web " + quote(file) + " -o " + quote(mod) + " > /dev/null 2> " + quote(errf))?
+        if m.code != 0 { return Ok("neuralese web failed (exit code " + str(m.code) + ")\n" + report.block("stderr", tail(fs.read(errf).unwrap_or("")))) }
+        let js = fs.read(mod)?
+        for x in st.js_has {
+            if !js.contains(x) { return Ok("the JavaScript module does not contain " + report.show(x)) }
+        }
+        for x in st.js_not {
+            if js.contains(x) { return Ok("the JavaScript module contains " + report.show(x)) }
+        }
+    }
+    let b = os.run(nlsc + "build --web " + quote(file) + " -o dist > " + quote(outf) + " 2> " + quote(errf))?
+    let bout = fs.read(outf).unwrap_or("")
+    let berr = fs.read(errf).unwrap_or("")
+    if st.error != "" {
+        if b.code == 0 { return Ok("expected the error \"" + st.error + "\", but the program built") }
+        if !berr.contains(st.error) { return Ok("a different error than expected\n  expected: " + st.error + "\n  got:      " + berr.trim()) }
+        return Ok("")
+    }
+    if b.code != 0 { return Ok("the web build failed (exit code " + str(b.code) + ")\n" + report.block("stderr", tail(berr))) }
+    var lines: [str] = []
+    for ln in (bout + berr).split("\n") {
+        if ln != "" { lines.push("build: " + ln) }
+    }
+    for bf in st.built {
+        let why = check_built(dist, bf)?
+        if why != "" { return Ok(why) }
+    }
+    var script = ""
+    for n in fs.list(dist)? {
+        if n.starts_with("app.") && n.ends_with(".js") { script = fs.join(dist, n) }
+    }
+    if script == "" { return Err("the web build wrote no app.*.js in " + dist) }
+    var steps = st.dom
+    if steps.trim() == "" { steps = "[{\"html\": true}]\n" }
+    let stepf = fs.join(e.scratch, "dom" + str(index) + ".json")
+    let _ = fs.write(stepf, steps)?
+    let r = execute(e, [e.node, fs.join(e.root, "tests/web/dom.mjs"), script, stepf, dist], st, false)?
+    if r.timed_out { return Ok(timeout_text(e, "the page")) }
+    if r.code != 0 { return Ok("the page's run in jsdom exited " + exit_text(r.code) + "\n" + report.block("stderr", tail(r.err))) }
+    let got = json.parse(r.out)?
+    var takes: [str] = []
+    match json.parse(steps) {
+        Ok(v) => {
+            for s in v.as_list().unwrap_or([]) {
+                if s.get("html").is_some() { takes.push("html: ") } else if s.get("title").is_some() { takes.push("title: ") }
+            }
+        }
+        Err(x) => return Err("--- dom is not JSON: " + x)
+    }
+    let outs = jlist(got.get("out"))
+    for i in 0..outs.len() {
+        var lead = "html: "
+        if i < takes.len() { lead = takes[i] }
+        lines.push(lead + outs[i].as_str().unwrap_or(""))
+    }
+    for l in jlist(got.get("log")) { lines.push("log: " + l.as_str().unwrap_or("")) }
+    var errs: [str] = []
+    for x in jlist(got.get("error")) { errs.push(x.as_str().unwrap_or("")) }
+    var out = strings.join(lines, "\n")
+    if lines.len() > 0 { out = out + "\n" }
+    var err = strings.join(errs, "\n")
+    if errs.len() > 0 && st.err_has.len() == 0 {
+        return Ok("the page reported errors\n" + report.block("errors", tail(err)))
+    }
+    return Ok(expectations(st, Ran { out: out, err: err, code: 0, timed_out: false }, "the page"))
+}
+
+# One --- built or --- built-not check on the web build's output folder; "" when it holds.
+fn check_built(dist: str, bf: cases.Built) -> Result<str, str> {
+    var path = fs.join(dist, bf.name)
+    let base = last(bf.name)
+    if base.contains("*") {
+        let folder = parent(path)
+        let star = base.find("*").unwrap()
+        let pre = base.slice(0, star)
+        let post = base.slice(star + 1, base.len())
+        path = ""
+        if fs.is_dir(folder) {
+            for n in fs.list(folder)? {
+                if n.starts_with(pre) && n.ends_with(post) && n.len() >= pre.len() + post.len() { path = fs.join(folder, n) }
+            }
+        }
+    }
+    let there = path != "" && fs.is_file(path)
+    if !bf.has && bf.lines.len() == 0 {
+        if there { return Ok("the build wrote " + bf.name + ", which it should not") }
+        return Ok("")
+    }
+    if !there { return Ok("the build wrote no " + bf.name) }
+    let text = fs.read(path)?
+    for x in bf.lines {
+        if bf.has && !text.contains(x) { return Ok(bf.name + " does not contain " + report.show(x) + "\n" + report.block(bf.name, tail(text))) }
+        if !bf.has && text.contains(x) { return Ok(bf.name + " contains " + report.show(x)) }
+    }
+    return Ok("")
+}
+
+fn last(p: str) -> str {
+    var at = -1
+    for i in 0..p.len() {
+        if p.slice(i, i + 1) == "/" { at = i }
+    }
+    return p.slice(at + 1, p.len())
+}
+
+# A step of kind nlsc: `nlsc CMD FILE [AT]` in the case's folder exits 0 and prints exactly `out`, which holds what
+# the Python compiler gives for the program (tests/selfhost/dump.py); test_cases_samec.py checks it still does.
+fn nlsc_step(e: Env, st: cases.Step, index: int) -> Result<str, str> {
+    # With a path (other than -), the program is written there and read from there, as a file of the case; without
+    # one it is read from the runner's own folder.
+    var file = fs.join(e.scratch, "step" + str(index) + ".nls")
+    if st.at != "" && st.at != "-" {
+        file = st.at
+        if !file.starts_with("/") { file = fs.join(e.work, file) }
+        let d = parent(file)
+        if d != "" && !fs.is_dir(d) { let _ = fs.mkdir(d)? }
+    }
+    let _ = fs.write(file, st.src)?
+    let errf = fs.join(e.scratch, "nlsc.err")
+    let outf = fs.join(e.scratch, "stdout")
+    var cmd = (
+        "cd " + quote(e.work) + " && NEURALESE_STD=" + quote(fs.join(e.root, "lib/std")) + " NEURALESE_RUNTIME=" +
+        quote(fs.join(e.root, "src/neuralese/runtime")) + " NEURALESE_PACKAGES= " + quote(e.nlsc) + " " +
+        quote(st.nlsc_cmd) + " " + quote(file)
+    )
+    if st.at != "" { cmd = cmd + " " + quote(st.at) }
+    let r = os.run(cmd + " > " + quote(outf) + " 2> " + quote(errf) + "; echo $?")?
+    let code = int(r.out.trim())
+    let out = universal(fs.read(outf)?)
+    if code != 0 {
+        return Ok("nlsc " + st.nlsc_cmd + " exited " + exit_text(code) + "\n" + report.block("stderr", tail(fs.read(errf).unwrap_or(""))))
+    }
+    if st.has_out && out != st.out {
+        return Ok("nlsc " + st.nlsc_cmd + " printed something else than the Python compiler's reference\n" + report.diff("expected", st.out, "got", out))
+    }
+    return Ok("")
+}
+
+# One step; "" when it passed, else what failed.
+fn step(e: Env, st: cases.Step, index: int) -> Result<str, str> {
+    if st.kind == "web" { return web_step(e, st, index) }
+    if st.kind == "nlsc" { return nlsc_step(e, st, index) }
+    # error-js: what nlsc js reports (the JavaScript back end refuses what it cannot translate)
+    var cmd = "c"
+    if st.kind == "error-js" { cmd = "js" }
+    let c = compile(e, st, cmd, index)?
+    if st.kind == "error" || st.kind == "error-js" {
+        if c.ok { return Ok("expected the error \"" + st.error + "\", but the program compiled") }
+        # the type checker reports column 0; the lexer and the parser give the column (selfhost.py)
+        var got = "syntax"
+        if c.col == 0 { got = "type" }
+        if c.col < 0 { got = "" }
+        if st.error_class != "" && got != st.error_class {
+            return Ok("expected a " + st.error_class + " error, got a " + got + " error: " + c.message)
+        }
+        if !c.message.contains(st.error) {
+            return Ok("a different error than expected\n  expected: " + st.error + "\n  got:      " + c.message)
+        }
+        return Ok("")
+    }
+    if !c.ok { return Ok(compile_failed(c)) }
+    if st.kind == "ok" {
+        # ok() runs the JavaScript build twice (in run() and again at its end) on the same program and input; one run
+        # serves both checks here.
+        let js = run_js(e, st, index)?
+        var san = false
+        for flags in [release(), sanitize()] {
+            let exe = build(e, c.text, flags)?
+            let r = execute(e, [exe], st, true)?
+            let what = if_san(san)
+            if r.timed_out { return Ok(timeout_text(e, what)) }
+            if !san {
+                let same = same_as_native(e, js, r)
+                if same != "" { return Ok(same) }
+            }
+            if r.code != 0 { return Ok(what + " exited " + exit_text(r.code) + "\n" + report.block("stderr", tail(r.err))) }
+            if r.out != st.out { return Ok(what + " printed something else\n" + report.diff("expected", st.out, "got", r.out)) }
+            if r.err.contains("ERROR") || r.err.contains("runtime error") {
+                return Ok(what + " reported a memory or undefined-behaviour error\n" + report.block("stderr", tail(r.err)))
+            }
+            san = true
+        }
+        match js {
+            None => {}
+            Some(j) => {
+                if j.timed_out { return Ok(timeout_text(e, "the JavaScript build")) }
+                if j.code != 0 { return Ok("the JavaScript build exited " + exit_text(j.code) + "\n" + report.block("stderr", tail(j.err))) }
+                if j.out != st.out { return Ok("the JavaScript build printed something else\n" + report.diff("expected", st.out, "got", j.out)) }
+            }
+        }
+        return Ok("")
+    }
+    var flags = release()
+    if st.kind == "asan" { flags = sanitize() }
+    if st.kind == "tsan" { flags = thread_sanitizer() }
+    let exe = build(e, c.text, flags)?
+    let r = execute(e, [exe], st, true)?
+    var what = "the program"
+    if st.kind == "asan" { what = "the sanitized build" }
+    if st.kind == "tsan" { what = "the ThreadSanitizer build" }
+    if r.timed_out { return Ok(timeout_text(e, what)) }
+    if st.kind == "run" {
+        let js = same_on_js(e, st, index, r)?
+        if js != "" { return Ok(js) }
+    }
+    if st.kind == "tsan" {
+        if r.code != 0 { return Ok(what + " exited " + exit_text(r.code) + "\n" + report.block("stderr", tail(r.err))) }
+        if r.out != st.out { return Ok(what + " printed something else\n" + report.diff("expected", st.out, "got", r.out)) }
+        if r.err.contains("ThreadSanitizer") { return Ok("ThreadSanitizer reported a data race\n" + report.block("stderr", tail(r.err))) }
+        return Ok("")
+    }
+    return Ok(expectations(st, r, what))
+}
+
+fn if_san(san: bool) -> str {
+    if san { return "the sanitized build" }
+    return "the program"
+}
+
+# The checks a run or asan step lists.
+fn expectations(st: cases.Step, r: Ran, what: str) -> str {
+    if st.has_code && r.code != st.code {
+        return what + " exited " + exit_text(r.code) + ", expected " + str(st.code) + "\n" + report.block("stderr", tail(r.err))
+    }
+    if st.has_out && st.close {
+        let m = close.mismatch(st.out, r.out, st.rtol, st.atol)
+        if m != "" { return what + " printed something else: " + m }
+    } else if st.has_out && r.out != st.out {
+        return what + " printed something else\n" + report.diff("expected", st.out, "got", r.out)
+    }
+    for s in st.out_has {
+        if !r.out.contains(s) { return "stdout does not contain " + report.show(s) + "\n" + report.block("stdout", tail(r.out)) }
+    }
+    for s in st.out_not {
+        if r.out.contains(s) { return "stdout contains " + report.show(s) + "\n" + report.block("stdout", tail(r.out)) }
+    }
+    for s in st.err_has {
+        if !r.err.contains(s) { return "stderr does not contain " + report.show(s) + "\n" + report.block("stderr", tail(r.err)) }
+    }
+    for s in st.err_not {
+        if r.err.contains(s) { return "stderr contains " + report.show(s) + "\n" + report.block("stderr", tail(r.err)) }
+    }
+    if st.panic != "" && panic_line(r.err) != st.panic {
+        var got = panic_line(r.err)
+        if got == "" { got = "(no panic)" }
+        return "a different panic\n  expected: " + st.panic + "\n  got:      " + got
+    }
+    return ""
+}
+
+# The step with $WORK replaced by the case's folder everywhere it can appear.
+fn with_work(e: Env, st: cases.Step) -> cases.Step {
+    var r = st
+    let w = e.work
+    r.src = st.src.replace("$WORK", w)
+    r.at = st.at.replace("$WORK", w)
+    r.stdin = st.stdin.replace("$WORK", w)
+    r.out = st.out.replace("$WORK", w)
+    r.panic = st.panic.replace("$WORK", w)
+    r.error = st.error.replace("$WORK", w)
+    r.out_has = each(st.out_has, w)
+    r.out_not = each(st.out_not, w)
+    r.err_has = each(st.err_has, w)
+    r.err_not = each(st.err_not, w)
+    r.args = with_nlsc(each(st.args, w), e.nlsc)
+    r.env = with_nlsc(each(st.env, w), e.nlsc)
+    r.dom = st.dom.replace("$WORK", w)
+    r.js_has = each(st.js_has, w)
+    r.js_not = each(st.js_not, w)
+    return r
+}
+
+# $NLSC in a step's arguments and environment stands for the compiler nltest runs with.
+fn with_nlsc(xs: [str], nlsc: str) -> [str] {
+    var r: [str] = []
+    for x in xs { r.push(x.replace("$NLSC", nlsc)) }
+    return r
+}
+
+fn each(xs: [str], w: str) -> [str] {
+    var r: [str] = []
+    for x in xs { r.push(x.replace("$WORK", w)) }
+    return r
+}
+
+fn make(e: Env, files: [cases.File], dirs: [str]) -> Result<int, str> {
+    for d in dirs {
+        let p = fs.join(e.work, d)
+        if !fs.is_dir(p) { let _ = fs.mkdir(p)? }
+    }
+    for f in files {
+        let p = fs.join(e.work, f.name)
+        let d = parent(p)
+        if d != "" && !fs.is_dir(d) { let _ = fs.mkdir(d)? }
+        let _ = fs.write(p, f.text.replace("$WORK", e.work))?
+    }
+    return Ok(0)
+}
+
+# Run the case in env's work folder. A missing tool skips it; anything the runner itself cannot do is an error,
+# kept apart from a failing test as pytest does.
+pub fn run_case(env: Env, c: cases.Case) -> Outcome {
+    var e = env
+    if c.skip != "" { return Outcome { status: "skipped", message: c.skip } }
+    for need in c.needs {
+        if need == "node" && e.node == "" { return Outcome { status: "skipped", message: "needs node" } }
+        if need == "web" && !fs.is_dir(fs.join(web_modules(e.root), "react-dom")) {
+            return Outcome { status: "skipped", message: "needs the tests/web packages (npm ci --prefix tests/web)" }
+        }
+        if need == "gpu" && !e.gpu { return build_only(e, c) }
+    }
+    if c.fakes.len() > 0 {
+        if e.fakes == "" { return errored("the stand-in GPU libraries were not built (fake: " + strings.join(c.fakes, " ") + ")") }
+        e.fake = c.fakes
+    }
+    for st in c.steps {
+        if st.kind == "web" && e.node == "" { return Outcome { status: "skipped", message: "needs node" } }
+        if st.kind == "web" && !fs.is_dir(fs.join(web_modules(e.root), "react-dom")) {
+            return Outcome { status: "skipped", message: "needs the tests/web packages (npm ci --prefix tests/web)" }
+        }
+    }
+    match make(e, c.files, c.dirs) {
+        Ok(_) => {}
+        Err(x) => return errored("cannot make the case's files: " + x)
+    }
+    if c.serve == "" { return steps(e, c) }
+    var srv = Server { pid: 0, port: 0, log: fs.join(e.scratch, "serve.log") }
+    match start_server(e, c, srv.log) {
+        Ok(s) => { srv = s }
+        Err(x) => return errored("serve: " + x + server_log(srv.log))
+    }
+    var se = e
+    se.port = srv.port
+    let o = steps(se, c)
+    stop_server(srv)
+    if o.status == "passed" { return o }
+    return Outcome { status: o.status, message: o.message + server_log(srv.log) }
+}
+
+fn steps(e: Env, c: cases.Case) -> Outcome {
+    for i in 0..c.steps.len() {
+        let st = with_work(e, c.steps[i])
+        match make(e, st.files, st.dirs) {
+            Ok(_) => {}
+            Err(x) => return errored("cannot make the files of step " + str(i + 1) + ": " + x)
+        }
+        match step(e, st, i) {
+            Err(x) => return errored("step " + str(i + 1) + " (line " + str(st.line) + "): " + x)
+            Ok(msg) => {
+                if msg != "" {
+                    var where = rel(e.root, c.path) + ":" + str(st.line)
+                    if c.steps.len() > 1 { where = where + " (step " + str(i + 1) + " of " + str(c.steps.len()) + ")" }
+                    return failed(where + "\n" + msg)
+                }
+            }
+        }
+    }
+    return passed()
+}
+
+# -- serve: a server for the case -----------------------------------------------------------------------------------
+# The command runs in the case's folder with the compiler's runtime, standard library and web packages from the
+# repository, in a session of its own so that stopping it stops whatever it started too.
+
+struct Server { pid: int, port: int, log: str }
+
+fn free_port() -> Result<int, str> {
+    let l = net.listen(0)?
+    let p = l.port()
+    l.close()
+    return Ok(p)
+}
+
+fn start_server(e: Env, c: cases.Case, log: str) -> Result<Server, str> {
+    let port = free_port()?
+    var line = c.serve.replace("$PORT", str(port)).replace("$NLSC", quote(e.nlsc))
+    line = line.replace("$ROOT", quote(e.root)).replace("$WORK", quote(e.work))
+    let env = ("NEURALESE_RUNTIME=" + quote(fs.join(e.root, "src/neuralese/runtime")) + " NEURALESE_STD=" +
+        quote(fs.join(e.root, "lib/std")) + " NEURALESE_WEB_MODULES=" + quote(web_modules(e.root)) +
+        " NEURALESE_CACHE=" + quote(e.cache) + " NLTEST_WORK=" + quote(e.work) + " NLTEST_PORT=" + str(port))
+    # A job a non-interactive shell puts in the background is not a process group leader, so setsid runs the command
+    # in place and its process id is the new session's. timeout stops the server by itself when nltest stops the
+    # case for taking too long, which ends this process before it can.
+    var limit = 600
+    if c.timeout > 0 { limit = c.timeout }
+    let r = os.run("cd " + quote(e.work) + " && " + env + " setsid timeout -k 5 " + str(limit + 30) + " " + line +
+        " < /dev/null > " + quote(log) + " 2>&1 & echo $!")?
+    let pid = int(r.out.trim())
+    let s = Server { pid: pid, port: port, log: log }
+    let deadline = os.time_ms() + 60000
+    while os.time_ms() < deadline {
+        if !os.kill(pid, 0) { return Err("the server ended before it took connections") }
+        match net.connect_timeout("127.0.0.1", port, 200) {
+            Ok(conn) => {
+                conn.close()
+                return Ok(s)
+            }
+            Err(_) => os.sleep_ms(100)
+        }
+    }
+    stop_server(s)
+    return Err("the server did not take connections on port " + str(port) + " within 60 s")
+}
+
+# SIGTERM to the server's session, then SIGKILL to what is left of it after 10 s.
+fn stop_server(s: Server) {
+    if s.pid <= 0 { return }
+    let _ = os.kill(0 - s.pid, 15)
+    let deadline = os.time_ms() + 10000
+    while os.time_ms() < deadline {
+        if !os.kill(0 - s.pid, 0) { return }
+        os.sleep_ms(50)
+    }
+    let _ = os.kill(0 - s.pid, 9)
+}
+
+fn server_log(log: str) -> str {
+    match fs.read(log) {
+        Ok(text) => {
+            if text.trim() == "" { return "" }
+            return "\n" + report.block("server output", tail(text))
+        }
+        Err(_) => return ""
+    }
+}
+
+# A GPU case where there is no GPU: its programs are still compiled and built, so machines without one (the cloud's)
+# check them too, and only running them is skipped.
+fn build_only(e: Env, c: cases.Case) -> Outcome {
+    for i in 0..c.steps.len() {
+        let st = with_work(e, c.steps[i])
+        match compile(e, st, "c", i) {
+            Err(x) => return errored("step " + str(i + 1) + " (line " + str(st.line) + "): " + x)
+            Ok(cc) => {
+                if !cc.ok {
+                    if st.kind == "error" { continue }
+                    return failed(rel(e.root, c.path) + ":" + str(st.line) + "\n" + compile_failed(cc))
+                }
+                match build(e, cc.text, release()) {
+                    Ok(_) => {}
+                    Err(x) => return errored("step " + str(i + 1) + " (line " + str(st.line) + "): " + x)
+                }
+            }
+        }
+    }
+    return Outcome { status: "skipped", message: "needs a GPU (built, not run)" }
+}
+
+# path from root, when it is inside root.
+pub fn rel(root: str, path: str) -> str {
+    if path.starts_with(root + "/") { return path.slice(root.len() + 1, path.len()) }
+    return path
+}
+
+fn parent(p: str) -> str {
+    var at = -1
+    for i in 0..p.len() {
+        if p.slice(i, i + 1) == "/" { at = i }
+    }
+    if at <= 0 { return "" }
+    return p.slice(0, at)
+}

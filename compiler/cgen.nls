@@ -1,0 +1,3042 @@
+# The C code generator, ported from src/neuralese/compiler/codegen.py.
+#
+# generate() takes the typed program from check.nls and gives the C text the Python compiler gives for it, byte for
+# byte: the runtime headers, the types, the helpers, every function and the string literals, in the same order and
+# with the same temporary names. The memory model is the Python generator's (see the comment at the top of
+# codegen.py): a counted value in a variable owns one count, reading it (or a field of a parameter) borrows, a new
+# value is an owned temporary released at the end of its statement unless it moves into a variable, and leaving a
+# block releases what it declared.
+
+import std.strings
+import std.bits
+import std.fs
+import std.os
+import std.path
+import types
+import tast
+import tensors
+import kir
+import kcpu
+import ptx
+import fuse
+
+# ---------------------------------------------------------------------------------------------------------------------
+# names
+
+# A C identifier for a Neuralese name, generic instances like Pair<int, [str]> included (one to one).
+pub fn cid(name: str) -> str {
+    var plain = true
+    for c in name.chars() {
+        if cid_part(c) != c { plain = false }
+    }
+    if plain { return name }
+    var out: [str] = []
+    for c in name.chars() { out.push(cid_part(c)) }
+    return strings.join(out, "")
+}
+
+fn cid_part(c: str) -> str {
+    if c == "." { return "_D" }
+    if c == "_" { return "__" }
+    if c == "<" { return "_L" }
+    if c == ">" { return "_R" }
+    if c == "," { return "_C" }
+    if c == " " { return "" }
+    if c == "[" { return "_Q" }
+    if c == "]" { return "_E" }
+    if c == "{" { return "_M" }
+    if c == "}" { return "_N" }
+    if c == ":" { return "_K" }
+    if c == "(" { return "_P" }
+    if c == ")" { return "_J" }
+    if c == "-" { return "_T" }
+    return c
+}
+
+# The short name of a type inside C names: int, Lint, Mstr_int, F1_int_str, SPoint, EOption_Lint_R, HT_int.
+pub fn tag(t: types.Ty) -> str {
+    match t {
+        Prim(n) => return n
+        List(e) => return "L" + tag(e[0])
+        Map(kv) => return "M" + tag(kv[0]) + "_" + tag(kv[1])
+        Fun(ps, r) => {
+            var out = "F" + str(ps.len())
+            for p in ps { out = out + "_" + tag(p) }
+            return out + "_" + tag(r[0])
+        }
+        Struct(n) => return "S" + cid(n)
+        Enum(n) => return "E" + cid(n)
+        Param(n, _) => return n
+        Handle(k, a) => {
+            var out = "H" + k.slice(0, 1).upper()
+            if k == "task" { out = "HK" }
+            for x in a { out = out + "_" + tag(x) }
+            return out
+        }
+        Tensor(d) => return "T" + d
+    }
+}
+
+# The C type of each handle kind: nls_thread *, nls_chan *, nls_mutex *, nls_atomic *.
+fn handle_c(t: types.Ty) -> str { return types.handle_kind(t) }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# text
+
+# The C arguments for any number of int indexes: a compound literal array and its length.
+fn int_array(codes: [str]) -> [str] {
+    if codes.len() == 0 { return ["NULL", "0"] }
+    return ["(const int64_t[]){" + strings.join(codes, ", ") + "}", str(codes.len())]
+}
+
+fn octal3(out: bytes, c: int) {
+    out.push(92)
+    out.push(48 + c / 64)
+    out.push(48 + (c / 8) % 8)
+    out.push(48 + c % 8)
+}
+
+# A C string literal for these bytes: printable ASCII as it is, the rest (and " ? \) as three-digit octal escapes.
+pub fn c_bytes(b: bytes) -> str {
+    var out = bytes.with_capacity(b.len() + 2)
+    out.push(34)
+    for c in b {
+        if c < 32 || c > 126 || c == 34 || c == 63 || c == 92 {
+            octal3(out, c)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34)
+    return out.to_str().unwrap()
+}
+
+pub fn utf8(s: str) -> bytes {
+    var b = bytes.with_capacity(s.len())
+    b.extend_str(s)
+    return b
+}
+
+# nls_str_hash of a string literal, worked out here so the program never writes to a literal (codegen.str_hash),
+# as the unsigned decimal the C text shows.
+pub fn str_hash(b: bytes) -> str {
+    var h = 1469598103934665603
+    for c in b { h = bits.wrapping_mul(h ^ c, 1099511628211) }
+    h = h ^ (h >>> 29)
+    h = bits.wrapping_mul(h, -4658895280553007687)  # 0xBF58476D1CE4E5B9
+    h = h ^ (h >>> 32)
+    return udec(h | 1)
+}
+
+# x read as an unsigned 64-bit number, in decimal.
+pub fn udec(x: int) -> str {
+    if x >= 0 { return str(x) }
+    let u = x >>> 1  # x = 2u + b, so x / 10 = u / 5 and x % 10 = 2 (u % 5) + b
+    return str(u / 5) + str(2 * (u % 5) + (x & 1))
+}
+
+# A C expression that reads nothing that can change: a name or a number (codegen.is_simple).
+pub fn is_simple(code: str) -> bool {
+    if code.len() == 0 { return false }
+    if is_ident(code) { return true }
+    for c in code.chars() {
+        if !"0123456789.eE+-".contains(c) { return false }
+    }
+    return true
+}
+
+fn is_letter(c: str) -> bool { return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" }
+
+fn is_ident(code: str) -> bool {
+    let cs = code.chars()
+    if !is_letter(cs[0]) { return false }
+    for c in cs {
+        if !(is_letter(c) || (c >= "0" && c <= "9")) { return false }
+    }
+    return true
+}
+
+# The operands of a tree of str + str, left to right.
+fn str_pieces(e: tast.X, out: [tast.X]) {
+    match e {
+        XBinary(op, ab, t, _) => {
+            if op == "+" && types.is(t, "str") {
+                str_pieces(ab[0], out)
+                str_pieces(ab[1], out)
+                return
+            }
+        }
+        _ => {}
+    }
+    out.push(e)
+}
+
+# For s += x and s = s + x on a str, the pieces to append to s in order; [] for any other assignment (a str
+# assignment always has a piece to append when it is an append).
+fn append_parts(target: tast.X, op: str, value: tast.X) -> [tast.X] {
+    var pieces: [tast.X] = []
+    if op == "+=" {
+        str_pieces(value, pieces)
+        return pieces
+    }
+    if op == "=" {
+        match target {
+            XName(id, _, _) => {
+                str_pieces(value, pieces)
+                if pieces.len() > 1 {
+                    match pieces[0] {
+                        XName(first, _, _) => {
+                            if first == id {
+                                var rest: [tast.X] = []
+                                for i in 1..pieces.len() { rest.push(pieces[i]) }
+                                return rest
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return []
+}
+
+# Does a place go through a list or map element (storage that can move while a pointer to it is held)?
+fn has_index(e: tast.X) -> bool {
+    match e {
+        XIndex(_, _, _) => return true
+        XField(o, _, _, _) => return has_index(o[0])
+        _ => return false
+    }
+}
+
+fn int_fn(op: str) -> str {
+    if op == "+" { return "nls_add" }
+    if op == "-" { return "nls_sub" }
+    if op == "*" { return "nls_mul" }
+    if op == "/" { return "nls_div" }
+    if op == "%" { return "nls_mod" }
+    return ""
+}
+
+# The binary operators an elementwise kernel does (fuse.nls), as written in expressions and in op= assignments.
+fn fuse_binop(op: str) -> bool { return op == "+" || op == "-" || op == "*" || op == "/" }
+
+# C for `a op b` on ints: arithmetic checked for overflow, & | ^ plain, a shift by a number with no check.
+fn int_op(op: str, a: str, b: str, line: int, bnode: tast.X) -> str {
+    let f = int_fn(op)
+    if f != "" { return f + "(" + a + ", " + b + ", " + str(line) + ")" }
+    if op == "&" || op == "|" || op == "^" { return "(" + a + " " + op + " " + b + ")" }
+    match bnode {
+        XLit(v, _, _) => {
+            var n = ""
+            match v {
+                LInt(d) => { n = d }
+                _ => {}
+            }
+            if op == "<<" { return "((int64_t)((uint64_t)(" + a + ") << " + n + "))" }
+            if op == ">>" { return "nls_sar_c(" + a + ", " + n + ")" }
+            return "((int64_t)((uint64_t)(" + a + ") >> " + n + "))"
+        }
+        _ => {}
+    }
+    var fname = "nls_shr"
+    if op == "<<" { fname = "nls_shl" }
+    if op == ">>" { fname = "nls_sar" }
+    return fname + "(" + a + ", " + b + ", " + str(line) + ")"
+}
+
+# Every name a statement list binds or assigns anywhere inside it (let, loop variables, match bindings, closure
+# parameters, x = ...).
+fn bound_names(body: [tast.S], out: {str: bool}) {
+    for s in body { bound_s(s, out) }
+}
+
+fn bound_s(s: tast.S, out: {str: bool}) {
+    match s {
+        SLet(name, _, _, v, _) => {
+            out[name] = true
+            bound_x(v, out)
+        }
+        SAssign(t, _, v, _) => {
+            match t {
+                XName(id, _, _) => { out[id] = true }
+                _ => {}
+            }
+            bound_x(t, out)
+            bound_x(v, out)
+        }
+        SIf(c, a, b, _) => {
+            bound_x(c, out)
+            bound_names(a, out)
+            bound_names(b, out)
+        }
+        SWhile(c, b, _) => {
+            bound_x(c, out)
+            bound_names(b, out)
+        }
+        SForRange(v, lo, hi, b, _) => {
+            out[v] = true
+            bound_x(lo, out)
+            bound_x(hi, out)
+            bound_names(b, out)
+        }
+        SForEach(v, seq, b, _) => {
+            out[v] = true
+            bound_x(seq, out)
+            bound_names(b, out)
+        }
+        SReturn(v, _) => { for x in v { bound_x(x, out) } }
+        SExpr(x, _) => bound_x(x, out)
+        SMatch(x, arms, _) => {
+            bound_x(x, out)
+            for a in arms {
+                match a.pat {
+                    TPVariant(_, bs, _) => { for b in bs { out[b] = true } }
+                    TPLit(lx, _) => bound_x(lx, out)
+                    TPWild(_) => {}
+                }
+                bound_names(a.body, out)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bound_xs(xs: [tast.X], out: {str: bool}) {
+    for x in xs { bound_x(x, out) }
+}
+
+fn bound_x(e: tast.X, out: {str: bool}) {
+    match e {
+        XEnumLit(_, _, a, _, _) => bound_xs(a, out)
+        XUnary(_, a, _, _) => bound_xs(a, out)
+        XBinary(_, a, _, _) => bound_xs(a, out)
+        XCall(_, _, _, a, _, _) => bound_xs(a, out)
+        XMethod(m, _, _) => {
+            bound_xs(m.obj, out)
+            bound_xs(m.args, out)
+        }
+        XField(o, _, _, _) => bound_xs(o, out)
+        XIndex(a, _, _) => bound_xs(a, out)
+        XLambda(lx, _, _) => {
+            for p in lx.params { out[p] = true }
+            bound_names(lx.body, out)
+        }
+        XInvoke(f, a, _, _) => {
+            bound_xs(f, out)
+            bound_xs(a, out)
+        }
+        XTry(a, _, _, _) => bound_xs(a, out)
+        XList(a, _, _) => bound_xs(a, out)
+        XMap(k, v, _, _) => {
+            bound_xs(k, out)
+            bound_xs(v, out)
+        }
+        XStructLit(_, _, v, _, _, _) => bound_xs(v, out)
+        _ => {}
+    }
+}
+
+# name.split("<")[0].rsplit(".", 1)[-1]: the written name of a type without its module or type arguments.
+fn short_name(name: str) -> str {
+    var base = name
+    match name.find("<") {
+        Some(i) => { base = name.slice(0, i) }
+        None => {}
+    }
+    let parts = base.split(".")
+    return parts[parts.len() - 1]
+}
+
+# Strings sorted by their text (Python's sorted on str: by code point, which is byte order for UTF-8).
+fn sort_strs(xs: [str]) -> [str] {
+    var out: [str] = []
+    for x in xs {
+        out.push(x)
+        var j = out.len() - 1
+        while j > 0 && out[j - 1] > out[j] {
+            let t = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = t
+            j -= 1
+        }
+    }
+    return out
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the generator
+
+# A piece of C for an expression, and whether it names an owned temporary (released at the end of the statement
+# unless it is moved).
+pub struct R { code: str, own: bool }
+
+fn plain(code: str) -> R { return R { code: code, own: false } }
+
+fn none() -> R { return R { code: "", own: false } }
+
+# A C variable holding a value of a counted type: an owned temporary, or a variable declared in a scope. The type
+# "mapiter" marks a map iterator, finished instead of released.
+struct Var { name: str, ty: types.Ty }
+
+struct Scope { vars: [Var], is_loop: bool }
+
+# A loop over a map variable m with key variable k, walked by iterator itr over the map held in it.
+struct MapLoop { m: str, k: str, it: str, itr: str }
+
+# The function being generated: a function, a method or a closure (name "<closure>").
+struct Fn { name: str, owner: str, self_mode: str, ret: types.Ty, params: [str] }
+
+struct Gen {
+    ck: tast.Checked
+    files: [str]
+    runtime: str
+    structs: {str: tast.StructT}
+    enums: {str: tast.EnumT}
+    inst: {str: tast.InstT}
+    funcs: {str: tast.TFunc}
+    rcs: {str: bool}
+    lines: [str]
+    ind: int
+    n: int
+    temps: [[Var]]
+    scopes: [Scope]
+    lits: {str: str}
+    cur: Fn
+    extra_protos: [str]
+    extra_bodies: [str]
+    fn_values: {str: bool}
+    send_types: {str: types.Ty}
+    run_types: {str: types.Ty}
+    task_types: {str: types.Ty}         # tag -> what tasks return (one nls_trun_<tag> each)
+    map_loops: [MapLoop]
+    fused: [kir.KFunc]                  # elementwise kernels made from expressions (fuse.nls)
+    cast_keys: [str]                    # the conversions given kernels so far (gpu_cast), as from_to or from_to_line
+    fused_fns: [str]                    # their launch functions, as C
+    fb_nodes: [fuse.Node]               # the expression being collected by fuse_collect
+    fb_leaves: [tast.X]
+    fb_lines: [int]
+    fb_nt: int
+    fb_ns: int
+}
+
+fn mapiter() -> types.Ty { return types.Ty.Prim("mapiter") }
+
+fn new_gen(ck: tast.Checked, files: [str], runtime: str) -> Gen {
+    var structs: {str: tast.StructT} = {}
+    for s in ck.structs { structs[s.name] = s }
+    var enums: {str: tast.EnumT} = {}
+    for e in ck.enums { enums[e.name] = e }
+    var inst: {str: tast.InstT} = {}
+    for x in ck.inst { inst[x.name] = x }
+    var funcs: {str: tast.TFunc} = {}
+    for f in ck.funcs {
+        if f.owner == "" && !funcs.has(f.name) { funcs[f.name] = f }
+    }
+    return Gen {
+        ck: ck, files: files, runtime: runtime, structs: structs, enums: enums, inst: inst, funcs: funcs, rcs: {},
+        lines: [], ind: 1, n: 0, temps: [], scopes: [], lits: {},
+        cur: Fn { name: "", owner: "", self_mode: "", ret: types.prim("void"), params: [] }, extra_protos: [], extra_bodies: [],
+        fn_values: {}, send_types: {}, run_types: {}, task_types: {}, map_loops: [], fused: [], cast_keys: [], fused_fns: [],
+        fb_nodes: [], fb_leaves: [], fb_lines: [], fb_nt: 0, fb_ns: 0
+    }
+}
+
+fn variant_index(e: tast.EnumT, name: str) -> int {
+    for k in 0..e.variants.len() {
+        if e.variants[k] == name { return k }
+    }
+    panic("no variant " + name)
+    return -1
+}
+
+impl Gen {
+    # types ---------------------------------------------------------------------------------------------------------
+    fn ct(self, t: types.Ty) -> str {
+        match t {
+            Prim(n) => {
+                if n == "int" { return "int64_t" }
+                if n == "float" { return "double" }
+                if n == "str" { return "nls_str *" }
+                if n == "bytes" { return "nls_bytes *" }
+                return n
+            }
+            List(_) => return "nls_list *"
+            Map(_) => return "nls_map *"
+            Fun(_, _) => return "nls_fn *"
+            Handle(k, _) => return "nls_" + k + " *"
+            Struct(n) => return "S_" + cid(n)
+            Enum(n) => return "E_" + cid(n)
+            Param(n, _) => return n
+            Tensor(_) => return "nls_tensor *"
+        }
+    }
+
+    fn rc(var self, t: types.Ty) -> bool {
+        match t {
+            Prim(n) => return n == "str" || n == "bytes"
+            Struct(n) => {
+                let k = "%" + n
+                if self.rcs.has(k) { return self.rcs[k] }
+                var out = false
+                for ft in self.structs[n].types {
+                    if self.rc(ft) { out = true }
+                }
+                self.rcs[k] = out
+                return out
+            }
+            Enum(n) => {
+                let k = "#" + n
+                if self.rcs.has(k) { return self.rcs[k] }
+                var out = false
+                for ts in self.enums[n].payloads {
+                    for pt in ts {
+                        if self.rc(pt) { out = true }
+                    }
+                }
+                self.rcs[k] = out
+                return out
+            }
+            Param(_, _) => return false
+            _ => return true
+        }
+    }
+
+    fn retain(self, t: types.Ty, x: str) -> str {
+        match t {
+            Prim(n) => return "nls_" + n + "_retain(" + x + ")"
+            List(_) => return "nls_list_retain(" + x + ")"
+            Map(_) => return "nls_map_retain(" + x + ")"
+            Fun(_, _) => return "nls_fn_retain(" + x + ")"
+            Handle(k, _) => return "nls_" + k + "_retain(" + x + ")"
+            Tensor(_) => return "nls_t_retain(" + x + ")"
+            _ => return "copy_" + tag(t) + "(" + x + ")"
+        }
+    }
+
+    fn release(self, t: types.Ty, x: str) -> str {
+        match t {
+            Prim(n) => return "nls_" + n + "_release(" + x + ");"
+            List(_) => return "nls_list_release(" + x + ");"
+            Map(_) => return "nls_map_release(" + x + ");"
+            Fun(_, _) => return "nls_fn_release(" + x + ");"
+            Handle(k, _) => return "nls_" + k + "_release(" + x + ");"
+            Tensor(_) => return "nls_t_release(" + x + ");"
+            _ => return "drop_" + tag(t) + "(&" + x + ");"
+        }
+    }
+
+    fn drop_fn(var self, t: types.Ty) -> str {
+        match t {
+            Prim(n) => {
+                if n == "str" || n == "bytes" { return "nls_drop_" + n }
+                return "NULL"
+            }
+            List(_) => return "nls_drop_list"
+            Map(_) => return "nls_drop_map"
+            Fun(_, _) => return "nls_drop_fn"
+            Handle(k, _) => return "nls_drop_" + k
+            Tensor(_) => return "nls_drop_tensor"
+            _ => {
+                if self.rc(t) { return "nls_dropv_" + tag(t) }
+                return "NULL"
+            }
+        }
+    }
+
+    fn key(self, t: types.Ty, x: str) -> str {
+        if types.is(t, "str") { return "((nls_key){.s = " + x + "})" }
+        return "((nls_key){.i = (int64_t)(" + x + ")})"
+    }
+
+    # An owned nls_str * showing x the way it appears inside a list or struct (strings quoted).
+    fn repr(self, t: types.Ty, x: str) -> str {
+        let n = types.prim_name(t)
+        if n == "int" { return "nls_str_from_int(" + x + ")" }
+        if n == "float" { return "nls_str_from_float(" + x + ")" }
+        if n == "bool" { return "nls_str_from_bool(" + x + ")" }
+        if n == "str" { return "nls_str_quote(" + x + ")" }
+        if n == "bytes" { return "nls_bytes_repr(" + x + ")" }
+        if types.is_fn(t) || types.is_handle(t) {
+            let s = types.show(t)
+            return "nls_str_make(\"<" + s + ">\", " + str(bytes(s).len() + 2) + ")"
+        }
+        if types.is_tensor(t) { return "nls_t_repr(" + x + ")" }
+        return "repr_" + tag(t) + "(" + x + ")"
+    }
+
+    # An owned copy of x for another thread (see nls_thread.h); handles are shared, so they are retained.
+    fn send(var self, t: types.Ty, cx: str, x: str) -> str {
+        if !self.rc(t) { return x }
+        let n = types.prim_name(t)
+        if n == "str" { return "nls_str_send(" + cx + ", " + x + ")" }
+        if n == "bytes" { return "nls_bytes_send(" + cx + ", " + x + ")" }
+        if types.is_fn(t) { return "nls_fn_send(" + cx + ", " + x + ")" }
+        if types.handle_kind(t) == "task" { return "nls_task_send(" + x + ")" }
+        if types.is_handle(t) { return self.retain(t, x) }
+        if types.is_tensor(t) { return "nls_t_send(" + cx + ", " + x + ")" }
+        let tg = tag(t)
+        if !self.send_types.has(tg) { self.send_types[tg] = t }
+        return "send_" + tg + "(" + cx + ", " + x + ")"
+    }
+
+    # The prototype and the definition of send_<tag>, the copy of one list, map, struct or enum type.
+    fn send_helper(var self, t: types.Ty) -> [str] {
+        let c = self.ct(t)
+        let tg = tag(t)
+        let head = "static " + c + " send_" + tg + "(nls_sendcx *cx, " + c + " x)"
+        var body = ""
+        match t {
+            List(e) => {
+                let el = e[0]
+                let ec = self.ct(el)
+                var fill = "if (x->len) memcpy(n->data, x->data, (size_t)(x->len * x->esz));"
+                if self.rc(el) {
+                    fill = "for (long i = 0; i < x->len; i++) ((" + ec + " *)n->data)[i] = " + self.send(el, "cx", "((" + ec + " *)x->data)[i]") + ";"
+                }
+                body = "int done; nls_list *n = nls_list_send_begin(cx, x, &done); if (done) return n; " + fill + " n->len = x->len; return n;"
+            }
+            Map(kv) => {
+                let kt = kv[0]
+                let vt = kv[1]
+                let vc = self.ct(vt)
+                var put = "nls_map_set(n, x->keys[e], &v);"
+                if types.is(kt, "str") {
+                    put = "nls_str *k = nls_str_send(cx, x->keys[e].s); nls_map_set(n, (nls_key){.s = k}, &v); nls_str_release(k);"
+                }
+                body = "int done; nls_map *n = nls_map_send_begin(cx, x, &done); if (done) return n; for (long e = 0; e < x->n; e++) { if (!x->live[e]) continue; " + vc + " v = " + self.send(vt, "cx", "(*(" + vc + " *)(x->vals + e * x->vsz))") + "; " + put + " } return n;"
+            }
+            Struct(name) => {
+                let st = self.structs[name]
+                for i in 0..st.fields.len() {
+                    let fname = st.fields[i]
+                    if self.rc(st.types[i]) {
+                        body = body + "x.f_" + fname + " = " + self.send(st.types[i], "cx", "x.f_" + fname) + "; "
+                    }
+                }
+                body = body + "return x;"
+            }
+            _ => {
+                let en = self.enums[types.name_of(t)]
+                var cases: [str] = []
+                for k in 0..en.payloads.len() {
+                    let ts = en.payloads[k]
+                    var sets = ""
+                    for j in 0..ts.len() {
+                        if self.rc(ts[j]) {
+                            let slot = "x.u.v" + str(k) + ".a" + str(j)
+                            sets = sets + " " + slot + " = " + self.send(ts[j], "cx", slot) + ";"
+                        }
+                    }
+                    if sets != "" { cases.push("case " + str(k) + ":" + sets + " break;") }
+                }
+                body = "switch (x.tag) { " + strings.join(cases, " ") + " default: break; } return x;"
+            }
+        }
+        return [head + ";", head + " { " + body + " }"]
+    }
+
+    # The prototypes and definitions of the send_ copies and nls_run_ thread bodies the program asked for.
+    fn thread_helpers(var self) -> [[str]] {
+        var protos: [str] = []
+        var defs: [str] = []
+        var done: {str: bool} = {}
+        while done.len() < self.send_types.len() {  # a helper can ask for more (a list of structs needs the struct's)
+            var todo: [str] = []
+            for tg in self.send_types.keys() {
+                if !done.has(tg) { todo.push(tg) }
+            }
+            for tg in sort_strs(todo) {
+                done[tg] = true
+                let pd = self.send_helper(self.send_types[tg])
+                protos.push(pd[0])
+                defs.push(pd[1])
+            }
+        }
+        for tg in sort_strs(self.run_types.keys()) {
+            let rt = self.run_types[tg]
+            let call = "((" + self.ct(rt) + " (*)(nls_fn *))t->f->code)(t->f)"
+            var keep = call + ";"
+            if !types.is(rt, "void") { keep = self.ct(rt) + " r = " + call + "; memcpy(t->result, &r, sizeof r);" }
+            protos.push("static void nls_run_" + tg + "(nls_thread *t) { " + keep + " }")
+        }
+        for tg in sort_strs(self.task_types.keys()) {
+            let rt = self.task_types[tg]
+            let call = "((" + self.ct(rt) + " (*)(nls_fn *))t->f->code)(t->f)"
+            var keep = call + ";"
+            if !types.is(rt, "void") { keep = self.ct(rt) + " r = " + call + "; memcpy(t->result, &r, sizeof r);" }
+            protos.push("static void nls_trun_" + tg + "(nls_task *t) { " + keep + " }")
+        }
+        return [protos, defs]
+    }
+
+    fn tostr(self, t: types.Ty, x: str) -> str {
+        if types.is(t, "str") { return self.retain(t, x) }
+        return self.repr(t, x)
+    }
+
+    # emission helpers ----------------------------------------------------------------------------------------------
+    fn w(var self, s: str) { self.lines.push(strings.repeat("    ", self.ind) + s) }
+
+    fn tmp(var self, p: str) -> str {
+        self.n += 1
+        return p + str(self.n)
+    }
+
+    # Store an owned value in a temporary released at the end of the statement.
+    fn owned(var self, t: types.Ty, code: str) -> R {
+        let v = self.tmp("t")
+        self.w(self.ct(t) + " " + v + " = " + code + ";")
+        self.temps[self.temps.len() - 1].push(Var { name: v, ty: t })
+        return R { code: v, own: true }
+    }
+
+    # Store a plain (uncounted) value in a temporary, to fix the order of evaluation.
+    fn value(var self, t: types.Ty, code: str) -> R {
+        let v = self.tmp("t")
+        self.w(self.ct(t) + " " + v + " = " + code + ";")
+        return plain(v)
+    }
+
+    fn keep(var self, t: types.Ty, code: str) -> R {
+        if self.rc(t) { return self.owned(t, code) }
+        return self.value(t, code)
+    }
+
+    # Take ownership of an expression result: steal an owned temporary, or retain a borrowed value.
+    fn move(var self, t: types.Ty, res: R) -> str {
+        if !self.rc(t) { return res.code }
+        if res.own {
+            let last = self.temps.len() - 1
+            let frame = self.temps[last]
+            for k in 0..frame.len() {
+                if frame[k].name == res.code {
+                    var rest: [Var] = []
+                    for j in 0..frame.len() {
+                        if j != k { rest.push(frame[j]) }
+                    }
+                    self.temps[last] = rest
+                    return res.code
+                }
+            }
+            panic("owned value not in the current frame")
+        }
+        return self.retain(t, res.code)
+    }
+
+    fn begin(var self) { self.temps.push([]) }
+
+    fn end(var self) {
+        let frame = self.temps.pop()
+        var k = frame.len() - 1
+        while k >= 0 {
+            self.w(self.release(frame[k].ty, frame[k].name))
+            k -= 1
+        }
+    }
+
+    fn add_temp(var self, v: str, t: types.Ty) { self.temps[self.temps.len() - 1].push(Var { name: v, ty: t }) }
+
+    fn lit(var self, s: str) -> str {
+        if !self.lits.has(s) { self.lits[s] = "nls_lit" + str(self.lits.len()) }
+        return "((nls_str *)&" + self.lits[s] + ")"
+    }
+
+    # expressions ---------------------------------------------------------------------------------------------------
+    # Whether x is a parameter (self that the method only reads included), or a field of one, with no local of the
+    # same name: parameters cannot be reassigned and the caller keeps them alive, so a field read from one can be
+    # borrowed instead of counted.
+    fn borrowed_base(self, x: tast.X) -> bool {
+        match x {
+            XName(id, _, _) => {
+                var found = false
+                for p in self.cur.params { if p == id { found = true } }
+                if !found { return false }
+                for sc in self.scopes {
+                    for v in sc.vars { if v.name == "u_" + id { return false } }
+                }
+                return true
+            }
+            XField(o, name, _, _) => {
+                if name == "await" { return false }
+                return self.borrowed_base(o[0])
+            }
+            _ => return false
+        }
+    }
+
+    fn self_name(self) -> str {
+        if self.cur.self_mode == "var" { return "(*u_self)" }
+        return "u_self"
+    }
+
+    # C code for e, and whether that code is an owned temporary.
+    fn expr(var self, e: tast.X) -> R {
+        if self.ck.uses_gpu && self.fuse_reduce(e) { return self.fused_reduce(e) }
+        if self.ck.uses_gpu && self.fuse_dtype(e) != "" { return self.fused_expr(e) }
+        match e {
+            XLit(v, _, _) => {
+                match v {
+                    LStr(s) => return plain(self.lit(s))
+                    LBytes(b) => return self.owned(types.prim("bytes"), "nls_bytes_make(" + c_bytes(b) + ", " + str(b.len()) + ")")
+                    LBool(b) => {
+                        if b { return plain("true") }
+                        return plain("false")
+                    }
+                    LInt(d) => {
+                        if d == "-9223372036854775808" { return plain("INT64_MIN") }
+                        return plain("INT64_C(" + d + ")")
+                    }
+                    LFloat(f) => return plain(str(f))
+                }
+            }
+            XName(id, _, _) => {
+                if id == "self" { return plain(self.self_name()) }
+                return plain("u_" + id)
+            }
+            XComp(id, _, _, _) => return plain("u_" + id)  # only in components, which have no C output
+            XUnary(op, a, t, line) => {
+                let x = self.expr(a[0]).code
+                if op == "!" { return plain("(!" + x + ")") }
+                if op == "~" { return plain("(~" + x + ")") }
+                if types.is_tensor(t) { return self.owned(t, "nls_t_neg(" + x + ", " + str(line) + ")") }
+                if types.is(t, "int") { return plain("nls_neg(" + x + ", " + str(line) + ")") }
+                return plain("(-" + x + ")")
+            }
+            XBinary(op, ab, t, line) => return self.binary(op, ab[0], ab[1], t, line)
+            XCall(f, user, ext, args, t, line) => return self.call(f, user, ext, args, t, line)
+            XMethod(m, t, line) => return self.method(m, t, line)
+            XTry(a, t, rt, _) => return self.try_(a[0], t, rt)
+            XLambda(lx, t, lline) => return self.lambda_(lx, t, lline)
+            XFuncRef(name, _, _) => return plain(self.func_value(name))
+            XInvoke(f, args, t, _) => {
+                let ft = tast.ty_of(f[0])
+                let fx = self.expr(f[0]).code
+                let h = self.hold(ft, fx)
+                var cs: [str] = [h]
+                for a in args { cs.push(self.expr(a).code) }
+                return self.result(t, "((" + self.fn_cast(ft) + h + "->code)(" + strings.join(cs, ", ") + "))")
+            }
+            XField(o, name, t, fline) => {
+                let ox = self.expr(o[0]).code
+                let okind = types.handle_kind(tast.ty_of(o[0]))
+                if name == "await" && (okind == "task" || okind == "thread") { return self.task_await(ox, t, fline, okind) }
+                let code = ox + ".f_" + name
+                if self.rc(t) && self.borrowed_base(o[0]) { return plain(code) }  # the parameter keeps it alive
+                if self.rc(t) { return self.owned(t, self.retain(t, code)) }
+                return self.value(t, code)
+            }
+            XIndex(oi, t, line) => {
+                let ot = tast.ty_of(oi[0])
+                let ox = self.expr(oi[0]).code
+                let ix = self.expr(oi[1]).code
+                if types.is(ot, "bytes") {
+                    return self.value(types.prim("int"), "nls_bytes_at(" + ox + ", " + ix + ", " + str(line) + ")")
+                }
+                var code = ""
+                if types.is_map(ot) {
+                    var at = "nls_map_at(" + ox + ", " + self.key(types.first(ot), ix) + ", " + str(line) + ")"
+                    let loop = self.map_loop_of(oi[0], oi[1])
+                    if loop.len() > 0 {  # the entry the loop is on, unless the loop had to copy its keys
+                        let it = loop[0]
+                        let itr = loop[1]
+                        at = "(" + itr + ".snap ? " + at + " : (void *)(" + it + "->vals + " + itr + ".cur * " + it + "->vsz))"
+                    }
+                    code = "(*(" + self.ct(t) + " *)" + at + ")"
+                } else {
+                    code = "(*(" + self.ct(t) + " *)nls_list_at_t(" + ox + ", " + ix + ", " + str(line) + ", sizeof(" + self.ct(t) + ")))"
+                }
+                if self.rc(t) { return self.owned(t, self.retain(t, code)) }
+                return self.value(t, code)
+            }
+            XList(items, t, _) => {
+                let el = types.first(t)
+                let ec = self.ct(el)
+                let v = self.owned(t, "nls_list_new(sizeof(" + ec + "), " + self.drop_fn(el) + ")").code
+                for x in items {
+                    let item = self.move(el, self.expr(x))
+                    let tv = self.tmp("e")
+                    self.w("{ " + ec + " " + tv + " = " + item + "; nls_list_push_t(" + v + ", &" + tv + ", sizeof(" + ec + ")); }")
+                }
+                return R { code: v, own: true }
+            }
+            XMap(ks, vs, t, _) => {
+                let kt = types.first(t)
+                let vt = types.second(t)
+                var sk = "0"
+                if types.is(kt, "str") { sk = "1" }
+                let v = self.owned(t, "nls_map_new(" + sk + ", sizeof(" + self.ct(vt) + "), " + self.drop_fn(vt) + ")").code
+                for i in 0..ks.len() {
+                    let k = self.expr(ks[i]).code
+                    let val = self.move(vt, self.expr(vs[i]))
+                    let tv = self.tmp("e")
+                    self.w("{ " + self.ct(vt) + " " + tv + " = " + val + "; nls_map_set(" + v + ", " + self.key(kt, k) + ", &" + tv + "); }")
+                }
+                return R { code: v, own: true }
+            }
+            XEnumLit(en, variant, args, t, _) => {
+                let ed = self.enums[en]
+                let k = variant_index(ed, variant)
+                let pts = ed.payloads[k]
+                var parts: [str] = [".tag = " + str(k)]
+                for j in 0..args.len() {
+                    parts.push(".u.v" + str(k) + ".a" + str(j) + " = " + self.move(pts[j], self.expr(args[j])))
+                }
+                return self.keep(t, "(" + self.ct(t) + "){" + strings.join(parts, ", ") + "}")
+            }
+            XStructLit(_, fields, vals, _, t, _) => {
+                var parts: [str] = []
+                for i in 0..fields.len() {
+                    parts.push(".f_" + fields[i] + " = " + self.move(tast.ty_of(vals[i]), self.expr(vals[i])))
+                }
+                return self.keep(t, "(" + self.ct(t) + "){" + strings.join(parts, ", ") + "}")
+            }
+        }
+    }
+
+    fn binary(var self, op: str, ea: tast.X, eb: tast.X, t: types.Ty, line: int) -> R {
+        if op == "&&" || op == "||" {
+            let a = self.expr(ea).code
+            let v = self.tmp("b")
+            self.w("bool " + v + " = " + a + ";")
+            if op == "&&" { self.w("if (" + v + ") {") } else { self.w("if (!" + v + ") {") }
+            self.ind += 1
+            self.begin()
+            let b = self.expr(eb).code
+            self.w(v + " = " + b + ";")
+            self.end()
+            self.ind -= 1
+            self.w("}")
+            return plain(v)
+        }
+        if types.is_tensor(t) {
+            let ta = self.expr(ea).code
+            let tb = self.expr(eb).code
+            if op == "@" { return self.owned(t, "nls_t_matmul(" + ta + ", " + tb + ", " + str(line) + ")") }
+            return self.tensor_binop(op, ta, tast.ty_of(ea), tb, tast.ty_of(eb), t, line)
+        }
+        let a = self.expr(ea).code
+        let b = self.expr(eb).code
+        let at = tast.ty_of(ea)
+        if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+            if types.is(t, "str") { return self.owned(t, "nls_str_concat(" + a + ", " + b + ")") }
+            if types.is(t, "int") { return plain(int_op(op, a, b, line, eb)) }
+            if op == "%" { return plain("fmod(" + a + ", " + b + ")") }
+            return plain("(" + a + " " + op + " " + b + ")")
+        }
+        if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == ">>>" {
+            return plain(int_op(op, a, b, line, eb))
+        }
+        let an = types.prim_name(at)
+        if an == "str" || an == "bytes" {
+            if op == "==" { return plain("(nls_" + an + "_eq(" + a + ", " + b + "))") }
+            if op == "!=" { return plain("(!nls_" + an + "_eq(" + a + ", " + b + "))") }
+            return plain("(nls_" + an + "_cmp(" + a + ", " + b + ") " + op + " 0)")
+        }
+        return plain("(" + a + " " + op + " " + b + ")")
+    }
+
+    fn call(var self, f: str, user: bool, ext: bool, args: [tast.X], t: types.Ty, line: int) -> R {
+        var codes: [str] = []
+        for a in args { codes.push(self.expr(a).code) }
+        let ln = str(line)
+        if user {
+            var name = "f_" + cid(f)
+            if ext { name = f }
+            let code = name + "(" + strings.join(codes, ", ") + ")"
+            if types.is(t, "void") {
+                self.w(code + ";")
+                return none()
+            }
+            return self.keep(t, code)
+        }
+        var ts: [types.Ty] = []
+        for a in args { ts.push(tast.ty_of(a)) }
+        if f == "print" {
+            if self.ck.uses_threads { self.w("flockfile(stdout);") }  # one print is one line, whatever other threads print
+            for k in 0..codes.len() {
+                let c = codes[k]
+                let n = types.prim_name(ts[k])
+                if k > 0 { self.w("fputc(' ', stdout);") }
+                if n == "int" {
+                    self.w("printf(\"%lld\", (long long)" + c + ");")
+                } else if n == "bool" {
+                    self.w("fputs(" + c + " ? \"true\" : \"false\", stdout);")
+                } else if n == "str" {
+                    self.w("fwrite(" + c + "->data, 1, (size_t)" + c + "->len, stdout);")
+                } else {
+                    let s = self.tmp("s")
+                    self.w("{ nls_str *" + s + " = " + self.repr(ts[k], c) + "; fwrite(" + s + "->data, 1, (size_t)" + s + "->len, stdout); nls_str_release(" + s + "); }")
+                }
+            }
+            self.w("fputc('\\n', stdout);")
+            if self.ck.uses_threads { self.w("funlockfile(stdout);") }
+            return none()
+        }
+        if f == "spawn" {
+            let rt = types.fn_ret(ts[0])[0]
+            let rtag = tag(rt)
+            if !self.run_types.has(rtag) { self.run_types[rtag] = rt }
+            let cx = self.tmp("cx")
+            let fc = self.tmp("fc")
+            if self.ck.uses_tasks { self.w("nls_send_line = " + ln + ";") }
+            self.w("nls_sendcx " + cx + " = {0}; nls_fn *" + fc + " = nls_fn_send(&" + cx + ", " + codes[0] + "); nls_cx_done(&" + cx + ");")
+            var size = "0"
+            if !types.is(rt, "void") { size = "sizeof(" + self.ct(rt) + ")" }
+            return self.owned(t, "nls_thread_start(" + fc + ", nls_run_" + rtag + ", " + size + ", " + self.drop_fn(rt) + ", " + ln + ")")
+        }
+        if f == "task" {  # the task shares the closure with this thread: no copy
+            let rt = types.fn_ret(ts[0])[0]
+            let rtag = tag(rt)
+            if !self.task_types.has(rtag) { self.task_types[rtag] = rt }
+            var size = "0"
+            if !types.is(rt, "void") { size = "sizeof(" + self.ct(rt) + ")" }
+            let fv = self.retain(ts[0], codes[0])
+            return self.owned(t, "nls_task_start(" + fv + ", nls_trun_" + rtag + ", " + size + ", " + self.drop_fn(rt) + ", " + ln + ")")
+        }
+        if f == "channel" {
+            let el = types.first(t)
+            var bound = "0"
+            if codes.len() > 0 {
+                bound = codes[0]
+                self.w("if (" + bound + " < 1) nls_panic(" + ln + ", \"a channel's capacity must be at least 1\");")
+            }
+            return self.owned(t, "nls_chan_new(sizeof(" + self.ct(el) + "), " + self.drop_fn(el) + ", " + bound + ", " + ln + ")")
+        }
+        if f == "mutex" {
+            let el = types.first(t)
+            let v = self.copied(el, codes[0], line)
+            return self.owned(t, "nls_mutex_new(sizeof(" + self.ct(el) + "), " + self.drop_fn(el) + ", &" + v + ")")
+        }
+        if f == "atomic" { return self.owned(t, "nls_atomic_new(" + codes[0] + ")") }
+        if f == "len" && types.is_tensor(ts[0]) { return self.value(types.prim("int"), "nls_t_len(" + codes[0] + ", " + ln + ")") }
+        if f == "len" { return plain("((int64_t)" + codes[0] + "->len)") }
+        if f == "str" { return self.owned(types.prim("str"), self.tostr(ts[0], codes[0])) }
+        var n0 = ""
+        if ts.len() > 0 { n0 = types.prim_name(ts[0]) }
+        if f == "bytes" {
+            let c = codes[0]
+            let bt = types.prim("bytes")
+            if n0 == "str" { return self.owned(bt, "nls_bytes_from_str(" + c + ")") }
+            if n0 == "bytes" { return self.owned(bt, "nls_bytes_make(" + c + "->data, " + c + "->len)") }
+            return self.owned(bt, "nls_bytes_from_list(" + c + ", " + ln + ")")
+        }
+        if f == "int" {
+            let c = codes[0]
+            var code = c
+            if n0 == "float" { code = "nls_f2i(" + c + ", " + ln + ")" }
+            if n0 == "bool" { code = "((int64_t)" + c + ")" }
+            if n0 == "str" { code = "nls_str_to_int(" + c + ", " + ln + ")" }
+            return self.value(types.prim("int"), code)
+        }
+        if f == "float" {
+            let c = codes[0]
+            if n0 == "int" { return plain("((double)" + c + ")") }
+            if n0 == "float" { return plain(c) }
+            return self.value(types.prim("float"), "nls_str_to_float(" + c + ", " + ln + ")")
+        }
+        if f == "sqrt" || f == "exp" || f == "log" || f == "log1p" || f == "sin" || f == "cos" || f == "tan" || f == "floor" || f == "ceil" {
+            return plain(f + "(" + codes[0] + ")")
+        }
+        if f == "pow" { return plain("pow(" + codes[0] + ", " + codes[1] + ")") }
+        if f == "abs" {
+            if types.is(t, "int") { return plain("nls_iabs(" + codes[0] + ", " + ln + ")") }
+            return plain("fabs(" + codes[0] + ")")
+        }
+        if f == "min" || f == "max" {
+            let a = codes[0]
+            let b = codes[1]
+            if types.is(t, "float") { return plain("f" + f + "(" + a + ", " + b + ")") }
+            var op = ">"
+            if f == "min" { op = "<" }
+            return plain("((" + a + ") " + op + " (" + b + ") ? (" + a + ") : (" + b + "))")
+        }
+        if f == "input" { return self.owned(types.prim("str"), "nls_input()") }
+        if f == "exit" {
+            self.w("nls_run_at_exit(); fflush(stdout); fflush(stderr); _Exit((int)" + codes[0] + ");")
+            return none()
+        }
+        if f == "ord" { return self.value(types.prim("int"), "nls_ord(" + codes[0] + ", " + ln + ")") }
+        if f == "chr" { return self.owned(types.prim("str"), "nls_chr(" + codes[0] + ", " + ln + ")") }
+        if f == "panic" {
+            self.w("nls_panic(" + ln + ", " + codes[0] + "->data);")
+            return none()
+        }
+        panic("no C for the built-in " + f)
+        return none()
+    }
+
+    fn user_method(var self, m: tast.MethodX, t: types.Ty) -> R {
+        let f = m.func[0]
+        let name = "m_" + cid(f.owner) + "_" + cid(f.name)
+        if m.is_static {
+            var args: [str] = []
+            for a in m.args { args.push(self.expr(a).code) }
+            return self.result(t, name + "(" + strings.join(args, ", ") + ")")
+        }
+        if f.self_mode == "let" {
+            var args: [str] = [self.expr(m.obj[0]).code]
+            for a in m.args { args.push(self.expr(a).code) }
+            return self.result(t, name + "(" + strings.join(args, ", ") + ")")
+        }
+        let st = tast.ty_of(m.obj[0])
+        if has_index(m.obj[0]) {  # copy in, call, copy back: the element may move while the call runs
+            var args: [str] = []
+            for a in m.args { args.push(self.expr(a).code) }
+            let cp = self.tmp("self")
+            let pl = self.place(m.obj[0])
+            var init = pl
+            if self.rc(st) { init = self.retain(st, pl) }
+            self.w(self.ct(st) + " " + cp + " = " + init + ";")
+            var all: [str] = ["&" + cp]
+            for a in args { all.push(a) }
+            let res = self.result(t, name + "(" + strings.join(all, ", ") + ")")
+            let pp = self.tmp("p")
+            self.w(self.ct(st) + " *" + pp + " = &" + self.place(m.obj[0]) + ";")
+            if self.rc(st) { self.w(self.release(st, "*" + pp)) }
+            self.w("*" + pp + " = " + cp + ";")
+            return res
+        }
+        let pl = self.place(m.obj[0])
+        var all: [str] = ["&" + pl]
+        for a in m.args { all.push(self.expr(a).code) }
+        return self.result(t, name + "(" + strings.join(all, ", ") + ")")
+    }
+
+    # A variable holding an owned copy of x, made for another thread (see send).
+    fn copied(var self, t: types.Ty, x: str, line: int) -> str {
+        let v = self.tmp("cp")
+        if !self.rc(t) {
+            self.w(self.ct(t) + " " + v + " = " + x + ";")
+            return v
+        }
+        if self.ck.uses_tasks && line != 0 { self.w("nls_send_line = " + str(line) + ";") }  # for the error a Task in the copy gives
+        let cx = self.tmp("cx")
+        self.w("nls_sendcx " + cx + " = {0}; " + self.ct(t) + " " + v + " = " + self.send(t, "&" + cx, x) + "; nls_cx_done(&" + cx + ");")
+        return v
+    }
+
+    # elementwise work on the GPU (fuse.nls, docs/decisions/0017-gpu-elementwise.md) --------------------------------
+    # In a program that uses the GPU, an expression of elementwise operations on f32, f64, i32 or i64 tensors becomes
+    # one kernel. Its operands are evaluated first, in the order the CPU code evaluates them; when one of the tensors is
+    # on a GPU the kernel computes the whole expression, otherwise the CPU does it one operation at a time as before.
+
+    # The element type (f32, f64, i32 or i64) when e is an elementwise operation a kernel can do, else "".
+    fn fuse_dtype(self, e: tast.X) -> str {
+        let t = tast.ty_of(e)
+        if !types.is_tensor(t) { return "" }
+        let d = types.tensor_d(t)
+        let int = fuse.is_int(d)
+        if d != "f32" && d != "f64" && !int { return "" }
+        match e {
+            XUnary(op, _, _, _) => { if op == "-" { return d } }
+            XBinary(op, _, _, _) => { if fuse_binop(op) { return d } }
+            XMethod(m, _, _) => {
+                if m.tensor_op.len() > 0 && !m.is_static && m.obj.len() == 1 {
+                    let n = m.name
+                    if n == "abs" || n == "relu" { return d }
+                    if (n == "maximum" || n == "minimum") && m.args.len() == 1 { return d }
+                    if n == "clamp" && m.args.len() == 2 { return d }
+                    if int { return "" }
+                    if n == "sqrt" || n == "exp" || n == "log" || n == "sigmoid" { return d }
+                    if n == "tanh" || n == "sin" || n == "cos" { return d }
+                    if n == "pow" && m.args.len() == 1 { return d }
+                }
+            }
+            _ => {}
+        }
+        return ""
+    }
+
+    fn fuse_node(var self, kind: str, op: str, kids: [int], arg: int, line: int) -> int {
+        self.fb_nodes.push(fuse.Node { kind: kind, op: op, kids: kids, arg: arg, line: line })
+        self.fb_lines.push(line)
+        return self.fb_nodes.len() - 1
+    }
+
+    fn fuse_leaf(var self, e: tast.X) -> int {
+        self.fb_leaves.push(e)
+        if types.is_tensor(tast.ty_of(e)) {
+            self.fb_nt += 1
+            return self.fuse_node("t", "", [], self.fb_nt - 1, tast.line_of(e))
+        }
+        self.fb_ns += 1
+        return self.fuse_node("s", "", [], self.fb_ns - 1, tast.line_of(e))
+    }
+
+    # The node of e in the expression being collected, its operands' nodes first.
+    fn fuse_collect(var self, e: tast.X, d: str) -> int {
+        if self.fuse_dtype(e) != d { return self.fuse_leaf(e) }
+        match e {
+            XUnary(_, a, _, l) => {
+                let x = self.fuse_collect(a[0], d)
+                return self.fuse_node("u", "neg", [x], 0, l)
+            }
+            XBinary(op, ab, _, l) => {
+                let x = self.fuse_collect(ab[0], d)
+                let y = self.fuse_collect(ab[1], d)
+                return self.fuse_node("b", op, [x, y], 0, l)
+            }
+            XMethod(m, _, l) => {
+                let x = self.fuse_collect(m.obj[0], d)
+                if m.name == "maximum" || m.name == "minimum" {
+                    let y = self.fuse_collect(m.args[0], d)
+                    return self.fuse_node("b", m.name.slice(0, 3), [x, y], 0, l)
+                }
+                if m.name == "pow" {
+                    let y = self.fuse_leaf(m.args[0])
+                    return self.fuse_node("b", "pow", [x, y], 0, l)
+                }
+                if m.name == "clamp" {
+                    let lo = self.fuse_leaf(m.args[0])
+                    let hi = self.fuse_leaf(m.args[1])
+                    return self.fuse_node("c", "clamp", [x, lo, hi], 0, l)
+                }
+                return self.fuse_node("u", m.name, [x], 0, l)
+            }
+            _ => {}
+        }
+        return self.fuse_leaf(e)
+    }
+
+    fn fused_expr(var self, e: tast.X) -> R {
+        let d = types.tensor_d(tast.ty_of(e))
+        self.fuse_start()
+        let root = self.fuse_collect(e, d)
+        let codes = self.fuse_operands()
+        return self.fuse_result(root, codes, tast.ty_of(e), tast.line_of(e))
+    }
+
+    fn fuse_start(var self) {
+        self.fb_nodes = []
+        self.fb_leaves = []
+        self.fb_lines = []
+        self.fb_nt = 0
+        self.fb_ns = 0
+    }
+
+    # The code of every node collected so far: the operands evaluated in order (an operand may itself hold an
+    # expression made into a kernel), "" for the operations.
+    fn fuse_operands(var self) -> [str] {
+        let nodes = self.fb_nodes
+        let leaves = self.fb_leaves
+        let lines = self.fb_lines
+        let nt = self.fb_nt
+        let ns = self.fb_ns
+        var codes: [str] = []
+        var li = 0
+        for nd in nodes {
+            if nd.kind == "t" || nd.kind == "s" {
+                codes.push(self.expr(leaves[li]).code)
+                li += 1
+            } else {
+                codes.push("")
+            }
+        }
+        # an operand's own kernel collected its expression in the same fields
+        self.fb_nodes = nodes
+        self.fb_leaves = leaves
+        self.fb_lines = lines
+        self.fb_nt = nt
+        self.fb_ns = ns
+        return codes
+    }
+
+    # Whether target op= value on a tensor of type tt becomes one kernel with value's operations (assign).
+    fn fuse_update(self, op: str, tt: types.Ty) -> bool {
+        if !self.ck.uses_gpu || !types.is_tensor(tt) || !fuse_binop(op) { return false }
+        let d = types.tensor_d(tt)
+        return d == "f32" || d == "f64" || fuse.is_int(d)
+    }
+
+    # The new value of target op= value, whose nodes are collected (root v) and operands evaluated (codes); target is
+    # the code that reads the target, once value's operands are evaluated.
+    fn fused_update(var self, op: str, v: int, codes: [str], target: str, tt: types.Ty, line: int) -> R {
+        var all = codes
+        self.fb_nt += 1
+        let x = self.fuse_node("t", "", [], self.fb_nt - 1, line)
+        all.push(target)
+        let root = self.fuse_node("b", op, [x, v], 0, line)
+        all.push("")
+        return self.fuse_result(root, all, tt, line)
+    }
+
+    # The result of the expression collected in fb_nodes, whose root is root and whose nodes' code is codes: one
+    # kernel when a tensor is on a GPU, the CPU's operations one at a time otherwise.
+    fn fuse_result(var self, root: int, codes: [str], t: types.Ty, line: int) -> R {
+        let d = types.tensor_d(t)
+        let nodes = self.fb_nodes
+        let lines = self.fb_lines
+        let nt = self.fb_nt
+        let ns = self.fb_ns
+        var tys: [types.Ty] = []
+        var li = 0
+        for nd in nodes {
+            if (nd.kind == "t" || nd.kind == "s") && li < self.fb_leaves.len() {
+                tys.push(tast.ty_of(self.fb_leaves[li]))
+                li += 1
+            } else {
+                tys.push(t)
+            }
+        }
+        let g = fuse.Group { dtype: d, nodes: nodes, root: root, ntensors: nt, nscalars: ns }
+        let r = self.tmp("t")
+        self.w(self.ct(t) + " " + r + ";")
+        self.add_temp(r, t)
+        if nt <= fuse.max_tensors() && ns <= fuse.max_scalars() && nodes.len() <= 64 {
+            var xs: [str] = []
+            var ss: [str] = []
+            for i in 0..nodes.len() {
+                if nodes[i].kind == "t" { xs.push(codes[i]) }
+                if nodes[i].kind == "s" && fuse.is_int(d) { ss.push("(int64_t)(" + codes[i] + ")") }
+                if nodes[i].kind == "s" && !fuse.is_int(d) { ss.push("(double)(" + codes[i] + ")") }
+            }
+            let xa = self.tmp("fx")
+            self.w("nls_tensor *" + xa + "[] = {" + strings.join(xs, ", ") + "};")
+            var sa = "NULL"
+            var ia = "NULL"
+            if ns > 0 {
+                if fuse.is_int(d) {
+                    ia = self.tmp("fs")
+                    self.w("const int64_t " + ia + "[] = {" + strings.join(ss, ", ") + "};")
+                } else {
+                    sa = self.tmp("fs")
+                    self.w("const double " + sa + "[] = {" + strings.join(ss, ", ") + "};")
+                }
+            }
+            let f = self.fuse_kernel(g, lines)
+            self.w("if (nls_fuse_wanted(" + xa + ", " + str(nt) + ")) {")
+            self.w("    " + r + " = " + f + "(" + xa + ", " + sa + ", " + ia + ", " + str(line) + ");")
+            self.w("} else {")
+        } else {
+            self.w("{")
+        }
+        self.ind += 1
+        self.begin()
+        let c = self.fuse_cpu(g, root, codes, tys, lines, t)
+        self.w(r + " = " + self.move(t, c) + ";")
+        self.end()
+        self.ind -= 1
+        self.w("}")
+        return R { code: r, own: true }
+    }
+
+    # The CPU code for node i of g, one operation at a time, as the program would have been without kernels.
+    fn fuse_cpu(var self, g: fuse.Group, i: int, codes: [str], tys: [types.Ty], lines: [int], t: types.Ty) -> R {
+        let nd = g.nodes[i]
+        let l = str(lines[i])
+        if nd.kind == "t" || nd.kind == "s" { return plain(codes[i]) }
+        let x = self.fuse_cpu(g, nd.kids[0], codes, tys, lines, t).code
+        if nd.kind == "b" {
+            let y = self.fuse_cpu(g, nd.kids[1], codes, tys, lines, t).code
+            let yt = tys[nd.kids[1]]
+            if nd.op == "pow" { return self.owned(t, "nls_t_pow(" + x + ", (double)(" + y + "), " + l + ")") }
+            if nd.op == "max" || nd.op == "min" {
+                let cy = self.as_tensor(y, yt, t, lines[i])
+                return self.owned(t, "nls_t_binop(NLS_OP_" + nd.op.upper() + ", " + x + ", " + cy + ", " + l + ")")
+            }
+            return self.tensor_binop(nd.op, x, tys[nd.kids[0]], y, yt, t, lines[i])
+        }
+        if nd.kind == "c" {
+            return self.owned(t, "nls_t_clamp" + tensors.sfx(g.dtype) + "(" + x + ", " + codes[nd.kids[1]] + ", " + codes[nd.kids[2]] + ", " + l + ")")
+        }
+        return self.owned(t, "nls_t_" + nd.op + "(" + x + ", " + l + ")")
+    }
+
+    # Make g's kernel and launch function; returns the launch function's name.
+    fn fuse_kernel(var self, g: fuse.Group, lines: [int]) -> str {
+        let idx = self.fused.len()
+        let kname = "nlsk_fuse" + str(idx - self.cast_keys.len())   # conversions have names of their own
+        self.fused.push(fuse.kernel(g, kname, "elementwise"))
+        let sp = fuse.shape_program(g)
+        var prog: [str] = []
+        for i in 0..g.nodes.len() {
+            for j in 0..4 { prog.push(str(sp[4 * i + j])) }
+            prog.push(str(lines[i]))
+        }
+        let f = "nls_fuse" + str(idx)
+        let k = str(self.ck.kernels.len() + idx)
+        self.fused_fns.push("static nls_tensor *" + f + "(nls_tensor **x, const double *s, const int64_t *si, int64_t line) {\n"
+            + "    static const int64_t prog[] = {" + strings.join(prog, ", ") + "};\n"
+            + "    return nls_gpu_fuse(" + k + ", \"elementwise\", " + tensors.code(g.dtype) + ", prog, " + str(g.nodes.len())
+            + ", x, " + str(g.ntensors) + ", s, si, " + str(g.nscalars) + ", nlsw_" + kname + ", line);\n}")
+        self.extra_protos.push("static nls_tensor *" + f + "(nls_tensor **x, const double *s, const int64_t *si, int64_t line);")
+        return f
+    }
+
+    # x.sum(), x.mean(), x.max() and x.min() of f32, f64, i32 and i64 tensors, over every element or along one axis
+    # (docs/decisions/0028-gpu-reductions.md): one kernel that does x's elementwise work too, when x's tensors are on a
+    # GPU; the CPU's reduction otherwise.
+    fn fuse_reduce(self, e: tast.X) -> bool {
+        match e {
+            XMethod(m, _, _) => {
+                if m.tensor_op.len() == 0 || m.is_static || m.obj.len() != 1 || m.args.len() > 2 { return false }
+                var known = false
+                for r in fuse.reduce_ops() { if r == m.name { known = true } }
+                let xt = tast.ty_of(m.obj[0])
+                if !known || !types.is_tensor(xt) { return false }
+                let d = types.tensor_d(xt)
+                return d == "f32" || d == "f64" || fuse.is_int(d)
+            }
+            _ => {}
+        }
+        return false
+    }
+
+    fn fused_reduce(var self, e: tast.X) -> R {
+        let rt = tast.ty_of(e)
+        var name = ""
+        var x = e
+        var args: [tast.X] = []
+        var line = 0
+        match e {
+            XMethod(m, _, l) => {
+                name = m.name
+                x = m.obj[0]
+                args = m.args
+                line = l
+            }
+            _ => {}
+        }
+        let xt = tast.ty_of(x)
+        let d = types.tensor_d(xt)
+        self.fuse_start()
+        let root = self.fuse_collect(x, d)
+        let codes = self.fuse_operands()
+        let nodes = self.fb_nodes
+        let leaves = self.fb_leaves
+        let lines = self.fb_lines
+        let nt = self.fb_nt
+        let ns = self.fb_ns
+        var ac: [str] = []
+        for a in args { ac.push(self.expr(a).code) }   # after x's operands, as the CPU code evaluates them
+        let whole = args.len() == 0
+        var axis = "0"
+        var keep = "false"
+        if !whole { axis = ac[0] }
+        if args.len() == 2 { keep = ac[1] }
+        var tys: [types.Ty] = []
+        var li = 0
+        for nd in nodes {
+            if (nd.kind == "t" || nd.kind == "s") && li < leaves.len() {
+                tys.push(tast.ty_of(leaves[li]))
+                li += 1
+            } else {
+                tys.push(xt)
+            }
+        }
+        let g = fuse.Group { dtype: d, nodes: nodes, root: root, ntensors: nt, nscalars: ns }
+        let tensor = types.is_tensor(rt)
+        let r = self.tmp("t")
+        self.w(self.ct(rt) + " " + r + ";")
+        if tensor { self.add_temp(r, rt) }
+        var red = 0
+        for i in 0..fuse.reduce_ops().len() { if fuse.reduce_ops()[i] == name { red = i } }
+        if nt <= fuse.max_reduce_tensors() && ns <= fuse.max_scalars() && nodes.len() <= 64 {
+            var xs: [str] = []
+            var ss: [str] = []
+            for i in 0..nodes.len() {
+                if nodes[i].kind == "t" { xs.push(codes[i]) }
+                if nodes[i].kind == "s" && fuse.is_int(d) { ss.push("(int64_t)(" + codes[i] + ")") }
+                if nodes[i].kind == "s" && !fuse.is_int(d) { ss.push("(double)(" + codes[i] + ")") }
+            }
+            let xa = self.tmp("fx")
+            self.w("nls_tensor *" + xa + "[] = {" + strings.join(xs, ", ") + "};")
+            var sa = "NULL"
+            var ia = "NULL"
+            if ns > 0 {
+                if fuse.is_int(d) {
+                    ia = self.tmp("fs")
+                    self.w("const int64_t " + ia + "[] = {" + strings.join(ss, ", ") + "};")
+                } else {
+                    sa = self.tmp("fs")
+                    self.w("const double " + sa + "[] = {" + strings.join(ss, ", ") + "};")
+                }
+            }
+            let f = self.fuse_reduce_kernel(g, name, whole, lines, line)
+            let n = self.tmp("fn")
+            self.w("int64_t " + n + " = 0;")
+            let call = f + "(" + xa + ", " + sa + ", " + ia + ", " + axis + ", " + keep + ", &" + n + ", " + str(line) + ")"
+            self.w("if (nls_fuse_wanted(" + xa + ", " + str(nt) + ")) {")
+            if !whole {
+                self.w("    " + r + " = " + call + ";")
+            } else {
+                # the call sets n, so it is a statement of its own (C leaves the order of arguments open)
+                let v = self.tmp("fv")
+                self.w("    nls_tensor *" + v + " = " + call + ";")
+                if fuse.is_int(d) { self.w("    " + r + " = nls_fred_i(" + v + ", " + str(line) + ");") }
+                else { self.w("    " + r + " = nls_fred_f(" + v + ", " + str(red) + ", " + n + ", " + str(line) + ");") }
+            }
+            self.w("} else {")
+        } else {
+            self.w("{")
+        }
+        self.ind += 1
+        self.begin()
+        let c = self.fuse_cpu(g, root, codes, tys, lines, xt).code
+        if whole {
+            self.w(r + " = nls_t_" + name + tensors.sfx(d) + "(" + c + ", " + str(line) + ");")
+        } else {
+            self.w(r + " = nls_t_" + name + "_axis(" + c + ", " + axis + ", " + keep + ", " + str(line) + ");")
+        }
+        self.end()
+        self.ind -= 1
+        self.w("}")
+        return R { code: r, own: tensor }
+    }
+
+    # Make the reduction kernel of g and its launch function; returns the launch function's name.
+    fn fuse_reduce_kernel(var self, g: fuse.Group, red: str, whole: bool, lines: [int], line: int) -> str {
+        let idx = self.fused.len()
+        let kname = "nlsk_fuse" + str(idx - self.cast_keys.len())
+        self.fused.push(fuse.reduce_kernel(g, red, whole, line, kname, red))
+        let sp = fuse.shape_program(g)
+        var prog: [str] = []
+        for i in 0..g.nodes.len() {
+            for j in 0..4 { prog.push(str(sp[4 * i + j])) }
+            prog.push(str(lines[i]))
+        }
+        var code = 0
+        for i in 0..fuse.reduce_ops().len() { if fuse.reduce_ops()[i] == red { code = i } }
+        var w = "false"
+        if whole { w = "true" }
+        let f = "nls_fred" + str(idx)
+        let sig = "static nls_tensor *" + f + "(nls_tensor **x, const double *s, const int64_t *si, int64_t axis, bool keep, int64_t *len, int64_t line)"
+        let k = str(self.ck.kernels.len() + idx)
+        self.fused_fns.push(sig + " {\n"
+            + "    static const int64_t prog[] = {" + strings.join(prog, ", ") + "};\n"
+            + "    return nls_gpu_fred(" + k + ", \"" + red + "\", " + tensors.code(g.dtype) + ", prog, " + str(g.nodes.len())
+            + ", x, " + str(g.ntensors) + ", s, si, " + str(g.nscalars) + ", nlsw_" + kname + ", line, " + str(code) + ", "
+            + w + ", axis, keep, len);\n}")
+        self.extra_protos.push(sig + ";")
+        return f
+    }
+
+    # tensors (tensors.nls holds the tables) ---------------------------------------------------------------------------
+    # A tensor operand: a number becomes a 0-axis tensor of t's element type (an owned temporary).
+    fn as_tensor(var self, code: str, ty: types.Ty, t: types.Ty, line: int) -> str {
+        if types.is_tensor(ty) { return code }
+        let d = types.tensor_d(t)
+        if tensors.is_float(d) { return self.owned(t, "nls_t_scalar_f(" + code + ", " + tensors.code(d) + ")").code }
+        return self.owned(t, "nls_t_scalar_i(" + code + ", " + tensors.code(d) + ", " + str(line) + ")").code
+    }
+
+    fn tensor_binop(var self, op: str, a: str, at: types.Ty, b: str, bt: types.Ty, t: types.Ty, line: int) -> R {
+        let ca = self.as_tensor(a, at, t, line)
+        let cb = self.as_tensor(b, bt, t, line)
+        return self.owned(t, "nls_t_binop(" + tensors.op_code(op) + ", " + ca + ", " + cb + ", " + str(line) + ")")
+    }
+
+    fn tensor_method(var self, m: tast.MethodX, t: types.Ty, line: int) -> R {
+        let op = m.tensor_op[0]
+        let tt = tast.ty_of(m.obj[0])
+        let o = self.expr(m.obj[0]).code
+        var codes: [str] = []
+        for x in m.args { codes.push(self.expr(x).code) }
+        var args: [str] = []
+        if op.params.len() == 1 && op.params[0] == "ints*" {
+            args = int_array(codes)
+        } else if op.params.len() == 1 && op.params[0] == "ints*S" {
+            var idx: [str] = []
+            for i in 0..codes.len() - 1 { idx.push(codes[i]) }
+            args = int_array(idx)
+            args.push(codes[codes.len() - 1])
+        } else {
+            for i in 0..codes.len() {
+                if op.params[i] == "TS" {
+                    args.push(self.as_tensor(codes[i], tast.ty_of(m.args[i]), tt, line))
+                } else {
+                    args.push(codes[i])
+                }
+            }
+        }
+        var all: [str] = []
+        for x in op.lead { all.push(x) }
+        all.push(o)
+        for x in args { all.push(x) }
+        for x in op.extra { all.push(x) }
+        all.push(str(line))
+        var name = op.c.replace("{s}", tensors.sfx(types.tensor_d(tt)))
+        if op.c == "nls_t_cast" && self.ck.uses_gpu { name = self.gpu_cast(types.tensor_d(tt), types.tensor_d(t), line, name) }
+        return self.result(t, name + "(" + strings.join(all, ", ") + ")")
+    }
+
+    # x.f32(), x.bf16() and the other conversions in a program that uses the GPU (fuse.nls cast_kernel,
+    # docs/decisions/0041-gpu-conversions.md): the name of a function with nls_t_cast's arguments that converts a GPU
+    # tensor with a kernel and a CPU one as before; cpu when the GPU cannot do this conversion. One kernel per pair of
+    # types, and per line where the conversion can stop the program.
+    fn gpu_cast(var self, from: str, to: str, line: int, cpu: str) -> str {
+        if from == to || !fuse.is_castable(from) || !fuse.is_castable(to) { return cpu }
+        var key = from + "_" + to
+        if fuse.cast_can_fail(from, to) { key = key + "_" + str(line) }
+        for i in 0..self.cast_keys.len() { if self.cast_keys[i] == key { return "nls_fcast_" + key } }
+        let kname = "nlsk_cast" + str(self.cast_keys.len())
+        self.cast_keys.push(key)
+        let idx = self.fused.len()
+        self.fused.push(fuse.cast_kernel(from, to, line, kname))
+        let f = "nls_fcast_" + key
+        let k = str(self.ck.kernels.len() + idx)
+        self.fused_fns.push("static nls_tensor *" + f + "(nls_tensor *x, int dtype, int64_t line) {\n"
+            + "    if (!nls_fuse_wanted(&x, 1)) return nls_t_cast(x, dtype, line);\n"
+            + "    return nls_gpu_cast(" + k + ", dtype, x, nlsw_" + kname + ", line);\n}")
+        self.extra_protos.push("static nls_tensor *" + f + "(nls_tensor *x, int dtype, int64_t line);")
+        return f
+    }
+
+    # Tensor.name(...).
+    fn tensor_static(var self, m: tast.MethodX, line: int) -> R {
+        let d = m.tensor_static
+        let t = types.Ty.Tensor(d)
+        var c: [str] = []
+        for x in m.args { c.push(self.expr(x).code) }
+        let tail = ", " + tensors.code(d) + ", " + str(line) + ")"
+        let s = tensors.sfx(d)
+        let n = m.name
+        var code = ""
+        if n == "from" {
+            code = "nls_t_from_list(" + c[0] + ", " + str(m.tensor_from[0]) + ", " + str(m.tensor_from[1]) + tail
+        } else if n == "zeros" {
+            code = "nls_t_full" + s + "(" + c[0] + ", 0" + tail
+        } else if n == "ones" {
+            code = "nls_t_full" + s + "(" + c[0] + ", 1" + tail
+        } else if n == "full" {
+            code = "nls_t_full" + s + "(" + c[0] + ", " + c[1] + tail
+        } else if n == "arange" {
+            var zero = "INT64_C(0)"
+            var one = "INT64_C(1)"
+            if s == "_f" {
+                zero = "0.0"
+                one = "1.0"
+            }
+            var parts = c
+            if c.len() == 1 { parts = [zero, c[0], one] }
+            if c.len() == 2 { parts = [c[0], c[1], one] }
+            code = "nls_t_arange" + s + "(" + strings.join(parts, ", ") + tail
+        } else if n == "linspace" {
+            code = "nls_t_linspace(" + c[0] + ", " + c[1] + ", " + c[2] + tail
+        } else if n == "eye" {
+            code = "nls_t_eye(" + c[0] + tail
+        } else if n == "from_bytes" {
+            code = "nls_t_from_bytes(" + c[0] + ", " + c[1] + tail
+        } else {  # rand, randn
+            code = "nls_t_" + n + "(" + c[0] + ", " + c[1] + tail
+        }
+        return self.owned(t, code)
+    }
+
+    fn task_await(var self, o: str, t: types.Ty, line: int, kind: str) -> R {
+        let ln = str(line)
+        if types.is(t, "void") {
+            self.w("nls_" + kind + "_await(" + o + ", NULL, 0, " + ln + ");")
+            return none()
+        }
+        let v = self.tmp("t")
+        self.w(self.ct(t) + " " + v + "; nls_" + kind + "_await(" + o + ", &" + v + ", sizeof " + v + ", " + ln + ");")
+        if self.rc(t) {
+            self.add_temp(v, t)
+            return R { code: v, own: true }
+        }
+        return plain(v)
+    }
+
+    fn handle_method(var self, m: tast.MethodX, o: str, ot: types.Ty, t: types.Ty, line: int) -> R {
+        let n = m.name
+        let ln = str(line)
+        let kind = types.handle_kind(ot)
+        let int_t = types.prim("int")
+        let bool_t = types.prim("bool")
+        if kind == "task" { return self.value(bool_t, "nls_task_is_done(" + o + ")") }
+        if kind == "thread" {
+            if n == "is_done" { return self.value(bool_t, "nls_thread_is_done(" + o + ")") }
+            if types.is(t, "void") {
+                self.w("nls_thread_join(" + o + ", NULL, 0, " + ln + ");")
+                return none()
+            }
+            let v = self.tmp("t")
+            self.w(self.ct(t) + " " + v + "; nls_thread_join(" + o + ", &" + v + ", sizeof " + v + ", " + ln + ");")
+            if self.rc(t) {
+                self.add_temp(v, t)
+                return R { code: v, own: true }
+            }
+            return plain(v)
+        }
+        if kind == "atomic" {
+            var args: [str] = []
+            for a in m.args { args.push(self.expr(a).code) }
+            if n == "get" { return self.value(int_t, "nls_atomic_get(" + o + ")") }
+            if n == "set" {
+                self.w("nls_atomic_set(" + o + ", " + args[0] + ");")
+                return none()
+            }
+            if n == "add" { return self.value(int_t, "nls_atomic_add(" + o + ", " + args[0] + ", " + ln + ")") }
+            if n == "swap" { return self.value(int_t, "nls_atomic_swap(" + o + ", " + args[0] + ")") }
+            return self.value(bool_t, "nls_atomic_cas(" + o + ", " + args[0] + ", " + args[1] + ")")
+        }
+        let el = types.first(ot)
+        let ec = self.ct(el)
+        if kind == "chan" {
+            if n == "send" {
+                let v = self.copied(el, self.expr(m.args[0]).code, line)
+                self.w("nls_chan_send(" + o + ", &" + v + ", " + ln + ");")
+                return none()
+            }
+            if n == "recv" || n == "try_recv" {
+                let v = self.tmp("rv")
+                let ok = self.tmp("ok")
+                var wait = "0"
+                if n == "recv" { wait = "1" }
+                self.w(ec + " " + v + "; bool " + ok + " = nls_chan_recv(" + o + ", &" + v + ", " + wait + ");")
+                let code = "(" + ok + " ? (" + self.ct(t) + "){.tag = 0, .u.v0.a0 = " + v + "} : (" + self.ct(t) + "){.tag = 1})"
+                return self.keep(t, code)
+            }
+            if n == "close" {
+                self.w("nls_chan_close(" + o + ");")
+                return none()
+            }
+            if n == "len" { return self.value(int_t, "nls_chan_len(" + o + ")") }
+            return self.value(bool_t, "nls_chan_is_closed(" + o + ")")
+        }
+        # Mutex: the guarded value is reached only between lock and unlock, and nothing of it leaves without a copy
+        let slot = "(*(" + ec + " *)" + o + "->val)"
+        if n == "set" {
+            let v = self.copied(el, self.expr(m.args[0]).code, line)
+            let old = self.tmp("old")
+            self.w("nls_mutex_lock(" + o + ", " + ln + "); " + ec + " " + old + " = " + slot + "; " + slot + " = " + v + "; nls_mutex_unlock(" + o + ");")
+            if self.rc(el) { self.w(self.release(el, old)) }
+            return none()
+        }
+        if n == "get" {
+            self.w("nls_mutex_lock(" + o + ", " + ln + ");")
+            let v = self.copied(el, slot, line)
+            self.w("nls_mutex_unlock(" + o + ");")
+            if self.rc(el) {
+                self.add_temp(v, el)
+                return R { code: v, own: true }
+            }
+            return plain(v)
+        }
+        let a = m.args[0]
+        let ft = tast.ty_of(a)
+        var f = self.expr(a).code
+        var counted_caps = false
+        match a {
+            XLambda(lx, _, _) => {
+                for c in lx.captures {
+                    if self.rc(c.ty) { counted_caps = true }
+                }
+            }
+            _ => {}
+        }
+        var drop_f = ""
+        if self.rc(el) && counted_caps {
+            # what it captured is copied, so nothing it puts into the guarded value is also held outside
+            let fc = self.tmp("fc")
+            let cx = self.tmp("cx")
+            self.w("nls_sendcx " + cx + " = {0}; nls_fn *" + fc + " = nls_fn_send(&" + cx + ", " + f + "); nls_cx_done(&" + cx + ");")
+            drop_f = "nls_fn_release(" + fc + ");"
+            f = fc
+        }
+        let call = "((" + self.fn_cast(ft) + f + "->code)(" + f + ", " + slot + "))"
+        self.w("nls_mutex_lock(" + o + ", " + ln + ");")
+        if n == "update" {
+            let nv = self.tmp("nv")
+            self.w(ec + " " + nv + " = " + call + ";")
+            if self.rc(el) { self.w(self.release(el, slot)) }
+            self.w(slot + " = " + nv + ";")
+            if drop_f != "" { self.w(drop_f) }
+            self.w("nls_mutex_unlock(" + o + ");")
+            return none()
+        }
+        if types.is(t, "void") {
+            self.w(call + ";")
+            if drop_f != "" { self.w(drop_f) }
+            self.w("nls_mutex_unlock(" + o + ");")
+            return none()
+        }
+        let r = self.tmp("r")
+        self.w(self.ct(t) + " " + r + " = " + call + ";")
+        let out = self.copied(t, r, line)
+        if self.rc(t) { self.w(self.release(t, r)) }
+        if drop_f != "" { self.w(drop_f) }
+        self.w("nls_mutex_unlock(" + o + ");")
+        if self.rc(t) {
+            self.add_temp(out, t)
+            return R { code: out, own: true }
+        }
+        return plain(out)
+    }
+
+    fn result(var self, t: types.Ty, code: str) -> R {
+        if types.is(t, "void") {
+            self.w(code + ";")
+            return none()
+        }
+        return self.keep(t, code)
+    }
+
+    # closures ------------------------------------------------------------------------------------------------------
+    fn fn_cast(self, t: types.Ty) -> str {
+        var ps = ""
+        for p in types.fn_params(t) { ps = ps + ", " + self.ct(p) }
+        return "(" + self.ct(types.fn_ret(t)[0]) + " (*)(nls_fn *" + ps + "))"
+    }
+
+    # A named function as a value: a static nls_fn whose code forwards to the function.
+    fn func_value(var self, name: str) -> str {
+        let c = cid(name)
+        if !self.fn_values.has(name) {
+            self.fn_values[name] = true
+            let f = self.funcs[name]
+            var ps: [str] = ["nls_fn *self"]
+            var names: [str] = []
+            for k in 0..f.param_types.len() {
+                ps.push(self.ct(f.param_types[k]) + " a" + str(k))
+                names.push("a" + str(k))
+            }
+            let call = "f_" + c + "(" + strings.join(names, ", ") + ")"
+            let rt = self.ct(f.ret_type)
+            let sig = "static " + rt + " fw_" + c + "(" + strings.join(ps, ", ") + ")"
+            self.extra_protos.push(sig + ";")
+            self.extra_protos.push("static nls_fn fo_" + c + " = {-1, (void *)fw_" + c + ", NULL};")
+            var ret = "return "
+            if rt == "void" { ret = "" }
+            self.extra_bodies.push(sig + " { " + ret + call + "; }")
+        }
+        return "(&fo_" + c + ")"
+    }
+
+    fn lambda_(var self, lx: tast.LambdaX, t: types.Ty, line: int) -> R {
+        let caps = lx.captures
+        let pts = types.fn_params(t)
+        let ret = types.fn_ret(t)[0]
+        let k = self.tmp("lam")
+        let env = "env_" + k
+        var fields = ""
+        for c in caps { fields = fields + " " + self.ct(c.ty) + " c_" + c.name + ";" }
+        let threads = self.ck.uses_threads
+        var copy_field = ""
+        if threads { copy_field = " nls_fn *(*copy)(void *, nls_fn *);" }
+        self.extra_protos.push("typedef struct " + env + " { long rc; void *code; void (*drop)(nls_fn *);" + copy_field + fields + " } " + env + ";")
+        let rt = self.ct(ret)
+        var ps: [str] = ["nls_fn *nls_self"]
+        for i in 0..lx.params.len() { ps.push(self.ct(pts[i]) + " u_" + lx.params[i]) }
+        let params = strings.join(ps, ", ")
+        self.extra_protos.push("static " + rt + " " + k + "(" + params + ");")
+        var counted: [tast.Capture] = []
+        for c in caps {
+            if self.rc(c.ty) { counted.push(c) }
+        }
+        if counted.len() > 0 {
+            var d = "static void drop_" + env + "(nls_fn *f) { " + env + " *e = (" + env + " *)f;"
+            for c in counted { d = d + " " + self.release(c.ty, "e->c_" + c.name) }
+            self.extra_protos.push(d + " }")
+        }
+        # the body, generated as a function of its own
+        let saved_fn = self.cur
+        let saved_lines = self.lines
+        let saved_ind = self.ind
+        let saved_scopes = self.scopes
+        let saved_temps = self.temps
+        let saved_loops = self.map_loops
+        self.cur = Fn { name: "<closure>", owner: "", self_mode: "", ret: ret, params: lx.params }
+        self.lines = []
+        self.ind = 1
+        self.scopes = [Scope { vars: [], is_loop: false }]
+        self.temps = []
+        self.map_loops = []
+        if self.ck.uses_tasks { self.w("NLS_STACK_CHECK(" + str(line) + ");") }
+        for c in caps {  # borrowed from the closure while it runs
+            self.w(self.ct(c.ty) + " u_" + c.name + " = ((" + env + " *)nls_self)->c_" + c.name + ";")
+        }
+        self.block(lx.body, false, [])
+        let body = self.lines
+        self.cur = saved_fn
+        self.lines = saved_lines
+        self.ind = saved_ind
+        self.scopes = saved_scopes
+        self.temps = saved_temps
+        self.map_loops = saved_loops
+        self.extra_bodies.push("static " + rt + " " + k + "(" + params + ") {\n" + strings.join(body, "\n") + "\n}")
+        if caps.len() == 0 {  # nothing captured: one static value, no allocation
+            self.extra_protos.push("static " + env + " obj_" + k + " = {-1, (void *)" + k + ", NULL};")
+            return plain("((nls_fn *)&obj_" + k + ")")
+        }
+        if threads {  # the copy made when the closure goes to another thread, with everything it captured
+            self.extra_protos.push("static nls_fn *copy_" + env + "(void *cxv, nls_fn *f);")
+            var cb = "static nls_fn *copy_" + env + "(void *cxv, nls_fn *f) { nls_sendcx *cx = (nls_sendcx *)cxv; " + env + " *e = (" + env + " *)f, *n = (" + env + " *)nls_alloc(sizeof(" + env + ")); n->rc = 1; n->code = e->code; n->drop = e->drop; n->copy = e->copy; if (f->rc > 1) nls_cx_put(cx, f, n);"
+            for c in caps { cb = cb + " n->c_" + c.name + " = " + self.send(c.ty, "cx", "e->c_" + c.name) + ";" }
+            self.extra_bodies.push(cb + " return (nls_fn *)n; }")
+        }
+        let v = self.tmp("clo")
+        self.w(env + " *" + v + " = (" + env + " *)nls_alloc(sizeof(" + env + "));")
+        var drop = "NULL"
+        if counted.len() > 0 { drop = "drop_" + env }
+        self.w(v + "->rc = 1; " + v + "->code = (void *)" + k + "; " + v + "->drop = " + drop + ";")
+        if threads { self.w(v + "->copy = copy_" + env + ";") }
+        for c in caps {
+            var src = "u_" + c.name
+            if c.name == "self" && self.cur.self_mode == "var" { src = "(*u_self)" }
+            var val = src
+            if self.rc(c.ty) { val = self.retain(c.ty, src) }
+            self.w(v + "->c_" + c.name + " = " + val + ";")
+        }
+        return self.owned(t, "(nls_fn *)" + v)
+    }
+
+    # code as a name that can be read more than once (a borrowed copy; nothing is retained).
+    fn hold(var self, t: types.Ty, code: str) -> str {
+        if is_simple(code) { return code }
+        let v = self.tmp("h")
+        self.w(self.ct(t) + " " + v + " = " + code + ";")
+        return v
+    }
+
+    fn payload(var self, t: types.Ty, code: str) -> R {
+        if self.rc(t) { return self.owned(t, self.retain(t, code)) }
+        return self.value(t, code)
+    }
+
+    # v? : the Some/Ok payload, or return None/Err(e) from the function, releasing everything held.
+    fn try_(var self, a: tast.X, et: types.Ty, rt: types.Ty) -> R {
+        let t = tast.ty_of(a)
+        let res = self.expr(a)
+        # A fresh Option or Result is taken apart instead of copied: the payload or the error moves out of it.
+        let stolen = res.own && self.rc(t)
+        var sv = ""
+        if stolen { sv = self.move(t, res) } else { sv = self.hold(t, res.code) }
+        let targs = self.inst[types.name_of(t)].args
+        self.w("if (" + sv + ".tag == 1) {")
+        self.ind += 1
+        let rv = self.tmp("ret")
+        let rc_t = self.ct(rt)
+        if targs.len() == 1 {  # Option: None
+            self.w(rc_t + " " + rv + " = (" + rc_t + "){.tag = 1};")
+        } else {  # Result: the same Err, retained for the caller
+            let ety = targs[1]
+            let err = sv + ".u.v1.a0"
+            var ev = err
+            if self.rc(ety) && !stolen { ev = self.retain(ety, err) }
+            self.w(rc_t + " " + rv + " = (" + rc_t + "){.tag = 1, .u.v1.a0 = " + ev + "};")
+        }
+        var fi = self.temps.len() - 1
+        while fi >= 0 {
+            let frame = self.temps[fi]
+            var j = frame.len() - 1
+            while j >= 0 {
+                self.w(self.release(frame[j].ty, frame[j].name))
+                j -= 1
+            }
+            fi -= 1
+        }
+        var si = self.scopes.len() - 1
+        while si >= 0 {
+            self.release_scope(self.scopes[si])
+            si -= 1
+        }
+        self.w("return " + rv + ";")
+        self.ind -= 1
+        self.w("}")
+        if stolen { return self.keep(et, sv + ".u.v0.a0") }
+        return self.payload(et, sv + ".u.v0.a0")
+    }
+
+    fn option_method(var self, m: tast.MethodX, t: types.Ty, line: int) -> R {
+        let ot = tast.ty_of(m.obj[0])
+        let o = self.hold(ot, self.expr(m.obj[0]).code)
+        let targs = self.inst[types.name_of(ot)].args
+        let n = m.name
+        if n == "is_some" || n == "is_ok" { return plain("(" + o + ".tag == 0)") }
+        if n == "is_none" || n == "is_err" { return plain("(" + o + ".tag == 1)") }
+        if n == "unwrap_or" {
+            let d = self.expr(m.args[0]).code
+            let vt = targs[0]
+            let slot = o + ".u.v0.a0"
+            if self.rc(vt) {
+                return self.owned(vt, o + ".tag == 0 ? " + self.retain(vt, slot) + " : " + self.retain(vt, d))
+            }
+            return self.value(vt, o + ".tag == 0 ? " + slot + " : " + d)
+        }
+        var want = 0
+        if n == "unwrap_err" { want = 1 }
+        var msg = ""
+        if n == "expect" { msg = self.expr(m.args[0]).code }
+        self.w("if (" + o + ".tag != " + str(want) + ") {")
+        self.ind += 1
+        if targs.len() == 1 {  # Option
+            var text = "\"unwrap on None\""
+            if msg != "" { text = msg + "->data" }
+            self.w("nls_panic(" + str(line) + ", " + text + ");")
+        } else {
+            let other = o + ".u.v" + str(1 - want) + ".a0"
+            let shown = self.repr(targs[1 - want], other)
+            var label = "Err"
+            if want == 1 { label = "Ok" }
+            self.w("nls_sb b = {0};")
+            if msg != "" {
+                self.w("nls_sb_take(&b, nls_str_retain(" + msg + ")); nls_sb_cstr(&b, \": \");")
+            } else {
+                self.w("nls_sb_cstr(&b, \"" + n + " on " + label + "(\");")
+            }
+            self.w("nls_sb_take(&b, " + shown + ");")
+            if msg == "" { self.w("nls_sb_cstr(&b, \")\");") }
+            self.w("nls_str *m = nls_sb_done(&b); nls_panic(" + str(line) + ", m->data);")
+        }
+        self.ind -= 1
+        self.w("}")
+        return self.payload(t, o + ".u.v" + str(want) + ".a0")
+    }
+
+    fn method(var self, m: tast.MethodX, t: types.Ty, line: int) -> R {
+        if m.tensor_op.len() > 0 { return self.tensor_method(m, t, line) }
+        if m.tensor_static != "" { return self.tensor_static(m, line) }
+        if m.builtin != "" { return self.option_method(m, t, line) }
+        if m.func.len() > 0 { return self.user_method(m, t) }
+        if m.bytes_static { return self.bytes_method(m, t, line, "", false) }
+        let o = self.expr(m.obj[0]).code
+        let ot = tast.ty_of(m.obj[0])
+        let n = m.name
+        if types.is(ot, "bytes") && n != "eq" && n != "cmp" { return self.bytes_method(m, t, line, o, true) }
+        if types.is_handle(ot) { return self.handle_method(m, o, ot, t, line) }
+        if types.is_map(ot) {
+            let kt = types.first(ot)
+            let vt = types.second(ot)
+            if n == "has" || n == "remove" || n == "get" {
+                let k = self.expr(m.args[0]).code
+                let key = self.key(kt, k)
+                if n == "has" { return plain("(nls_map_find(" + o + ", " + key + ") >= 0)") }
+                if n == "remove" { return self.value(types.prim("bool"), "nls_map_remove(" + o + ", " + key + ")") }
+                let d = self.expr(m.args[1]).code
+                let ix = self.tmp("ix")
+                self.w("long " + ix + " = nls_map_find(" + o + ", " + key + ");")
+                let slot = "(*(" + self.ct(vt) + " *)(" + o + "->vals + " + ix + " * " + o + "->vsz))"
+                if self.rc(vt) {
+                    return self.owned(vt, ix + " >= 0 ? " + self.retain(vt, slot) + " : " + self.retain(vt, d))
+                }
+                return self.value(vt, ix + " >= 0 ? " + slot + " : " + d)
+            }
+            if n == "keys" {
+                var kk = "0"
+                if types.is(kt, "str") { kk = "1" }
+                if types.is(kt, "bool") { kk = "2" }
+                return self.owned(t, "nls_map_keys(" + o + ", " + kk + ")")
+            }
+            if n == "values" {
+                var dup = "NULL"
+                if self.rc(vt) { dup = "nls_dupv_" + tag(vt) }
+                return self.owned(t, "nls_map_values(" + o + ", " + dup + ")")
+            }
+            if n == "len" { return plain("((int64_t)" + o + "->len)") }
+            if n == "clear" {
+                self.w("nls_map_clear(" + o + ");")
+                return none()
+            }
+        }
+        if types.is_list(ot) {
+            let el = types.first(ot)
+            if n == "push" {
+                let item = self.move(el, self.expr(m.args[0]))
+                let tv = self.tmp("e")
+                self.w("{ " + self.ct(el) + " " + tv + " = " + item + "; nls_list_push_t(" + o + ", &" + tv + ", sizeof(" + self.ct(el) + ")); }")
+                return none()
+            }
+            if n == "pop" {
+                let v = self.tmp("t")
+                self.w(self.ct(el) + " " + v + "; nls_list_pop(" + o + ", &" + v + ", " + str(line) + ");")
+                if self.rc(el) {
+                    self.add_temp(v, el)
+                    return R { code: v, own: true }
+                }
+                return plain(v)
+            }
+            if n == "len" { return plain("((int64_t)" + o + "->len)") }
+            if n == "clear" {
+                self.w("nls_list_clear(" + o + ");")
+                return none()
+            }
+        }
+        var args: [str] = []
+        for a in m.args { args.push(self.expr(a).code) }
+        let on = types.prim_name(ot)
+        if (n == "eq" || n == "cmp") && types.is_primitive(ot) {  # the built-in Eq and Ord methods
+            if on == "str" || on == "bytes" {
+                if n == "eq" { return plain("nls_" + on + "_eq(" + o + ", " + args[0] + ")") }
+                return plain("nls_" + on + "_cmp(" + o + ", " + args[0] + ")")
+            }
+            if n == "eq" { return plain("(" + o + " == " + args[0] + ")") }
+            var c = "f"
+            if on == "int" { c = "i" }
+            return plain("nls_cmp_" + c + "(" + o + ", " + args[0] + ")")
+        }
+        let ln = str(line)
+        let st = types.prim("str")
+        if n == "len" { return plain("((int64_t)" + o + "->len)") }
+        if n == "contains" { return plain("nls_str_contains(" + o + ", " + args[0] + ")") }
+        if n == "starts_with" { return plain("nls_str_starts(" + o + ", " + args[0] + ")") }
+        if n == "ends_with" { return plain("nls_str_ends(" + o + ", " + args[0] + ")") }
+        if n == "split" { return self.owned(t, "nls_str_split(" + o + ", " + args[0] + ", " + ln + ")") }
+        if n == "trim" { return self.owned(st, "nls_str_trim(" + o + ")") }
+        if n == "upper" { return self.owned(st, "nls_str_case(" + o + ", 1)") }
+        if n == "lower" { return self.owned(st, "nls_str_case(" + o + ", 0)") }
+        if n == "replace" { return self.owned(st, "nls_str_replace(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "find" {
+            let ix = self.tmp("ix")
+            self.w("long " + ix + " = nls_find(" + o + ", " + args[0] + ", 0);")
+            return self.value(t, "(" + self.ct(t) + "){.tag = " + ix + " >= 0 ? 0 : 1, .u.v0.a0 = " + ix + "}")
+        }
+        if n == "slice" { return self.owned(st, "nls_str_slice(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "chars" { return self.owned(t, "nls_str_chars(" + o + ")") }
+        if n == "bytes" { return self.owned(t, "nls_str_bytes(" + o + ")") }
+        panic("no C for the method " + n)
+        return none()
+    }
+
+    # The built-in methods of bytes, and bytes.zeros, bytes.with_capacity and bytes.from_hex (has_o false).
+    fn bytes_method(var self, m: tast.MethodX, t: types.Ty, line: int, o: str, has_o: bool) -> R {
+        var args: [str] = []
+        for a in m.args { args.push(self.expr(a).code) }
+        let n = m.name
+        let ln = str(line)
+        let bt = types.prim("bytes")
+        if !has_o {
+            if n == "from_hex" {
+                let p = self.tmp("hx")
+                self.w("nls_bytes *" + p + " = nls_bytes_from_hex(" + args[0] + ");")
+                return self.owned(t, "(" + self.ct(t) + "){.tag = " + p + " ? 0 : 1, .u.v0.a0 = " + p + "}")
+            }
+            return self.owned(bt, "nls_bytes_" + n + "(" + args[0] + ", " + ln + ")")
+        }
+        if n == "len" { return plain("((int64_t)" + o + "->len)") }
+        if n == "push" || n == "fill" || n == "resize" || n == "remove_front" {
+            self.w("nls_bytes_" + n + "(" + o + ", " + args[0] + ", " + ln + ");")
+            return none()
+        }
+        if n == "pop" { return self.value(types.prim("int"), "nls_bytes_pop(" + o + ", " + ln + ")") }
+        if n == "clear" {
+            self.w(o + "->len = 0;")
+            return none()
+        }
+        if n == "extend" || n == "extend_str" {
+            self.w("nls_bytes_" + n + "(" + o + ", " + args[0] + ");")
+            return none()
+        }
+        if n == "copy_from" {
+            self.w("nls_bytes_copy_from(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ");")
+            return none()
+        }
+        if n == "slice" { return self.owned(bt, "nls_bytes_slice(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
+        if n == "copy" { return self.owned(bt, "nls_bytes_make(" + o + "->data, " + o + "->len)") }
+        if n == "find" || n == "find_byte" {
+            let ix = self.tmp("ix")
+            self.w("long " + ix + " = nls_bytes_" + n + "(" + o + ", " + args[0] + ");")
+            return self.value(t, "(" + self.ct(t) + "){.tag = " + ix + " >= 0 ? 0 : 1, .u.v0.a0 = " + ix + "}")
+        }
+        if n == "starts_with" { return self.value(types.prim("bool"), "nls_bytes_starts(" + o + ", " + args[0] + ")") }
+        if n == "ends_with" { return self.value(types.prim("bool"), "nls_bytes_ends(" + o + ", " + args[0] + ")") }
+        if n == "ct_eq" { return self.value(types.prim("bool"), "nls_bytes_ct_eq(" + o + ", " + args[0] + ")") }
+        if n == "hex" { return self.owned(types.prim("str"), "nls_bytes_hex(" + o + ")") }
+        if n == "to_list" { return self.owned(t, "nls_bytes_to_list(" + o + ")") }
+        if n == "to_str" {
+            let p = self.tmp("us")
+            self.w("nls_str *" + p + " = nls_bytes_to_str(" + o + ");")
+            return self.owned(t, "(" + self.ct(t) + "){.tag = " + p + " ? 0 : 1, .u.v0.a0 = " + p + "}")
+        }
+        var big = "0"
+        if n.ends_with("be") { big = "1" }
+        if n == "uint_be" || n == "uint_le" {
+            return self.value(types.prim("int"), "nls_bytes_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + big + ", " + ln + ")")
+        }
+        if n == "put_uint_be" || n == "put_uint_le" {
+            self.w("nls_bytes_put_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + args[2] + ", " + big + ", " + ln + ");")
+            return none()
+        }
+        if n == "push_uint_be" || n == "push_uint_le" {
+            self.w("nls_bytes_push_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + big + ", " + ln + ");")
+            return none()
+        }
+        panic("no C for the bytes method " + n)
+        return none()
+    }
+
+    # statements ----------------------------------------------------------------------------------------------------
+    fn declare(var self, name: str, t: types.Ty) {
+        self.scopes[self.scopes.len() - 1].vars.push(Var { name: "u_" + name, ty: t })
+    }
+
+    fn release_scope(var self, sc: Scope) {
+        var k = sc.vars.len() - 1
+        while k >= 0 {
+            let v = sc.vars[k]
+            if types.is(v.ty, "mapiter") {
+                self.w("nls_map_iter_done(&" + v.name + ");")
+            } else if self.rc(v.ty) {
+                self.w(self.release(v.ty, v.name))
+            }
+            k -= 1
+        }
+    }
+
+    fn pop_scope(var self) -> Scope { return self.scopes.pop() }
+
+    # for k in m: walks the map's entries in place (nls_map_iter). Inside the loop, m[k] with this loop's own map
+    # variable and key reads the current entry directly, unless the body could make either name mean something else.
+    fn for_map(var self, var_name: str, seq: tast.X, body: [tast.S]) {
+        let st = tast.ty_of(seq)
+        let el = types.first(st)
+        let it = self.tmp("it")
+        self.w("nls_map *" + it + " = " + self.move(st, self.expr(seq)) + ";")  # the loop keeps the map alive
+        let itr = self.tmp("itr")
+        self.w("nls_map_iter " + itr + "; nls_map_iter_begin(&" + itr + ", " + it + ");")
+        self.scopes.push(Scope { vars: [Var { name: it, ty: st }, Var { name: itr, ty: mapiter() }], is_loop: false })
+        let kk = self.tmp("key")
+        self.w("for (nls_key " + kk + "; nls_map_iter_next(&" + itr + ", &" + kk + ");) {")
+        self.ind += 1
+        var item = kk + ".i"
+        if types.is(el, "str") { item = kk + ".s" }
+        if types.is(el, "bool") { item = "(" + kk + ".i != 0)" }
+        var init = item
+        if self.rc(el) { init = self.retain(el, item) }
+        self.w(self.ct(el) + " u_" + var_name + " = " + init + ";")
+        var fast = false
+        match seq {
+            XName(id, _, _) => {
+                var bound: {str: bool} = {}
+                bound_names(body, bound)
+                fast = !bound.has(id) && !bound.has(var_name)
+                if fast { self.map_loops.push(MapLoop { m: id, k: var_name, it: it, itr: itr }) }
+            }
+            _ => {}
+        }
+        self.block(body, true, [Var { name: "u_" + var_name, ty: el }])
+        if fast { let _ml = self.map_loops.pop() }
+        self.ind -= 1
+        self.w("}")
+        self.release_scope(self.pop_scope())
+    }
+
+    # [map, iterator] C names when obj[idx] is m[k] for the innermost loop running over m with key k, else [].
+    fn map_loop_of(self, obj: tast.X, idx: tast.X) -> [str] {
+        var m = ""
+        var k = ""
+        match obj {
+            XName(id, _, _) => { m = id }
+            _ => return []
+        }
+        match idx {
+            XName(id, _, _) => { k = id }
+            _ => return []
+        }
+        var i = self.map_loops.len() - 1
+        while i >= 0 {
+            let ml = self.map_loops[i]
+            if m == ml.m && k == ml.k { return [ml.it, ml.itr] }
+            if m == ml.m || k == ml.m || k == ml.k { return [] }
+            i -= 1
+        }
+        return []
+    }
+
+    fn block(var self, body: [tast.S], is_loop: bool, pre: [Var]) {
+        var vars: [Var] = []
+        for v in pre { vars.push(v) }
+        self.scopes.push(Scope { vars: vars, is_loop: is_loop })
+        for s in body { self.stmt(s) }
+        self.release_scope(self.pop_scope())
+    }
+
+    fn indented(var self, body: [tast.S], is_loop: bool, pre: [Var]) {
+        self.ind += 1
+        self.block(body, is_loop, pre)
+        self.ind -= 1
+    }
+
+    fn stmt(var self, s: tast.S) {
+        self.begin()
+        match s {
+            SLet(name, _, t, v, _) => {
+                let x = self.move(t, self.expr(v))
+                self.w(self.ct(t) + " u_" + name + " = " + x + ";")
+                self.declare(name, t)
+            }
+            SAssign(target, op, v, line) => self.assign(target, op, v, line)
+            SExpr(x, _) => { let _r = self.expr(x) }
+            SIf(c, then, other, _) => {
+                let cx = self.expr(c).code
+                let cv = self.tmp("c")
+                self.w("bool " + cv + " = " + cx + ";")
+                self.end()
+                self.begin()
+                self.w("if (" + cv + ") {")
+                self.indented(then, false, [])
+                if other.len() > 0 {
+                    self.w("} else {")
+                    self.indented(other, false, [])
+                }
+                self.w("}")
+            }
+            SWhile(c, body, _) => {
+                self.w("for (;;) {")
+                self.ind += 1
+                self.begin()
+                let cx = self.expr(c).code
+                let cv = self.tmp("c")
+                self.w("bool " + cv + " = " + cx + ";")
+                self.end()
+                self.w("if (!" + cv + ") break;")
+                self.block(body, true, [])
+                self.ind -= 1
+                self.w("}")
+            }
+            SForRange(v, lo, hi, body, _) => {
+                let lx = self.expr(lo).code
+                let hx = self.expr(hi).code
+                let hv = self.tmp("hi")
+                self.w("int64_t " + hv + " = " + hx + ";")
+                self.w("for (int64_t u_" + v + " = " + lx + "; u_" + v + " < " + hv + "; u_" + v + "++) {")
+                self.indented(body, true, [Var { name: "u_" + v, ty: types.prim("int") }])
+                self.w("}")
+            }
+            SMatch(x, arms, _) => self.match_(x, arms)
+            SForEach(v, seq, body, _) => self.for_each(v, seq, body)
+            SReturn(vx, _) => {
+                let rt = self.cur.ret
+                var rv = ""
+                if vx.len() > 0 {
+                    let x = self.move(rt, self.expr(vx[0]))
+                    rv = self.tmp("ret")
+                    self.w(self.ct(rt) + " " + rv + " = " + x + ";")
+                }
+                self.end()
+                self.begin()
+                var si = self.scopes.len() - 1
+                while si >= 0 {
+                    self.release_scope(self.scopes[si])
+                    si -= 1
+                }
+                if self.cur.name == "main" && self.cur.owner == "" {
+                    if vx.len() > 0 { self.w("return (int)" + rv + ";") } else { self.w("return 0;") }
+                } else {
+                    if vx.len() > 0 { self.w("return " + rv + ";") } else { self.w("return;") }
+                }
+            }
+            SBreak(_) => self.leave_loop("break;")
+            SContinue(_) => self.leave_loop("continue;")
+        }
+        self.end()
+    }
+
+    fn leave_loop(var self, word: str) {
+        self.end()
+        self.begin()
+        var si = self.scopes.len() - 1
+        while si >= 0 {
+            let sc = self.scopes[si]
+            self.release_scope(sc)
+            if sc.is_loop { si = -1 } else { si -= 1 }
+        }
+        self.w(word)
+    }
+
+    fn for_each(var self, v: str, seq: tast.X, body: [tast.S]) {
+        let st = tast.ty_of(seq)
+        if types.is(st, "bytes") {
+            let sx = self.move(st, self.expr(seq))
+            let it = self.tmp("it")
+            self.w("nls_bytes *" + it + " = " + sx + ";")  # the loop keeps the bytes alive
+            self.scopes.push(Scope { vars: [Var { name: it, ty: st }], is_loop: false })
+            let k = self.tmp("k")
+            self.w("for (long " + k + " = 0; " + k + " < " + it + "->len; " + k + "++) {")
+            self.ind += 1
+            self.w("int64_t u_" + v + " = " + it + "->data[" + k + "];")
+            self.block(body, true, [Var { name: "u_" + v, ty: types.prim("int") }])
+            self.ind -= 1
+            self.w("}")
+            self.release_scope(self.pop_scope())
+            return
+        }
+        if types.is_map(st) {
+            self.for_map(v, seq, body)
+            return
+        }
+        let el = types.first(st)
+        if types.handle_kind(st) == "chan" {
+            let sx = self.move(st, self.expr(seq))
+            let it = self.tmp("it")
+            self.w("nls_chan *" + it + " = " + sx + ";")  # the loop keeps the channel alive
+            self.scopes.push(Scope { vars: [Var { name: it, ty: st }], is_loop: false })
+            self.w("for (;;) {")
+            self.ind += 1
+            self.w(self.ct(el) + " u_" + v + "; if (!nls_chan_recv(" + it + ", &u_" + v + ", 1)) break;")
+            self.block(body, true, [Var { name: "u_" + v, ty: el }])
+            self.ind -= 1
+            self.w("}")
+            self.release_scope(self.pop_scope())
+            return
+        }
+        let sx = self.move(st, self.expr(seq))
+        let it = self.tmp("it")
+        self.w("nls_list *" + it + " = " + sx + ";")  # the loop keeps the list alive
+        self.scopes.push(Scope { vars: [Var { name: it, ty: st }], is_loop: false })
+        let k = self.tmp("k")
+        self.w("for (long " + k + " = 0; " + k + " < " + it + "->len; " + k + "++) {")
+        self.ind += 1
+        let ec = self.ct(el)
+        let item = "(*(" + ec + " *)(" + it + "->data + " + k + " * (long)sizeof(" + ec + ")))"
+        var init = item
+        if self.rc(el) { init = self.retain(el, item) }
+        self.w(ec + " u_" + v + " = " + init + ";")
+        self.block(body, true, [Var { name: "u_" + v, ty: el }])
+        self.ind -= 1
+        self.w("}")
+        self.release_scope(self.pop_scope())
+    }
+
+    fn match_(var self, subject: tast.X, arms: [tast.TArm]) {
+        let st = tast.ty_of(subject)
+        let sv = self.tmp("m")
+        # The match owns its subject, so a return, break or continue inside an arm releases it with the arm's
+        # scopes, and the temporaries that built it are released before any arm runs.
+        self.w(self.ct(st) + " " + sv + " = " + self.move(st, self.expr(subject)) + ";")
+        self.end()
+        self.begin()
+        self.scopes.push(Scope { vars: [Var { name: sv, ty: st }], is_loop: false })
+        var first = true
+        for arm in arms {
+            var cond = ""
+            var k = 0
+            var binds: [str] = []
+            var is_variant = false
+            match arm.pat {
+                TPWild(_) => {}
+                TPVariant(name, bs, _) => {
+                    k = variant_index(self.enums[types.name_of(st)], name)
+                    cond = sv + ".tag == " + str(k)
+                    binds = bs
+                    is_variant = true
+                }
+                TPLit(lx, _) => {
+                    let lit = self.expr(lx).code
+                    if types.is(st, "str") { cond = "nls_str_eq(" + sv + ", " + lit + ")" } else { cond = sv + " == " + lit }
+                }
+            }
+            if cond == "" {
+                if first { self.w("{") } else { self.w("} else {") }
+            } else {
+                if first { self.w("if (" + cond + ") {") } else { self.w("} else if (" + cond + ") {") }
+            }
+            first = false
+            self.ind += 1
+            var pre: [Var] = []
+            if is_variant {
+                let payload = self.enums[types.name_of(st)].payloads[k]
+                var j = 0
+                while j < binds.len() && j < payload.len() {
+                    let b = binds[j]
+                    let bt = payload[j]
+                    if b != "_" {
+                        let src = sv + ".u.v" + str(k) + ".a" + str(j)
+                        var init = src
+                        if self.rc(bt) { init = self.retain(bt, src) }
+                        self.w(self.ct(bt) + " u_" + b + " = " + init + ";")
+                        pre.push(Var { name: "u_" + b, ty: bt })
+                    }
+                    j += 1
+                }
+            }
+            self.block(arm.body, false, pre)
+            self.ind -= 1
+        }
+        self.w("}")
+        self.release_scope(self.pop_scope())
+    }
+
+    fn place(var self, t: tast.X) -> str {
+        match t {
+            XName(id, _, _) => {
+                if id == "self" && self.cur.self_mode == "var" { return "(*u_self)" }
+                return "u_" + id
+            }
+            XField(o, name, _, _) => return self.place(o[0]) + ".f_" + name
+            XIndex(oi, ty, line) => {
+                let ot = tast.ty_of(oi[0])
+                let ox = self.expr(oi[0]).code
+                let ix = self.expr(oi[1]).code
+                if types.is_map(ot) {
+                    return "(*(" + self.ct(ty) + " *)nls_map_at(" + ox + ", " + self.key(types.first(ot), ix) + ", " + str(line) + "))"
+                }
+                return "(*(" + self.ct(ty) + " *)nls_list_at_t(" + ox + ", " + ix + ", " + str(line) + ", sizeof(" + self.ct(ty) + ")))"
+            }
+            _ => {
+                panic("not a place")
+                return ""
+            }
+        }
+    }
+
+    fn assign(var self, target: tast.X, op: str, value: tast.X, line: int) {
+        let tt = tast.ty_of(target)
+        let ln = str(line)
+        match target {
+            XIndex(oi, _, _) => {
+                let ot = tast.ty_of(oi[0])
+                if types.is(ot, "bytes") {  # b[i] = v and b[i] += v
+                    let v = self.expr(value).code
+                    var held = self.tmp("v")
+                    self.w("int64_t " + held + " = " + v + ";")
+                    let ox = self.expr(oi[0]).code
+                    let ix = self.expr(oi[1]).code
+                    if op != "=" {
+                        held = int_op(op.slice(0, op.len() - 1), "nls_bytes_at(" + ox + ", " + ix + ", " + ln + ")", held, line, value)
+                    }
+                    self.w("nls_bytes_set(" + ox + ", " + ix + ", " + held + ", " + ln + ");")
+                    return
+                }
+                if types.is_map(ot) && op == "=" {  # insert or replace
+                    let mx = self.expr(oi[0]).code
+                    let kx = self.expr(oi[1]).code
+                    let nv = self.move(tt, self.expr(value))
+                    let tv = self.tmp("e")
+                    self.w("{ " + self.ct(tt) + " " + tv + " = " + nv + "; nls_map_set(" + mx + ", " + self.key(types.first(ot), kx) + ", &" + tv + "); }")
+                    return
+                }
+            }
+            _ => {}
+        }
+        if types.is(tt, "str") {
+            let parts = append_parts(target, op, value)
+            if parts.len() > 0 {  # s += a + b and s = s + a + b: append each piece to s, in place when s is not shared
+                var held: [str] = []
+                for part in parts {
+                    var b = self.expr(part).code
+                    if !is_simple(b) {
+                        let v = self.tmp("v")
+                        self.w("nls_str *" + v + " = " + b + ";")
+                        b = v
+                    }
+                    held.push(b)
+                }
+                let p = self.tmp("p")
+                self.w("nls_str **" + p + " = &" + self.place(target) + ";")
+                for b in held { self.w("nls_str_append(" + p + ", " + b + ");") }
+                return
+            }
+        }
+        # The right side runs first: it may grow the list or map the target lives in, so the pointer to the target
+        # is taken only once nothing else can run.
+        var nv = ""
+        var b = ""
+        var o = ""
+        if op != "=" { o = op.slice(0, op.len() - 1) }
+        let fz = self.fuse_update(o, tt)
+        var fv = 0
+        var fcodes: [str] = []
+        if fz {  # value's operands now; the kernel reads the target after them
+            self.fuse_start()
+            fv = self.fuse_collect(value, types.tensor_d(tt))
+            fcodes = self.fuse_operands()
+        } else if op == "=" {
+            nv = self.move(tt, self.expr(value))
+            if self.rc(tt) || !is_simple(nv) {
+                let held = self.tmp("v")
+                self.w(self.ct(tt) + " " + held + " = " + nv + ";")
+                nv = held
+            }
+        } else {
+            b = self.expr(value).code
+            if !is_simple(b) {
+                let held = self.tmp("v")
+                self.w(self.ct(tast.ty_of(value)) + " " + held + " = " + b + ";")
+                b = held
+            }
+        }
+        let p = self.tmp("p")
+        self.w(self.ct(tt) + " *" + p + " = &" + self.place(target) + ";")
+        if op != "=" {
+            if types.is(tt, "str") {
+                nv = self.move(tt, self.owned(tt, "nls_str_concat(*" + p + ", " + b + ")"))
+            } else if types.is(tt, "int") {
+                nv = int_op(o, "*" + p, b, line, value)
+            } else if fz {
+                nv = self.move(tt, self.fused_update(o, fv, fcodes, "*" + p, tt, line))
+            } else if types.is_tensor(tt) {
+                nv = self.move(tt, self.tensor_binop(o, "*" + p, tt, b, tast.ty_of(value), tt, line))
+            } else if o == "%" {
+                nv = "fmod(*" + p + ", " + b + ")"
+            } else {
+                nv = "(*" + p + " " + o + " " + b + ")"
+            }
+        }
+        if self.rc(tt) {
+            let nvv = self.tmp("nv")
+            self.w(self.ct(tt) + " " + nvv + " = " + nv + ";")
+            self.w(self.release(tt, "*" + p))
+            self.w("*" + p + " = " + nvv + ";")
+        } else {
+            self.w("*" + p + " = " + nv + ";")
+        }
+    }
+
+    # functions -----------------------------------------------------------------------------------------------------
+    fn func(var self, f: tast.TFunc) -> [str] {
+        var ret = f.ret_type
+        var names: [str] = []
+        for pn in f.params { names.push(pn) }
+        if f.self_mode == "let" { names.push("self") }
+        self.cur = Fn { name: f.name, owner: f.owner, self_mode: f.self_mode, ret: ret, params: names }
+        self.lines = []
+        self.ind = 1
+        self.map_loops = []
+        self.scopes = [Scope { vars: [], is_loop: false }]  # parameters are borrowed: never released here
+        if self.ck.uses_tasks { self.w("NLS_STACK_CHECK(" + str(f.line) + ");") }  # room on a task's stack (see nls_task.h)
+        self.block(f.body, false, [])
+        let _top = self.pop_scope()
+        if f.name == "main" && f.owner == "" { self.w("return 0;") }
+        return self.lines
+    }
+
+    fn signature(var self, f: tast.TFunc) -> str {
+        var params: [str] = []
+        if f.self_mode == "let" { params.push(self.ct(f.self_type[0]) + " u_self") }
+        if f.self_mode == "var" { params.push(self.ct(f.self_type[0]) + " *u_self") }
+        var k = 0
+        while k < f.params.len() && k < f.param_types.len() {
+            params.push(self.ct(f.param_types[k]) + " u_" + f.params[k])
+            k += 1
+        }
+        var rt = "int"
+        if !(f.name == "main" && f.owner == "") { rt = self.ct(f.ret_type) }
+        var name = "f_" + cid(f.name)
+        if f.owner != "" { name = "m_" + cid(f.owner) + "_" + cid(f.name) }
+        var ps = strings.join(params, ", ")
+        if ps == "" { ps = "void" }
+        return "static " + rt + " " + name + "(" + ps + ")"
+    }
+
+    # whole program -------------------------------------------------------------------------------------------------
+    fn children(self, name: str) -> [types.Ty] {
+        if self.structs.has(name) { return self.structs[name].types }
+        var out: [types.Ty] = []
+        for ts in self.enums[name].payloads {
+            for t in ts { out.push(t) }
+        }
+        return out
+    }
+
+    fn visit(self, name: str, seen: {str: bool}, order: [str]) {
+        if seen.has(name) { return }
+        seen[name] = true
+        for ft in self.children(name) {
+            if types.is_struct(ft) || types.is_enum(ft) { self.visit(types.name_of(ft), seen, order) }
+        }
+        order.push(name)
+    }
+
+    fn sorted_tys(self, ts: [types.Ty]) -> [types.Ty] {
+        var by: {str: types.Ty} = {}
+        var names: [str] = []
+        for t in ts {
+            let g = tag(t)
+            if !by.has(g) {
+                by[g] = t
+                names.push(g)
+            }
+        }
+        var out: [types.Ty] = []
+        for g in sort_strs(names) { out.push(by[g]) }
+        return out
+    }
+
+    fn read_runtime(self, name: str) -> str {
+        match fs.read(path.join(self.runtime, name)) {
+            Ok(text) => return text
+            Err(e) => {
+                panic("cannot read the runtime file " + name + ": " + e)
+                return ""
+            }
+        }
+    }
+
+    # The stack switching of nls_task.h, between its #ifndef NLS_CTX_H and the #endif that closes it, which the threads
+    # of a kernel calling barrier() use on the CPU (nls_kcpu.h). It stays in nls_task.h so that a compiler that does
+    # not know this part (the seed, decision 0034) still builds programs with tasks.
+    fn ctx_part(self) -> str {
+        let text = self.read_runtime("nls_task.h")
+        let end = "#endif /* NLS_CTX_H */"
+        match text.find("#ifndef NLS_CTX_H") {
+            Some(a) => {
+                match text.find(end) {
+                    Some(b) => { if b > a { return "#ifndef _WIN32\n#include <sys/mman.h>\n" + text.slice(a, b + end.len()) + "\n#endif" } }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        panic("nls_task.h has no part between #ifndef NLS_CTX_H and #endif /* NLS_CTX_H */")
+        return ""
+    }
+
+    # The GPU part of a program (docs/decisions/0012-gpu.md): its kernels' PTX and check sites, the runtime in
+    # nls_gpu.h, and one launch function per kernel, which a kernel's .launch(...) calls.
+    fn gpu_part(self, out: [str]) {
+        var ks: [kir.KFunc] = []
+        for k in self.ck.kernels { ks.push(k) }
+        for k in self.fused { ks.push(k) }
+        # one PTX module for each target the kernels need (decision 0031), each loaded when one of its kernels is
+        # first launched; the check sites are numbered across them
+        let lvs = ptx.levels(ks)
+        var sites: [str] = []
+        var nsites = 0
+        var mods: [str] = []
+        var needs: [str] = []
+        for lv in lvs {
+            let m = ptx.module_at(ks, self.ck.devices, lv, nsites)
+            nsites += m.sites.len()
+            for s in m.sites { sites.push("{" + str(s.line) + ", " + c_bytes(utf8(s.msg)) + "}") }
+            out.push("static const char nls_ptx" + str(mods.len()) + "[] = " + c_bytes(utf8(m.text)) + ";")
+            mods.push("nls_ptx" + str(mods.len()))
+            needs.push(str(lv))
+        }
+        if sites.len() == 0 { sites.push("{0, 0}") }
+        var names: [str] = []
+        var kmods: [str] = []
+        for k in ks {
+            names.push(c_bytes(utf8(k.name)))
+            let w = kir.warp_level(k.body)
+            var mi = 0
+            for j in 0..lvs.len() { if lvs[j] == w { mi = j } }
+            kmods.push(str(mi))
+        }
+        if names.len() == 0 {
+            names.push("0")
+            kmods.push("0")
+        }
+        out.push("typedef struct { long line; const char *msg; } nls_ksite;")
+        out.push("#define NLS_GPU_NMODS " + str(mods.len()))
+        out.push("static const char *const nls_ptxs[] = {" + strings.join(mods, ", ") + "};")
+        out.push("static const int nls_kneed[] = {" + strings.join(needs, ", ") + "};")
+        out.push("#define NLS_GPU_NSITES " + str(nsites))
+        out.push("static const nls_ksite nls_ksites[] = {" + strings.join(sites, ", ") + "};")
+        out.push("#define NLS_GPU_NKERNELS " + str(ks.len()))
+        out.push("static const char *const nls_knames[] = {" + strings.join(names, ", ") + "};")
+        out.push("static const int nls_kmod[] = {" + strings.join(kmods, ", ") + "};")
+        out.push(self.read_runtime("nls_gpu.h"))
+        out.push(self.ctx_part())
+        out.push(self.read_runtime("nls_kcpu.h"))
+        out.push(self.read_runtime("nls_fuse.h"))
+        out.push(kcpu.program(ks, self.ck.devices))
+        for f in self.fused_fns { out.push(f) }
+        for i in 0..self.ck.kernels.len() {
+            let k = ks[i]
+            var ps = ""
+            var body: [str] = []
+            body.push("    nls_klaunch L;")
+            body.push("    nls_kbegin(&L, " + str(i) + ", " + c_bytes(utf8(k.shown)) + ", grid, block, line);")
+            for j in 0..k.params.len() {
+                let t = k.ptypes[j]
+                let p = "a" + str(j)
+                let pn = c_bytes(utf8(k.params[j]))
+                if kir.is_tensor(t) {
+                    ps = ps + ", nls_tensor *" + p
+                    body.push("    nls_karg_tensor(&L, " + p + ", " + pn + ");")
+                } else if t == "bool" {
+                    ps = ps + ", bool " + p
+                    body.push("    nls_karg_bool(&L, " + p + ");")
+                } else if kir.is_float(t) {
+                    ps = ps + ", double " + p
+                    body.push("    nls_karg_" + t + "(&L, " + p + ");")
+                } else if t == "i32" {
+                    ps = ps + ", int64_t " + p
+                    body.push("    nls_karg_i32(&L, " + p + ", " + pn + ");")
+                } else {
+                    ps = ps + ", int64_t " + p
+                    body.push("    nls_karg_i64(&L, " + p + ");")
+                }
+            }
+            if kir.warp_level(k.body) > 0 { body.push("    nls_kwarps(&L);") }
+            # On CPU tensors the kernel runs on the CPU (decision 0014).
+            var sizes: [str] = []
+            for b in kcpu.shared_sizes(k) { sizes.push(str(b)) }
+            if sizes.len() == 0 { sizes.push("0") }
+            var bar = "0"
+            if kcpu.barriers(k) { bar = "1" }
+            body.push("    if (L.cpu) {")
+            body.push("        static const int64_t sh[] = {" + strings.join(sizes, ", ") + "};")
+            body.push("        nls_kcpu_go(&L, nlsw_" + k.name + ", " + bar + ", " + str(kcpu.shared_sizes(k).len()) + ", sh);")
+            body.push("        return;")
+            body.push("    }")
+            body.push("    nls_klaunch_go(&L);")
+            out.push("static void nls_launch_" + k.name + "(nls_list *grid, nls_list *block" + ps + ", int64_t line) {\n"
+                     + strings.join(body, "\n") + "\n}")
+        }
+    }
+
+    fn program(var self) -> str {
+        let ck = self.ck
+        var fs_parts: [str] = []
+        for f in self.files { fs_parts.push(c_bytes(utf8(f))) }
+        var out: [str] = []
+        if ck.uses_tasks { out.push("#define NLS_TASKS 1") }
+        if ck.uses_threads { out.push("#define NLS_THREADS 1") }
+        out.push("static const char *nls_files[] = {" + strings.join(fs_parts, ", ") + "};")
+        out.push(self.read_runtime("nls_core.h"))
+        if ck.externs.len() > 0 { out.push(self.read_runtime("nls_sys.h")) }
+        var crypto = false
+        for f in ck.externs {
+            if f.name.starts_with("nls_crypto_") { crypto = true }
+        }
+        if crypto { out.push(self.read_runtime("nls_crypto.h")) }
+        var data = false
+        var dist = false
+        var kern = false
+        for f in ck.externs {
+            if f.name.starts_with("nls_data_") { data = true }
+            if f.name.starts_with("nls_dist_") { dist = true }
+            if f.name.starts_with("nls_kernels_") { kern = true }
+        }
+        if kern { dist = true }  # std.kernels runs programs in std.dist's group
+        if ck.uses_threads { out.push(self.read_runtime("nls_thread.h")) }
+        var gpu = ck.uses_gpu
+        for f in ck.externs {
+            if f.name.starts_with("nls_gpu_") { gpu = true }
+        }
+        if ck.uses_tensors || data || gpu || dist { out.push(self.read_runtime("nls_tensor.h")) }  # std.data hands out batches as tensors
+        let gpu_at = out.len()  # filled in after the function bodies, which add the kernels made from expressions
+        if gpu { out.push("") }
+        if dist {
+            out.push(self.read_runtime("nls_dist_plugin.h"))
+            out.push(self.read_runtime("nls_dist.h"))
+        }
+        if kern { out.push(self.read_runtime("nls_kernels.h")) }
+        if data { out.push(self.read_runtime("nls_data.h")) }
+        if ck.uses_tasks { out.push(self.read_runtime("nls_task.h")) }
+        for f in ck.externs {  # C functions from outside the runtime
+            if !f.name.starts_with("nls_") {
+                var ps: [str] = []
+                for t in f.param_types { ps.push(self.ct(t)) }
+                var pj = strings.join(ps, ", ")
+                if pj == "" { pj = "void" }
+                out.push(self.ct(f.ret_type) + " " + f.name + "(" + pj + ");")
+            }
+        }
+        out.push("/* -- program -- */")
+        var order: [str] = []
+        var seen: {str: bool} = {}
+        for s in ck.structs { self.visit(s.name, seen, order) }
+        for e in ck.enums { self.visit(e.name, seen, order) }
+        for name in order {
+            if self.structs.has(name) {
+                let s = self.structs[name]
+                var fields = ""
+                for k in 0..s.fields.len() { fields = fields + " " + self.ct(s.types[k]) + " f_" + s.fields[k] + ";" }
+                if fields == "" { fields = " char nls_empty;" }
+                out.push("typedef struct S_" + cid(name) + " {" + fields + " } S_" + cid(name) + ";")
+            } else {
+                let e = self.enums[name]
+                var arms = ""
+                for k in 0..e.payloads.len() {
+                    let ts = e.payloads[k]
+                    if ts.len() > 0 {
+                        var inner = ""
+                        for j in 0..ts.len() { inner = inner + " " + self.ct(ts[j]) + " a" + str(j) + ";" }
+                        arms = arms + " struct {" + inner + " } v" + str(k) + ";"
+                    }
+                }
+                out.push("typedef struct E_" + cid(name) + " { int tag; union {" + arms + " char nls_none; } u; } E_" + cid(name) + ";")
+            }
+        }
+        var protos: [str] = []
+        for name in order {
+            var st = types.Ty.Enum(name)
+            if self.structs.has(name) { st = types.Ty.Struct(name) }
+            let c = self.ct(st)
+            let tg = tag(st)
+            protos.push("static nls_str *repr_" + tg + "(" + c + " x);")
+            if self.rc(st) {
+                protos.push("static void drop_" + tg + "(" + c + " *p);")
+                protos.push("static " + c + " copy_" + tg + "(" + c + " x);")
+                protos.push("static void nls_dropv_" + tg + "(void *p) { drop_" + tg + "((" + c + " *)p); }")
+            }
+        }
+        let map_tys = self.sorted_tys(ck.map_types)
+        for mt in map_tys { protos.push("static nls_str *repr_" + tag(mt) + "(nls_map *m);") }
+        var dup_list: [types.Ty] = []
+        for mt in ck.map_types {
+            let vt = types.second(mt)
+            if self.rc(vt) { dup_list.push(vt) }
+        }
+        for vt in self.sorted_tys(dup_list) {
+            let c = self.ct(vt)
+            protos.push("static void nls_dupv_" + tag(vt) + "(void *p) { " + c + " *q = (" + c + " *)p; *q = " + self.retain(vt, "*q") + "; }")
+        }
+        let list_tys = self.sorted_tys(ck.list_types)
+        for lt in list_tys { protos.push("static nls_str *repr_" + tag(lt) + "(nls_list *l);") }
+        for f in ck.funcs { protos.push(self.signature(f) + ";") }
+        var helpers: [str] = []
+        for name in order {
+            if self.enums.has(name) && !self.structs.has(name) {
+                for h in self.enum_helpers(name) { helpers.push(h) }
+                continue
+            }
+            let s = self.structs[name]
+            let st = types.Ty.Struct(name)
+            let c = self.ct(st)
+            let tg = tag(st)
+            let shown = short_name(name)
+            if self.rc(st) {
+                var drop = "static void drop_" + tg + "(" + c + " *p) {"
+                var copy = "static " + c + " copy_" + tg + "(" + c + " x) {"
+                for k in 0..s.fields.len() {
+                    let ft = s.types[k]
+                    if self.rc(ft) {
+                        drop = drop + " " + self.release(ft, "p->f_" + s.fields[k])
+                        copy = copy + " x.f_" + s.fields[k] + " = " + self.retain(ft, "x.f_" + s.fields[k]) + ";"
+                    }
+                }
+                helpers.push(drop + " }")
+                helpers.push(copy + " return x; }")
+            }
+            var body: [str] = ["nls_sb b = {0}; nls_sb_cstr(&b, \"" + shown + " {\");"]
+            for k in 0..s.fields.len() {
+                var comma = ""
+                if k > 0 { comma = "," }
+                body.push("nls_sb_cstr(&b, \"" + comma + " " + s.fields[k] + ": \"); nls_sb_take(&b, " + self.repr(s.types[k], "x.f_" + s.fields[k]) + ");")
+            }
+            body.push("nls_sb_cstr(&b, \" }\"); return nls_sb_done(&b);")
+            helpers.push("static nls_str *repr_" + tg + "(" + c + " x) { " + strings.join(body, " ") + " }")
+        }
+        for lt in list_tys {
+            let el = types.first(lt)
+            let item = "(*(" + self.ct(el) + " *)(l->data + i * l->esz))"
+            helpers.push("static nls_str *repr_" + tag(lt) + "(nls_list *l) { nls_sb b = {0}; nls_sb_cstr(&b, \"[\"); "
+                + "for (long i = 0; i < l->len; i++) { if (i) nls_sb_cstr(&b, \", \"); "
+                + "nls_sb_take(&b, " + self.repr(el, item) + "); } "
+                + "nls_sb_cstr(&b, \"]\"); return nls_sb_done(&b); }")
+        }
+        for mt in map_tys {
+            let kt = types.first(mt)
+            let vt = types.second(mt)
+            var kx = "m->keys[e].i"
+            if types.is(kt, "str") { kx = "m->keys[e].s" }
+            if types.is(kt, "bool") { kx = "(m->keys[e].i != 0)" }
+            let vx = "(*(" + self.ct(vt) + " *)(m->vals + e * m->vsz))"
+            helpers.push("static nls_str *repr_" + tag(mt) + "(nls_map *m) { nls_sb b = {0}; nls_sb_cstr(&b, \"{\"); int first = 1; "
+                + "for (long e = 0; e < m->n; e++) { if (!m->live[e]) continue; if (!first) nls_sb_cstr(&b, \", \"); "
+                + "first = 0; nls_sb_take(&b, " + self.repr(kt, kx) + "); nls_sb_cstr(&b, \": \"); "
+                + "nls_sb_take(&b, " + self.repr(vt, vx) + "); } nls_sb_cstr(&b, \"}\"); return nls_sb_done(&b); }")
+        }
+        var bodies: [str] = []
+        for f in ck.funcs {
+            bodies.push(self.signature(f) + " {")
+            for l in self.func(f) { bodies.push(l) }
+            bodies.push("}")
+        }
+        var lits: [str] = []
+        for s in self.lits.keys() {
+            let b = utf8(s)
+            lits.push("static struct { long rc; long len; uint64_t hash; char data[" + str(b.len() + 1) + "]; } " + self.lits[s] + " = "
+                + "{-1, " + str(b.len()) + ", " + str_hash(b) + "ULL, " + c_bytes(b) + "};")
+        }
+        var main = ["int main(int argc, char **argv) {", "    nls_argc = argc; nls_argv = argv;", "    int code = f_main();"]
+        if ck.uses_tasks { main.push("    nls_tasks_drain();") }
+        for l in ["    nls_run_at_exit();", "    fflush(stdout);", "    return code;", "}"] { main.push(l) }
+        if gpu {
+            var g: [str] = []
+            self.gpu_part(g)
+            out[gpu_at] = strings.join(g, "\n")
+        }
+        let th = self.thread_helpers()
+        var all: [str] = []
+        for x in out { all.push(x) }
+        for x in protos { all.push(x) }
+        for x in th[0] { all.push(x) }
+        for x in self.extra_protos { all.push(x) }
+        for x in lits { all.push(x) }
+        for x in helpers { all.push(x) }
+        for x in th[1] { all.push(x) }
+        for x in bodies { all.push(x) }
+        for x in self.extra_bodies { all.push(x) }
+        for x in main { all.push(x) }
+        return strings.join(all, "\n") + "\n"
+    }
+
+    fn enum_helpers(var self, name: str) -> [str] {
+        let e = self.enums[name]
+        let st = types.Ty.Enum(name)
+        let c = self.ct(st)
+        let tg = tag(st)
+        var out: [str] = []
+        if self.rc(st) {
+            var drop: [str] = []
+            var copy: [str] = []
+            for k in 0..e.payloads.len() {
+                let ts = e.payloads[k]
+                var rel = ""
+                var ret = ""
+                for j in 0..ts.len() {
+                    let t = ts[j]
+                    if self.rc(t) {
+                        let a = ".u.v" + str(k) + ".a" + str(j)
+                        rel = rel + " " + self.release(t, "p->u.v" + str(k) + ".a" + str(j))
+                        ret = ret + " x" + a + " = " + self.retain(t, "x" + a) + ";"
+                    }
+                }
+                if rel != "" {
+                    drop.push("case " + str(k) + ":" + rel + " break;")
+                    copy.push("case " + str(k) + ":" + ret + " break;")
+                }
+            }
+            out.push("static void drop_" + tg + "(" + c + " *p) { switch (p->tag) { " + strings.join(drop, " ") + " default: break; } }")
+            out.push("static " + c + " copy_" + tg + "(" + c + " x) { switch (x.tag) { " + strings.join(copy, " ") + " default: break; } return x; }")
+        }
+        let base = short_name(name)
+        var cases: [str] = []
+        for k in 0..e.variants.len() {
+            let vn = e.variants[k]
+            let ts = e.payloads[k]
+            var shown = base + "." + vn
+            if base == "Option" || base == "Result" { shown = vn }
+            var parts: [str] = ["nls_sb_cstr(&b, \"" + shown + "\");"]
+            if ts.len() > 0 {
+                parts.push("nls_sb_cstr(&b, \"(\");")
+                for j in 0..ts.len() {
+                    if j > 0 { parts.push("nls_sb_cstr(&b, \", \");") }
+                    parts.push("nls_sb_take(&b, " + self.repr(ts[j], "x.u.v" + str(k) + ".a" + str(j)) + ");")
+                }
+                parts.push("nls_sb_cstr(&b, \")\");")
+            }
+            cases.push("case " + str(k) + ": " + strings.join(parts, " ") + " break;")
+        }
+        out.push("static nls_str *repr_" + tg + "(" + c + " x) { nls_sb b = {0}; switch (x.tag) { " + strings.join(cases, " ")
+            + " default: break; } return nls_sb_done(&b); }")
+        return out
+    }
+}
+
+# The runtime headers: NEURALESE_RUNTIME if set, else src/neuralese/runtime under the working directory.
+pub fn runtime_dir() -> str {
+    var d = "src/neuralese/runtime"
+    match os.env("NEURALESE_RUNTIME") {
+        Some(v) => { d = v }
+        None => {}
+    }
+    if path.is_abs(d) { return path.normalize(d) }
+    return path.normalize(path.join(os.cwd(), d))
+}
+
+# The C program for a checked program. files are the source file names the runtime shows in errors.
+pub fn generate(ck: tast.Checked, files: [str], runtime: str) -> str {
+    var g = new_gen(ck, files, runtime)
+    return g.program()
+}
+
+# Every kernel of the program: those written as kernels, then those made from elementwise expressions, which exist
+# once the program's C is made.
+pub fn kernels(ck: tast.Checked, files: [str], runtime: str) -> [kir.KFunc] {
+    var g = new_gen(ck, files, runtime)
+    if ck.uses_gpu { g.program() }
+    var ks: [kir.KFunc] = []
+    for k in ck.kernels { ks.push(k) }
+    for k in g.fused { ks.push(k) }
+    return ks
+}

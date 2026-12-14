@@ -1,0 +1,117 @@
+# std.dist: collectives across the processes of one run (docs/decisions/0013-collectives.md).
+#   import std.dist
+#   let g = dist.init()?                        # this process's place in the run
+#   print(g.rank(), g.size())                   # rank 0 to size - 1
+#   let x: Tensor<f32> = ...                    # shape [size * rows, ...]
+#   let y = g.all_to_all_f32(x)                 # block j of x goes to rank j; y holds every rank's block for this one
+#   let s = g.all_reduce_f32(loss, dist.Op.Sum) # the sum over all ranks, the same on every rank
+#   g.barrier()
+#
+# Start the ranks with `neuralese launch -n 4 train.nls` (or `nlsc launch 4 train.nls`), which runs one process per
+# rank and sets NLS_RANK, NLS_WORLD, NLS_LOCAL_RANK and NLS_DIST_ID for each. A program started on its own is a run
+# of one rank, where every collective returns a copy, so the same program runs on one machine without a launcher.
+#
+# Tensors on the CPU are exchanged through shared memory on this machine; tensors on a GPU go through the GPU's own
+# library (NCCL on NVIDIA GPUs), and rank r uses the GPU g.gpu() names, "cuda:" with its local rank. Every rank must
+# make the same collective calls in the same order, with the same shape and element type; when they do not, every
+# rank stops with a message naming both calls. A collective stops the program, as an index out of range does, when a
+# rank ends while the others wait for it or the wait passes NLS_DIST_TIMEOUT seconds (default 600).
+
+extern fn nls_dist_start() -> str
+extern fn nls_dist_rank() -> int
+extern fn nls_dist_world() -> int
+extern fn nls_dist_local_rank() -> int
+extern fn nls_dist_barrier()
+extern fn nls_dist_gather_str(s: str) -> [str]
+extern fn nls_dist_gpu_library() -> str
+extern fn nls_dist_a2a_f32(t: Tensor<f32>) -> Tensor<f32>
+extern fn nls_dist_a2a_f64(t: Tensor<f64>) -> Tensor<f64>
+extern fn nls_dist_a2a_i32(t: Tensor<i32>) -> Tensor<i32>
+extern fn nls_dist_a2a_i64(t: Tensor<i64>) -> Tensor<i64>
+extern fn nls_dist_a2a_f16(t: Tensor<f16>) -> Tensor<f16>
+extern fn nls_dist_a2a_bf16(t: Tensor<bf16>) -> Tensor<bf16>
+extern fn nls_dist_a2a_f8e4m3(t: Tensor<f8e4m3>) -> Tensor<f8e4m3>
+extern fn nls_dist_a2a_f8e5m2(t: Tensor<f8e5m2>) -> Tensor<f8e5m2>
+extern fn nls_dist_a2a_i8(t: Tensor<i8>) -> Tensor<i8>
+extern fn nls_dist_a2a_u8(t: Tensor<u8>) -> Tensor<u8>
+extern fn nls_dist_ar_f32(t: Tensor<f32>, op: int) -> Tensor<f32>
+extern fn nls_dist_ar_f64(t: Tensor<f64>, op: int) -> Tensor<f64>
+extern fn nls_dist_ar_i32(t: Tensor<i32>, op: int) -> Tensor<i32>
+extern fn nls_dist_ar_i64(t: Tensor<i64>, op: int) -> Tensor<i64>
+extern fn nls_dist_ar_f16(t: Tensor<f16>, op: int) -> Tensor<f16>
+extern fn nls_dist_ar_bf16(t: Tensor<bf16>, op: int) -> Tensor<bf16>
+
+# How all_reduce combines the ranks' values. Max and Min give NaN where any rank has NaN.
+pub enum Op { Sum, Max, Min }
+
+impl Op {
+    fn code(self) -> int {
+        match self {
+            Sum => return 0
+            Max => return 1
+            Min => return 2
+        }
+    }
+}
+
+# This process's place in the run. Copies of a Group are the same group.
+pub struct Group {
+    id: int
+    world: int
+    local: int
+}
+
+# Join the run. Err when the launcher's variables are wrong (a rank past the end, a missing run name) or the shared
+# memory for the run cannot be made; the ranks wait here until all of them have joined.
+pub fn init() -> Result<Group, str> {
+    let e = nls_dist_start()
+    if e != "" { return Err(e) }
+    return Ok(Group { id: nls_dist_rank(), world: nls_dist_world(), local: nls_dist_local_rank() })
+}
+
+impl Group {
+    # This process's rank, 0 to size() - 1.
+    pub fn rank(self) -> int { return self.id }
+
+    # How many ranks the run has.
+    pub fn size(self) -> int { return self.world }
+
+    # This process's rank among the ranks on its machine, which picks its GPU.
+    pub fn local_rank(self) -> int { return self.local }
+
+    # The GPU this rank should use: "cuda:" and its local rank.
+    pub fn gpu(self) -> str { return "cuda:" + str(self.local) }
+
+    # The library behind collectives on GPU tensors, such as "NCCL 2.21.5", or why there is none.
+    pub fn gpu_library(self) -> str { return nls_dist_gpu_library() }
+
+    # Wait until every rank has reached this call. Work already sent to a GPU finishes first.
+    pub fn barrier(self) { nls_dist_barrier() }
+
+    # Every rank's s, in rank order, on every rank: for small things such as a checkpoint file's checksum.
+    pub fn all_gather_str(self, s: str) -> [str] { return nls_dist_gather_str(s) }
+
+    # all_to_all splits axis 0 of t into size() equal blocks and sends block j to rank j. The result has t's shape:
+    # block i holds what rank i sent to this rank. Every rank passes the same shape; axis 0 must divide by size().
+    # Its gradient is all_to_all of the gradient, with the same splits.
+    pub fn all_to_all_f32(self, t: Tensor<f32>) -> Tensor<f32> { return nls_dist_a2a_f32(t) }
+    pub fn all_to_all_f64(self, t: Tensor<f64>) -> Tensor<f64> { return nls_dist_a2a_f64(t) }
+    pub fn all_to_all_i32(self, t: Tensor<i32>) -> Tensor<i32> { return nls_dist_a2a_i32(t) }
+    pub fn all_to_all_i64(self, t: Tensor<i64>) -> Tensor<i64> { return nls_dist_a2a_i64(t) }
+    pub fn all_to_all_f16(self, t: Tensor<f16>) -> Tensor<f16> { return nls_dist_a2a_f16(t) }
+    pub fn all_to_all_bf16(self, t: Tensor<bf16>) -> Tensor<bf16> { return nls_dist_a2a_bf16(t) }
+    pub fn all_to_all_f8e4m3(self, t: Tensor<f8e4m3>) -> Tensor<f8e4m3> { return nls_dist_a2a_f8e4m3(t) }
+    pub fn all_to_all_f8e5m2(self, t: Tensor<f8e5m2>) -> Tensor<f8e5m2> { return nls_dist_a2a_f8e5m2(t) }
+    pub fn all_to_all_i8(self, t: Tensor<i8>) -> Tensor<i8> { return nls_dist_a2a_i8(t) }
+    pub fn all_to_all_u8(self, t: Tensor<u8>) -> Tensor<u8> { return nls_dist_a2a_u8(t) }
+
+    # all_reduce combines t over all ranks, element by element, and gives every rank the result. Every rank passes
+    # the same shape. On the CPU the ranks' values are combined in rank order, so every rank gets the same bits;
+    # f16 and bf16 are combined in f32 and rounded once. An integer sum that overflows stops the program.
+    pub fn all_reduce_f32(self, t: Tensor<f32>, op: Op) -> Tensor<f32> { return nls_dist_ar_f32(t, op.code()) }
+    pub fn all_reduce_f64(self, t: Tensor<f64>, op: Op) -> Tensor<f64> { return nls_dist_ar_f64(t, op.code()) }
+    pub fn all_reduce_i32(self, t: Tensor<i32>, op: Op) -> Tensor<i32> { return nls_dist_ar_i32(t, op.code()) }
+    pub fn all_reduce_i64(self, t: Tensor<i64>, op: Op) -> Tensor<i64> { return nls_dist_ar_i64(t, op.code()) }
+    pub fn all_reduce_f16(self, t: Tensor<f16>, op: Op) -> Tensor<f16> { return nls_dist_ar_f16(t, op.code()) }
+    pub fn all_reduce_bf16(self, t: Tensor<bf16>, op: Op) -> Tensor<bf16> { return nls_dist_ar_bf16(t, op.code()) }
+}

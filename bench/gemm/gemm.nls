@@ -1,0 +1,39 @@
+# One matrix product on the GPU, timed: c = a @ b with a [batch, m, k] and b [batch, k, n], f32.
+# gemm BATCH M K N REPS prints the library t.matmul used, the milliseconds per product (best of 5 rounds of REPS,
+# timed with GPU events), and two sums of c for comparing libraries. bench/gemm/run.py runs it with cuBLAS and with
+# NLS_CUBLAS=off on the same shapes.
+import std.gpu as gpu
+import std.os as os
+
+fn main() {
+    let av = os.args()
+    if gpu.count() == 0 {
+        print("no-gpu " + gpu.why())
+        return
+    }
+    let batch = int(av[1])
+    let m = int(av[2])
+    let k = int(av[3])
+    let n = int(av[4])
+    let reps = int(av[5])
+    let a: Tensor<f32> = (Tensor.arange(batch * m * k).f32() * 0.37 + 0.1).sin().reshape([batch, m, k]).to("cuda")
+    let b: Tensor<f32> = (Tensor.arange(batch * k * n).f32() * 0.53 - 0.2).cos().reshape([batch, k, n]).to("cuda")
+    let c = a.matmul(b)                                   # warm-up: loads the module or makes the cuBLAS handle
+    let h = c.to("cpu").f64()
+    print("library " + gpu.matmul_library())
+    print("sum " + str(h.sum()))
+    print("sumsq " + str((h * h).sum()))
+    let s = gpu.current_stream("cuda")
+    let e0 = gpu.event("cuda")
+    let e1 = gpu.event("cuda")
+    var best = 1.0e300
+    for round in 0..5 {
+        s.record(e0)
+        for i in 0..reps { let x = a.matmul(b) }
+        s.record(e1)
+        e1.sync()
+        let ms = e1.ms_since(e0) / float(reps)
+        if ms < best { best = ms }
+    }
+    print("ms " + str(best))
+}

@@ -1,0 +1,103 @@
+# std.io benchmark: n lines written and read back through std.io, through std.fs (the unbuffered path that existed
+# before std.io), and a file copied in 64 KiB pieces. Prints "name milliseconds" lines, best of five runs each.
+# Run by run.py next to the same work in C stdio (bench.c).
+import std.io
+import std.fs
+import std.os
+import std.strings
+
+fn line(i: int) -> str { return "line " + str(i) + " of the benchmark text" }
+
+fn ms(t0: int) -> float { return float(os.clock_ns() - t0) / 1000000.0 }
+
+fn report(name: str, best: float) { print(name + " " + str(best)) }
+
+fn main() {
+    let dir = os.args()[1]
+    let n = int(os.args()[2])
+    let p = fs.join(dir, "lines.txt")
+    let q = fs.join(dir, "copy.txt")
+    var best = [1.0e18, 1.0e18, 1.0e18, 1.0e18, 1.0e18, 1.0e18, 1.0e18, 1.0e18]
+    var check = 0
+    for run in 0..5 {
+        # write: std.fs.append once per line (only for small n: it opens and closes the file each time)
+        if n <= 100000 {
+            fs.write(p, "").unwrap()
+            let t0 = os.clock_ns()
+            for i in 0..n { let _ = fs.append(p, line(i) + "\n").unwrap() }
+            let t = ms(t0)
+            if t < best[0] { best[0] = t }
+        }
+        # write: build all the text, then one std.fs.write
+        var t0 = os.clock_ns()
+        var parts: [str] = []
+        for i in 0..n { parts.push(line(i)) }
+        parts.push("")
+        let _ = fs.write(p, strings.join(parts, "\n")).unwrap()
+        var t = ms(t0)
+        if t < best[1] { best[1] = t }
+        # write: std.io.write_line once per line
+        t0 = os.clock_ns()
+        let f = io.create(p).unwrap()
+        for i in 0..n { let _ = f.write_line(line(i)).unwrap() }
+        let _ = f.close().unwrap()
+        t = ms(t0)
+        if t < best[2] { best[2] = t }
+        # read: std.fs.read_lines
+        t0 = os.clock_ns()
+        var total = 0
+        for s in fs.read_lines(p).unwrap() { total += s.len() }
+        t = ms(t0)
+        if t < best[3] { best[3] = t }
+        check = total
+        # read: std.io.read_line in a loop
+        t0 = os.clock_ns()
+        total = 0
+        let g = io.open(p).unwrap()
+        var l = g.read_line().unwrap()
+        while l.is_some() {
+            total += l.unwrap().len()
+            l = g.read_line().unwrap()
+        }
+        let _ = g.close().unwrap()
+        t = ms(t0)
+        if t < best[4] { best[4] = t }
+        if total != check { print("mismatch") }
+        # read: std.io.each_line
+        t0 = os.clock_ns()
+        var sum = [0]
+        let h = io.open(p).unwrap()
+        let _ = h.each_line(fn(s: str) { sum[0] += s.len() }).unwrap()
+        let _ = h.close().unwrap()
+        t = ms(t0)
+        if t < best[5] { best[5] = t }
+        if sum[0] != check { print("mismatch") }
+        # read: std.io lines, every line kept in a list, like fs.read_lines
+        t0 = os.clock_ns()
+        total = 0
+        let k = io.open(p).unwrap()
+        for s in k.lines().unwrap() { total += s.len() }
+        let _ = k.close().unwrap()
+        t = ms(t0)
+        if t < best[7] { best[7] = t }
+        if total != check { print("mismatch") }
+        # copy in 64 KiB pieces
+        t0 = os.clock_ns()
+        let a = io.open(p).unwrap()
+        let b = io.create(q).unwrap()
+        let _ = io.copy(a, b).unwrap()
+        let _ = b.close().unwrap()
+        let _ = a.close().unwrap()
+        t = ms(t0)
+        if t < best[6] { best[6] = t }
+    }
+    if n <= 100000 { report("write_fs_append", best[0]) }
+    report("write_fs_join", best[1])
+    report("write_io", best[2])
+    report("read_fs_lines", best[3])
+    report("read_io_line", best[4])
+    report("read_io_each", best[5])
+    report("read_io_lines", best[7])
+    report("copy_io", best[6])
+    report("chars", float(check))
+}

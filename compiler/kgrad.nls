@@ -1,0 +1,520 @@
+# Gradients for the tensor kernel language (docs/decisions/0014-kernel-gradients.md).
+#
+#   gW1, gW2 = grad(loss, W1, W2)
+#
+# gives the gradient of a single number `loss` with respect to each named value, worked out by the compiler in
+# reverse mode from the statements that computed `loss` in the same block. It is not an NLZ instruction: kc.nls
+# calls grad() below while it inlines the program and infers its shapes (passes 1 and 2), and grad() appends the
+# backward pass to the block as ordinary NLZ base operations. Everything after that (fusion, C, a GPU back end)
+# sees plain operations and needs nothing new. expand() writes such a program back as NLZ version 0, with every word
+# inlined, so the reference interpreter runs it too.
+#
+# Rules, with g the gradient of an operation's result y and sum_to() summing over the axes that broadcasting added:
+#   add a b: sum_to(g), sum_to(g)          sub: sum_to(g), sum_to(-g)
+#   mul a b: sum_to(g*b), sum_to(g*a)      div: sum_to(g/b), sum_to(-g*y/b)
+#   max, min: g goes to the larger (smaller) side; on a tie each side gets half, as in PyTorch
+#   where c a b: where(c, g, 0), where(c, 0, g)
+#   neg -g, exp g*y, log g/x, tanh g*(1-y*y), sin g*cos(x), cos -g*sin(x), relu g*(x>0), sqrt g*0.5/y, recip -g*y*y
+#   sum: g spread back over the summed axis; maxr: g split evenly between the elements equal to the maximum
+#   matmul: g @ b^T and a^T @ g, summed over broadcast batch axes; transpose: the inverse permutation; reshape: back
+#   scan (h[t] = a[t] h[t-1] + b[t]): the same scan run backwards, gb[t] = g[t] + a[t+1] gb[t+1], ga[t] = gb[t] h[t-1]
+#   gather: the rows added back where they came from, as a one-hot matrix product
+#   fill(v, like): the sum of g; gt, const and shape carry no gradient
+#
+# grad does not reach back through a loop: write it inside the loop body, before the values it uses are changed.
+
+import std.json
+import kc
+
+fn ji(n: int) -> json.Json { return json.Json.Int(n) }
+
+fn jints(xs: [int]) -> json.Json {
+    var out: [json.Json] = []
+    for x in xs { out.push(ji(x)) }
+    return json.Json.Arr(out)
+}
+
+fn no_attrs() -> {str: json.Json} {
+    var m: {str: json.Json} = {}
+    return m
+}
+
+fn axis_attrs(axis: int, keep: bool) -> {str: json.Json} {
+    var m: {str: json.Json} = {}
+    m["axis"] = ji(axis)
+    m["keep"] = json.Json.Bool(keep)
+    return m
+}
+
+fn one_attr(key: str, v: json.Json) -> {str: json.Json} {
+    var m: {str: json.Json} = {}
+    m[key] = v
+    return m
+}
+
+fn num(x: float) -> kc.A { return kc.A.AN(x) }
+fn val(id: int) -> kc.A { return kc.A.AV(id) }
+
+fn is_val(a: kc.A) -> bool {
+    match a {
+        AV(_) => return true
+        AN(_) => return false
+    }
+}
+
+fn id_of(a: kc.A) -> int {
+    match a {
+        AV(id) => return id
+        AN(_) => return 0
+    }
+}
+
+# The backward pass under construction: the builder that owns the shapes, the block it appends to, and the gradient
+# found so far for each value (by buffer id).
+struct Grad { b: kc.Builder, out: [kc.St], adj: {int: int}, need: {int: bool} }
+
+impl Grad {
+    fn shape(self, a: kc.A) -> [int] { return self.b.shape(a) }
+
+    # Whether a's gradient is wanted: a is one of the values differentiated by, or was computed from one.
+    fn wants(self, a: kc.A) -> bool {
+        match a {
+            AV(id) => return self.need.has(id)
+            AN(_) => return false
+        }
+    }
+
+    # Marks, in program order, every value computed from one already marked.
+    fn mark(var self, block: [kc.St], upto: int) {
+        for k in 0..upto {
+            match block[k] {
+                SOp(d, _, args, _, _, _) => {
+                    for a in args { if self.wants(a) { self.need[d] = true } }
+                }
+                SCopy(d, src) => { if self.need.has(src) { self.need[d] = true } }
+                SLoop(_, _, cvs, fins, body) => {
+                    self.mark(body, body.len())
+                    for i in 0..cvs.len() { if self.need.has(fins[i]) { self.need[cvs[i]] = true } }
+                }
+            }
+        }
+    }
+
+    fn e(var self, op: str, args: [kc.A], attrs: {str: json.Json}) -> Result<kc.A, str> {
+        return Ok(val(self.b.op("grad", op, args, attrs, self.out)?))
+    }
+
+    fn e1(var self, op: str, a: kc.A) -> Result<kc.A, str> { return self.e(op, [a], no_attrs()) }
+    fn e2(var self, op: str, a: kc.A, b: kc.A) -> Result<kc.A, str> { return self.e(op, [a, b], no_attrs()) }
+
+    fn zeros(var self, shape: [int]) -> Result<kc.A, str> {
+        return self.e("const", [num(0.0)], one_attr("shape", jints(shape)))
+    }
+
+    fn reshape(var self, a: kc.A, shape: [int]) -> Result<kc.A, str> {
+        if kc.same(self.shape(a), shape) { return Ok(a) }
+        return self.e("reshape", [a], one_attr("shape", jints(shape)))
+    }
+
+    # a broadcast up to shape (a has the same number of axes, or fewer).
+    fn expand(var self, a: kc.A, shape: [int]) -> Result<kc.A, str> {
+        if kc.same(self.shape(a), shape) { return Ok(a) }
+        let z = self.zeros(shape)?
+        return self.e2("add", a, z)
+    }
+
+    # g summed over the axes broadcasting added or stretched, so it has the given shape again.
+    fn sum_to(var self, g0: kc.A, shape: [int]) -> Result<kc.A, str> {
+        var g = g0
+        var gs = self.shape(g)
+        while gs.len() > shape.len() {
+            g = self.e("sum", [g], axis_attrs(0, false))?
+            gs = self.shape(g)
+        }
+        for i in 0..shape.len() {
+            if shape[i] == 1 && gs[i] != 1 {
+                g = self.e("sum", [g], axis_attrs(i, true))?
+                gs = self.shape(g)
+            }
+        }
+        return Ok(g)
+    }
+
+    # Adds g (shaped like the result that read a) to a's gradient, after summing it down to a's shape.
+    fn add_to(var self, a: kc.A, g0: kc.A) -> Result<bool, str> {
+        if !self.wants(a) { return Ok(false) }
+        let id = id_of(a)
+        let g = self.sum_to(g0, self.shape(a))?
+        if self.adj.has(id) {
+            let s = self.e2("add", val(self.adj[id]), g)?
+            self.adj[id] = id_of(s)
+        } else {
+            self.adj[id] = id_of(g)
+        }
+        return Ok(true)
+    }
+
+    # 0, 1, ..., n-1 as a tensor of shape [n].
+    fn arange(var self, n: int) -> Result<kc.A, str> {
+        let one = self.e("const", [num(1.0)], one_attr("shape", jints([n])))?
+        let r = self.e("scan", [one, one], one_attr("axis", ji(0)))?
+        return self.e2("sub", r, num(1.0))
+    }
+
+    # 1 where a == b, else 0.
+    fn equal(var self, a: kc.A, b: kc.A) -> Result<kc.A, str> {
+        let x = self.e2("gt", a, b)?
+        let y = self.e2("gt", b, a)?
+        let s = self.e2("sub", num(1.0), x)?
+        return self.e2("sub", s, y)
+    }
+
+    fn step(var self, s: kc.St) -> Result<bool, str> {
+        match s {
+            SCopy(d, src) => {
+                if self.adj.has(d) { let _ = self.add_to(val(src), val(self.adj[d]))? }
+            }
+            SLoop(_, _, cvs, _, _) => {
+                for c in cvs {
+                    if self.adj.has(c) {
+                        return Err("grad does not reach back through a loop; take the gradient inside the loop body")
+                    }
+                }
+            }
+            SOp(d, op, args, axis, keep, perm) => {
+                if self.adj.has(d) { let _ = self.rule(d, op, args, axis, keep, perm)? }
+            }
+        }
+        return Ok(true)
+    }
+
+    fn rule(var self, d: int, op: str, args: [kc.A], axis: int, keep: bool, perm: [int]) -> Result<bool, str> {
+        let g = val(self.adj[d])
+        let y = val(d)
+        let ys = self.shape(y)
+        if op == "add" {
+            let _ = self.add_to(args[0], g)?
+            let _ = self.add_to(args[1], g)?
+        } else if op == "sub" {
+            let _ = self.add_to(args[0], g)?
+            if self.wants(args[1]) { let _ = self.add_to(args[1], self.e1("neg", g)?)? }
+        } else if op == "mul" {
+            if self.wants(args[0]) { let _ = self.add_to(args[0], self.e2("mul", g, args[1])?)? }
+            if self.wants(args[1]) { let _ = self.add_to(args[1], self.e2("mul", g, args[0])?)? }
+        } else if op == "div" {
+            if self.wants(args[0]) { let _ = self.add_to(args[0], self.e2("div", g, args[1])?)? }
+            if self.wants(args[1]) {
+                let t = self.e2("mul", g, y)?
+                let u = self.e2("div", t, args[1])?
+                let _ = self.add_to(args[1], self.e1("neg", u)?)?
+            }
+        } else if op == "max" || op == "min" {
+            # the side that gives the result gets g; on a tie each side gets half
+            let half = self.e2("mul", self.equal(args[0], args[1])?, num(0.5))?
+            var wa = self.e2("gt", args[0], args[1])?
+            var wb = self.e2("gt", args[1], args[0])?
+            if op == "min" {
+                let t = wa
+                wa = wb
+                wb = t
+            }
+            let _ = self.add_to(args[0], self.e2("mul", g, self.e2("add", wa, half)?)?)?
+            let _ = self.add_to(args[1], self.e2("mul", g, self.e2("add", wb, half)?)?)?
+        } else if op == "where" {
+            if self.wants(args[1]) { let _ = self.add_to(args[1], self.e("where", [args[0], g, num(0.0)], no_attrs())?)? }
+            if self.wants(args[2]) { let _ = self.add_to(args[2], self.e("where", [args[0], num(0.0), g], no_attrs())?)? }
+        } else if op == "neg" {
+            let _ = self.add_to(args[0], self.e1("neg", g)?)?
+        } else if op == "exp" {
+            let _ = self.add_to(args[0], self.e2("mul", g, y)?)?
+        } else if op == "log" {
+            let _ = self.add_to(args[0], self.e2("div", g, args[0])?)?
+        } else if op == "tanh" {
+            let yy = self.e2("mul", y, y)?
+            let _ = self.add_to(args[0], self.e2("mul", g, self.e2("sub", num(1.0), yy)?)?)?
+        } else if op == "sin" {
+            let _ = self.add_to(args[0], self.e2("mul", g, self.e1("cos", args[0])?)?)?
+        } else if op == "cos" {
+            let _ = self.add_to(args[0], self.e1("neg", self.e2("mul", g, self.e1("sin", args[0])?)?)?)?
+        } else if op == "relu" {
+            let _ = self.add_to(args[0], self.e2("mul", g, self.e2("gt", args[0], num(0.0))?)?)?
+        } else if op == "sqrt" {
+            let _ = self.add_to(args[0], self.e2("div", self.e2("mul", g, num(0.5))?, y)?)?
+        } else if op == "recip" {
+            let yy = self.e2("mul", y, y)?
+            let _ = self.add_to(args[0], self.e1("neg", self.e2("mul", g, yy)?)?)?
+        } else if op == "fill" {
+            if self.wants(args[0]) {
+                let flat = self.e("reshape", [g], one_attr("shape", jints([-1])))?
+                let total = self.e("sum", [flat], axis_attrs(0, false))?
+                let _ = self.add_to(args[0], self.reshape(total, self.shape(args[0]))?)?
+            }
+        } else if op == "sum" {
+            let xs = self.shape(args[0])
+            let gk = self.reshape(g, kept(xs, axis))?
+            let _ = self.add_to(args[0], self.expand(gk, xs)?)?
+        } else if op == "maxr" {
+            let xs = self.shape(args[0])
+            let yk = self.reshape(y, kept(xs, axis))?
+            let gk = self.reshape(g, kept(xs, axis))?
+            let mask = self.e2("sub", num(1.0), self.e2("gt", yk, args[0])?)?
+            let count = self.e("sum", [mask], axis_attrs(axis, true))?
+            let _ = self.add_to(args[0], self.e2("mul", mask, self.e2("div", gk, count)?)?)?
+        } else if op == "matmul" {
+            if self.wants(args[0]) {
+                let _ = self.add_to(args[0], self.e2("matmul", g, self.e("transpose", [args[1]], no_attrs())?)?)?
+            }
+            if self.wants(args[1]) {
+                let _ = self.add_to(args[1], self.e2("matmul", self.e("transpose", [args[0]], no_attrs())?, g)?)?
+            }
+        } else if op == "transpose" {
+            var inv: [int] = []
+            for p in perm { inv.push(0) }
+            for i in 0..perm.len() { inv[perm[i]] = i }
+            let _ = self.add_to(args[0], self.e("transpose", [g], one_attr("perm", jints(inv)))?)?
+        } else if op == "reshape" {
+            let _ = self.add_to(args[0], self.reshape(g, self.shape(args[0]))?)?
+        } else if op == "scan" {
+            let _ = self.scan(d, args, axis, g, ys)?
+        } else if op == "gather" {
+            let _ = self.gather(args, axis, g)?
+        } else if op == "all_to_all" {
+            let _ = self.add_to(args[0], self.e("all_to_all", [g], one_attr("axis", ji(axis)))?)?
+        } else if op == "all_reduce_sum" {
+            let _ = self.add_to(args[0], self.e1("all_reduce_sum", g)?)?
+        } else if op == "sum_values" {
+            let _ = self.add_to(args[0], g)?
+        } else if op == "bf16" || op == "fp8_e4m3" || op == "fp8_e5m2" {
+            # Rounding passes the gradient straight through, as tensorwise FP8 training does (a straight-through estimator).
+            let _ = self.add_to(args[0], g)?
+        } else if op == "grad_bf16" {
+            let _ = self.add_to(args[0], self.e1("bf16", g)?)?
+        } else if op == "grad_fp8_e5m2" {
+            let _ = self.add_to(args[0], self.e1("fp8_e5m2", g)?)?
+        } else if op == "gt" || op == "const" {
+            # no gradient
+        } else {
+            return Err("grad: no gradient rule for " + op)
+        }
+        return Ok(true)
+    }
+
+    # h[t] = a[t] h[t-1] + b[t] along axis, h[-1] = 0. With gb[t] = g[t] + a[t+1] gb[t+1] (a reverse scan) the
+    # gradients are gb for b and gb[t] h[t-1] for a. The reverse scan is the forward scan on reversed time: at
+    # reversed step s it decays by a[T-s], so it is gathered with index min(T-s, T-1) (step 0 has nothing before it).
+    fn scan(var self, d: int, args: [kc.A], axis: int, g: kc.A, ys: [int]) -> Result<bool, str> {
+        let n = ys[axis]
+        let t = self.arange(n)?
+        let ax = one_attr("axis", ji(axis))
+        let rev = self.e2("sub", num(float(n - 1)), t)?
+        let dec_i = self.e2("min", self.e2("sub", num(float(n)), t)?, num(float(n - 1)))?
+        let prev_i = self.e2("max", self.e2("sub", t, num(1.0))?, num(0.0))?
+        var mshape: [int] = [n]
+        for k in axis + 1..ys.len() { mshape.push(1) }
+        let first = self.reshape(self.e2("gt", t, num(0.0))?, mshape)?   # 0 at t = 0, where h[t-1] is 0
+        var a = args[0]
+        if !is_val(a) {
+            a = self.expand(self.e("const", [a], one_attr("shape", jints([])))?, ys)?
+        } else {
+            a = self.expand(a, ys)?
+        }
+        let dec = self.e("gather", [a, dec_i], ax)?
+        let grev = self.e("gather", [g, rev], ax)?
+        let acc = self.e("scan", [dec, grev], ax)?
+        let gb = self.e("gather", [acc, rev], ax)?
+        let _ = self.add_to(args[1], gb)?
+        if self.wants(args[0]) {
+            let hprev = self.e2("mul", self.e("gather", [val(d), prev_i], ax)?, first)?
+            let _ = self.add_to(args[0], self.e2("mul", gb, hprev)?)?
+        }
+        return Ok(true)
+    }
+
+    # y = gather(x, idx, axis): x [P.., N, Q..], idx [K..], y [P.., K.., Q..]. Each row of g is added back to the row
+    # it came from: gx = onehot^T @ g, with onehot[k, n] = 1 where idx[k] == n.
+    fn gather(var self, args: [kc.A], axis: int, g: kc.A) -> Result<bool, str> {
+        if !self.wants(args[0]) { return Ok(false) }
+        let xs = self.shape(args[0])
+        let p = kc.prod(kc_part(xs, 0, axis))
+        let n = xs[axis]
+        let q = kc.prod(kc_part(xs, axis + 1, xs.len()))
+        let k = kc.prod(self.shape(args[1]))
+        let col = self.e("reshape", [args[1]], one_attr("shape", jints([k, 1])))?
+        let onehot = self.equal(col, self.arange(n)?)?
+        let g3 = self.e("reshape", [g], one_attr("shape", jints([p, k, q])))?
+        let back = self.e2("matmul", self.e("transpose", [onehot], no_attrs())?, g3)?
+        let _ = self.add_to(args[0], self.reshape(back, xs)?)?
+        return Ok(true)
+    }
+}
+
+fn kc_part(xs: [int], a: int, z: int) -> [int] {
+    var out: [int] = []
+    for i in a..z { out.push(xs[i]) }
+    return out
+}
+
+# shape with the given axis set to 1: a reduction's result with keep=true.
+fn kept(shape: [int], axis: int) -> [int] {
+    var out: [int] = []
+    for i in 0..shape.len() {
+        if i == axis { out.push(1) } else { out.push(shape[i]) }
+    }
+    return out
+}
+
+# `dst = grad(loss, x1, x2, ...)` met while kc.nls builds a block: appends the backward pass to out and binds each
+# destination to the gradient of loss with respect to the matching value.
+pub fn grad(b: kc.Builder, dst: json.Json, args: [json.Json], env: {str: int}, out: [kc.St]) -> Result<bool, str> {
+    let dsts = kc.strs_of(dst)
+    if args.len() < 2 { return Err("grad takes a loss and at least one value to differentiate by") }
+    if dsts.len() != args.len() - 1 {
+        return Err("grad gives " + str(args.len() - 1) + " gradients, " + str(dsts.len()) + " names given")
+    }
+    var ids: [int] = []
+    for a in args {
+        let names = kc.strs_of(a)
+        if names.len() != 1 { return Err("grad takes names, not numbers") }
+        if !env.has(names[0]) { return Err("unknown name '" + names[0] + "'") }
+        ids.push(env[names[0]])
+    }
+    var gr = Grad { b: b, out: out, adj: {}, need: {} }
+    for k in 1..ids.len() { gr.need[ids[k]] = true }
+    gr.mark(out, out.len())   # only values computed from one of x1, x2, ... get a gradient
+    let ls = gr.shape(val(ids[0]))
+    if kc.prod(ls) != 1 {
+        return Err("grad needs a loss that is a single number, got shape " + kc.show_tuple(ls))
+    }
+    let seed = gr.e("const", [num(1.0)], one_attr("shape", jints(ls)))?
+    gr.adj[ids[0]] = id_of(seed)
+    var i = out.len() - 2   # the seed itself is last
+    while i >= 0 {
+        let _ = gr.step(out[i])?
+        i -= 1
+    }
+    for k in 0..dsts.len() {
+        let id = ids[k + 1]
+        if gr.adj.has(id) {
+            env[dsts[k]] = gr.adj[id]
+        } else {
+            env[dsts[k]] = id_of(gr.zeros(gr.shape(val(id)))?)   # loss does not depend on it
+        }
+    }
+    return Ok(true)
+}
+
+# -- writing a built program back as NLZ version 0 ----------------------------------------------------------------
+
+fn vname(id: int) -> str { return "_v" + str(id) }
+
+fn arg_json(a: kc.A) -> json.Json {
+    match a {
+        AV(id) => return json.Json.Str(vname(id))
+        AN(f) => return json.Json.Float(f)
+    }
+}
+
+fn copy_ins(dst: str, src: str) -> json.Json {
+    return json.Json.Arr([json.Json.Str(dst), json.Json.Str("add"), json.Json.Str(src), json.Json.Float(0.0)])
+}
+
+fn write_block(block: [kc.St], vars: [kc.V]) -> [json.Json] {
+    var out: [json.Json] = []
+    for s in block {
+        match s {
+            SCopy(d, src) => out.push(copy_ins(vname(d), vname(src)))
+            SOp(d, op, args, axis, keep, perm) => {
+                var ins: [json.Json] = [json.Json.Str(vname(d)), json.Json.Str(op)]
+                for a in args { ins.push(arg_json(a)) }
+                var attrs: {str: json.Json} = {}
+                if op == "sum" || op == "maxr" {
+                    attrs = axis_attrs(axis, keep)
+                } else if op == "scan" || op == "gather" || op == "all_to_all" {
+                    attrs["axis"] = ji(axis)
+                } else if op == "transpose" {
+                    attrs["perm"] = jints(perm)
+                } else if op == "reshape" || op == "const" {
+                    attrs["shape"] = jints(vars[d - 1].shape)
+                }
+                if attrs.len() > 0 { ins.push(json.Json.Obj(attrs)) }
+                out.push(json.Json.Arr(ins))
+            }
+            SLoop(count, ivar, cvs, fins, body) => {
+                var inner: [json.Json] = [copy_ins(vname(ivar), "i")]   # names the counter, so inner loops keep it
+                for x in write_block(body, vars) { inner.push(x) }
+                var carry: [json.Json] = []
+                for k in 0..cvs.len() {
+                    if fins[k] != cvs[k] { inner.push(copy_ins(vname(cvs[k]), vname(fins[k]))) }
+                    carry.push(json.Json.Str(vname(cvs[k])))
+                }
+                var attrs: {str: json.Json} = {}
+                attrs["carry"] = json.Json.Arr(carry)
+                attrs["body"] = json.Json.Arr(inner)
+                out.push(json.Json.Arr([json.Json.Str("_"), json.Json.Str("loop"), arg_json(count),
+                                        json.Json.Obj(attrs)]))
+            }
+        }
+    }
+    return out
+}
+
+fn uses_grad(body: [json.Json]) -> bool {
+    for ins in body {
+        let xs = kc.list_of(ins)
+        if xs.len() < 2 { continue }
+        let op = kc.strs_of(xs[1])
+        if op.len() == 1 && op[0] == "grad" { return true }
+        if op.len() == 1 && op[0] == "loop" {
+            match xs[xs.len() - 1] {
+                Obj(m) => { if uses_grad(kc.list_of(kc.get(m, "body"))) { return true } }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+# Whether an NLZ program calls grad anywhere, in main or in a word.
+pub fn has_grad(prog: json.Json) -> bool {
+    let p = kc.map_of(prog)
+    if uses_grad(kc.list_of(kc.get(p, "body"))) { return true }
+    let words = kc.map_of(kc.get(p, "words"))
+    for w in words.keys() {
+        if uses_grad(kc.list_of(kc.get(kc.map_of(words[w]), "body"))) { return true }
+    }
+    return false
+}
+
+# A program that calls grad, as NLZ version 0: words inlined, every grad worked out into base operations, values
+# renamed _v1, _v2, ... Inputs and outputs keep their names. It needs every input's shape, as the C back end does.
+pub fn expand(prog: json.Json) -> Result<json.Json, str> {
+    let p = kc.map_of(prog)
+    let shapes = kc.map_of(kc.get(p, "input_shapes"))
+    var b = kc.Builder { words: kc.map_of(kc.get(p, "words")), vars: [] }
+    var env: {str: int} = {}
+    let in_names = kc.strs_of(kc.get(p, "inputs"))
+    var body: [json.Json] = []
+    for name in in_names {
+        if !shapes.has(name) {
+            return Err("grad needs the shape of every input; write " + name + ": [..] in main")
+        }
+        env[name] = b.new_var(kc.ints_of(shapes[name]), "input", name)
+        body.push(copy_ins(vname(env[name]), name))
+    }
+    var stmts: [kc.St] = []
+    let _ = b.body(kc.list_of(kc.get(p, "body")), env, stmts, 0)?
+    for x in write_block(stmts, b.vars) { body.push(x) }
+    let out_names = kc.strs_of(kc.get(p, "outputs"))
+    for name in out_names {
+        if !env.has(name) { return Err("output '" + name + "' is never written") }
+        body.push(copy_ins(name, vname(env[name])))
+    }
+    var res: {str: json.Json} = {}
+    res["nlz"] = ji(0)
+    res["words"] = json.Json.Obj(no_attrs())
+    res["inputs"] = kc.get(p, "inputs")
+    res["body"] = json.Json.Arr(body)
+    res["outputs"] = kc.get(p, "outputs")
+    res["input_shapes"] = json.Json.Obj(shapes)
+    return Ok(json.Json.Obj(res))
+}

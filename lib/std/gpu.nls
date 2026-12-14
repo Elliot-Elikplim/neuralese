@@ -1,0 +1,2396 @@
+# std.gpu: the NVIDIA GPUs on this machine (docs/decisions/0012-gpu.md).
+#
+#   import std.gpu
+#   if gpu.count() == 0 { print(gpu.why()) }
+#   match gpu.device(0) {
+#       Ok(d) => print(d.name + ", " + str(d.memory / (1 << 20)) + " MiB, compute " + d.capability)
+#       Err(e) => print(e)
+#   }
+#
+# The driver library is opened the first time one of these runs; nothing is installed or linked. On a machine with
+# no NVIDIA driver or no GPU, count() is 0 and why() says which.
+#
+# Kernels are functions marked @kernel, started with name.launch(blocks, threads, args...). Tensors move with
+# t.to("cuda"), t.to("cuda:1") and t.to("cpu"). Kernels run in the order they were launched; copying a tensor back
+# to the CPU waits for them, and so does sync(). A failed check in a kernel (an index out of range, an integer
+# overflow) stops the program at that wait with the kernel's line. Streams, events and graphs are below.
+
+extern fn nls_gpu_count() -> int
+extern fn nls_gpu_why() -> str
+extern fn nls_gpu_driver_version() -> int
+extern fn nls_gpu_name(dev: int) -> str
+extern fn nls_gpu_memory(dev: int) -> int
+extern fn nls_gpu_capability(dev: int) -> int
+extern fn nls_gpu_multiprocessors(dev: int) -> int
+extern fn nls_gpu_sync()
+extern fn nls_gpu_cublas() -> bool
+extern fn nls_gpu_device_index(name: str) -> int
+extern fn nls_gpu_stream_new(dev: int) -> int
+extern fn nls_gpu_stream_current(dev: int) -> int
+extern fn nls_gpu_stream_set(dev: int, id: int) -> int
+extern fn nls_gpu_stream_sync(dev: int, id: int)
+extern fn nls_gpu_event_new(dev: int) -> int
+extern fn nls_gpu_event_record(e: int, dev: int, id: int)
+extern fn nls_gpu_stream_wait(dev: int, id: int, e: int)
+extern fn nls_gpu_event_sync(e: int)
+extern fn nls_gpu_event_done(e: int) -> bool
+extern fn nls_gpu_event_ms(a: int, b: int) -> float
+extern fn nls_gpu_capture_begin(dev: int, id: int)
+extern fn nls_gpu_capture_end() -> int
+extern fn nls_gpu_graph_replay(g: int, id: int)
+extern fn nls_gpu_graph_release(g: int)
+extern fn nls_gpu_zeros_like_f32(t: Tensor<f32>) -> Tensor<f32>
+extern fn nls_gpu_zeros_like_f64(t: Tensor<f64>) -> Tensor<f64>
+extern fn nls_gpu_empty_f32(dev: int, shape: [int]) -> Tensor<f32>
+extern fn nls_gpu_empty_bf16(dev: int, shape: [int]) -> Tensor<bf16>
+extern fn nls_gpu_empty_f8e4m3(dev: int, shape: [int]) -> Tensor<f8e4m3>
+extern fn nls_gpu_copy_f32(dst: Tensor<f32>, src: Tensor<f32>)
+extern fn nls_gpu_copy_f64(dst: Tensor<f64>, src: Tensor<f64>)
+
+# One GPU. capability is NVIDIA's compute capability, like "12.0"; memory is in bytes.
+pub struct Device { index: int, name: str, memory: int, capability: str, multiprocessors: int }
+
+# How many GPUs the driver can use; 0 with no driver or no GPU.
+pub fn count() -> int { return nls_gpu_count() }
+
+# Why count() is 0, or "" when it is not.
+pub fn why() -> str { return nls_gpu_why() }
+
+# The driver's CUDA version, like "12.8", or "" with no driver.
+pub fn driver_version() -> str {
+    let v = nls_gpu_driver_version()
+    if v == 0 { return "" }
+    return str(v / 1000) + "." + str(v % 1000 / 10)
+}
+
+# GPU i, as "cuda:i" names it.
+pub fn device(i: int) -> Result<Device, str> {
+    let n = count()
+    if n == 0 { return Err("no GPU can be used: " + why()) }
+    if i < 0 || i >= n {
+        var s = "s"
+        if n == 1 { s = "" }
+        return Err("there is no cuda:" + str(i) + "; this machine has " + str(n) + " GPU" + s)
+    }
+    let cc = nls_gpu_capability(i)
+    return Ok(Device { index: i, name: nls_gpu_name(i), memory: nls_gpu_memory(i),
+                       capability: str(cc / 10) + "." + str(cc % 10), multiprocessors: nls_gpu_multiprocessors(i) })
+}
+
+# Wait for every kernel launched so far, and stop the program if one of them failed a check.
+pub fn sync() { nls_gpu_sync() }
+
+# What t.matmul on the GPU runs on: "cuBLAS" when NVIDIA's library was found (NLS_CUDA_LIBS, the system, the CUDA
+# toolkit's folder or a Python environment) and NLS_CUBLAS is not "off", otherwise "std.gpu" (the kernels below).
+pub fn matmul_library() -> str {
+    if nls_gpu_cublas() { return "cuBLAS" }
+    return "std.gpu"
+}
+
+# -- streams, events and graphs (docs/decisions/0015-streams-graphs.md) ------------------------------------------
+#
+#   let s = gpu.stream("cuda")
+#   let w = s.capture(fn() { y = step(x) })          # recorded, not run
+#   for i in 0..100 { gpu.copy_f32(x, batch(i)); w.replay() }
+#
+# Each GPU has a current stream that kernels, matrix products, copies on the GPU and collectives go on; at first it
+# is the GPU's default stream. Work on one stream runs in the order it was sent; work on two streams may overlap. A
+# stream made here waits for the default stream and the default stream for it, so moving a tensor to the CPU, which
+# waits for the whole GPU, still sees every result. Events order streams against each other and time them.
+
+# A queue of work on one GPU. id 0 is the GPU's default stream.
+pub struct Stream { dev: int, id: int }
+
+# A point in a stream's work, to wait for or to time.
+pub struct Event { dev: int, id: int }
+
+# Work recorded once with capture and run again with replay, without the CPU sending each step.
+pub struct Graph { dev: int, id: int }
+
+# A new stream on device ("cuda" or "cuda:N").
+pub fn stream(device: str) -> Stream {
+    let d = nls_gpu_device_index(device)
+    return Stream { dev: d, id: nls_gpu_stream_new(d) }
+}
+
+# The default stream of device.
+pub fn default_stream(device: str) -> Stream { return Stream { dev: nls_gpu_device_index(device), id: 0 } }
+
+# The stream work for device goes on now.
+pub fn current_stream(device: str) -> Stream {
+    let d = nls_gpu_device_index(device)
+    return Stream { dev: d, id: nls_gpu_stream_current(d) }
+}
+
+# Run work with s as its GPU's current stream, then put the one before back.
+pub fn on(s: Stream, work: fn()) {
+    let was = nls_gpu_stream_set(s.dev, s.id)
+    work()
+    nls_gpu_stream_set(s.dev, was)
+}
+
+# Record what work sends to s's GPU into a graph instead of running it. s must be a stream made with stream(), and
+# work may only use that GPU, on s: no copies to or from the CPU, no waiting, no kernels on CPU tensors. Tensors work
+# makes or uses stay allocated until the graph is released, and each replay reads and writes the same memory: give a
+# graph new inputs by copying them into the tensors it reads (copy_f32), and read its results from the tensors it
+# wrote.
+pub fn capture(s: Stream, work: fn()) -> Graph {
+    nls_gpu_capture_begin(s.dev, s.id)
+    let was = nls_gpu_stream_set(s.dev, s.id)
+    work()
+    let g = nls_gpu_capture_end()
+    nls_gpu_stream_set(s.dev, was)
+    return Graph { dev: s.dev, id: g }
+}
+
+# A new event on device, to record on its streams.
+pub fn event(device: str) -> Event {
+    let d = nls_gpu_device_index(device)
+    return Event { dev: d, id: nls_gpu_event_new(d) }
+}
+
+# Zeros shaped like t, on t's device, cleared on the current stream (so they can be made inside capture).
+pub fn zeros_like_f32(t: Tensor<f32>) -> Tensor<f32> { return nls_gpu_zeros_like_f32(t) }
+pub fn zeros_like_f64(t: Tensor<f64>) -> Tensor<f64> { return nls_gpu_zeros_like_f64(t) }
+
+# A new tensor of the given shape on a device ("cpu" or "cuda:N"), for kernels that write every element: on a GPU its
+# memory is not cleared first; on the CPU it is zeros.
+pub fn empty_f32(shape: [int], device: str) -> Tensor<f32> { return nls_gpu_empty_f32(device_number(device), shape) }
+pub fn empty_bf16(shape: [int], device: str) -> Tensor<bf16> { return nls_gpu_empty_bf16(device_number(device), shape) }
+pub fn empty_f8e4m3(shape: [int], device: str) -> Tensor<f8e4m3> {
+    return nls_gpu_empty_f8e4m3(device_number(device), shape)
+}
+
+# -1 for "cpu", N for "cuda:N".
+fn device_number(device: str) -> int {
+    if device == "cpu" { return -1 }
+    return nls_gpu_device_index(device)
+}
+
+# Copy src into dst, a GPU tensor of the same shape, on the current stream. src is on the CPU or on dst's GPU; from
+# the CPU it cannot be inside capture.
+pub fn copy_f32(dst: Tensor<f32>, src: Tensor<f32>) { nls_gpu_copy_f32(dst, src) }
+pub fn copy_f64(dst: Tensor<f64>, src: Tensor<f64>) { nls_gpu_copy_f64(dst, src) }
+
+impl Stream {
+    # "cuda:N"
+    pub fn device(self) -> str { return "cuda:" + str(self.dev) }
+
+    # Wait for the work sent to this stream (for the default stream, the whole GPU), and stop the program if a
+    # kernel failed a check.
+    pub fn sync(self) { nls_gpu_stream_sync(self.dev, self.id) }
+
+    # Mark e at this point of the stream: e is done once everything sent before it is.
+    pub fn record(self, e: Event) { nls_gpu_event_record(e.id, self.dev, self.id) }
+
+    # Work sent to this stream from now on starts after e.
+    pub fn wait(self, e: Event) { nls_gpu_stream_wait(self.dev, self.id, e.id) }
+
+    # Record a graph from this stream: capture(self, work).
+    pub fn capture(self, work: fn()) -> Graph { return capture(self, work) }
+}
+
+impl Event {
+    # Wait until the event is done.
+    pub fn sync(self) { nls_gpu_event_sync(self.id) }
+
+    # Whether the event is done, without waiting. An event never recorded is done.
+    pub fn done(self) -> bool { return nls_gpu_event_done(self.id) }
+
+    # Milliseconds of GPU time from start to this event; waits for both.
+    pub fn ms_since(self, start: Event) -> float { return nls_gpu_event_ms(start.id, self.id) }
+}
+
+impl Graph {
+    # Run the graph on its GPU's current stream.
+    pub fn replay(self) { nls_gpu_graph_replay(self.id, nls_gpu_stream_current(self.dev)) }
+
+    # Run the graph on s, a stream of the same GPU.
+    pub fn replay_on(self, s: Stream) { nls_gpu_graph_replay(self.id, s.id) }
+
+    # Free the graph and the memory only it was keeping. It cannot be replayed after.
+    pub fn release(self) { nls_gpu_graph_release(self.id) }
+}
+
+# Matrix products for t.matmul on the GPU: what it runs when cuBLAS is not found or NLS_CUBLAS is "off", and what is
+# measured against cuBLAS (docs/decisions/0016-own-gemm.md). The runtime launches these itself with 16 x 16 threads
+# per block, and the compiler adds this module to every program that uses the GPU so that they are there.
+#
+# A block works out a 64 x 64 tile of c, each thread a 4 x 4 piece of it (rows ty, ty + 16, ty + 32, ty + 48, columns
+# likewise from tx), so a thread reads 8 values from the shared tiles for 16 multiply-adds. Along k the block steps
+# 16 at a time: its 256 threads copy a 64 x 16 piece of a and a 16 x 64 piece of b into shared memory (4 values
+# each, neighbouring threads reading neighbouring addresses), wait, multiply, and wait again. a's piece is stored
+# with k outermost and rows 65 apart, so the threads writing one k column hit different banks. Values past the edges
+# of a and b are stored as 0, so a ragged edge needs no second code path. Each element of c is the fma of its k
+# products in order, rounded once per step, so the result does not depend on the tile sizes.
+#
+# Blocks loop over tiles and batches by the grid's size, so any shape fits the grid's limits. c is m x n per batch;
+# sa and sb are how far apart the batches of a and b are (0 when a side has no batch axes).
+@kernel
+pub fn matmul_f32(a: Tensor<f32>, b: Tensor<f32>, c: Tensor<f32>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f32> = shared(1040)     # a's tile: 16 values of k by 64 rows, each k's row 65 long
+    let tb: Shared<f32> = shared(1024)     # b's tile: 16 values of k by 64 columns
+    let tx = thread_id(0) & 15   # the runtime launches 16 x 16 blocks (nls_gpu.h); the mask proves every tile index in range
+    let ty = thread_id(1) & 15
+    let t = ty * 16 + tx
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00: f32 = 0.0
+                var c01: f32 = 0.0
+                var c02: f32 = 0.0
+                var c03: f32 = 0.0
+                var c10: f32 = 0.0
+                var c11: f32 = 0.0
+                var c12: f32 = 0.0
+                var c13: f32 = 0.0
+                var c20: f32 = 0.0
+                var c21: f32 = 0.0
+                var c22: f32 = 0.0
+                var c23: f32 = 0.0
+                var c30: f32 = 0.0
+                var c31: f32 = 0.0
+                var c32: f32 = 0.0
+                var c33: f32 = 0.0
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..4 {
+                        let e = t + 256 * q
+                        let r = e / 16
+                        let ka = e % 16
+                        var va: f32 = 0.0
+                        if i0 + r < m && k0 + ka < k { va = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        ta[ka * 65 + r] = va
+                        let kb = e / 64
+                        let s = e % 64
+                        var vb: f32 = 0.0
+                        if k0 + kb < k && j0 + s < n { vb = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        tb[kb * 64 + s] = vb
+                    }
+                    barrier()
+                    for kk in 0..16 {
+                        let a0 = ta[kk * 65 + ty + 0]
+                        let a1 = ta[kk * 65 + ty + 16]
+                        let a2 = ta[kk * 65 + ty + 32]
+                        let a3 = ta[kk * 65 + ty + 48]
+                        let b0 = tb[kk * 64 + tx + 0]
+                        let b1 = tb[kk * 64 + tx + 16]
+                        let b2 = tb[kk * 64 + tx + 32]
+                        let b3 = tb[kk * 64 + tx + 48]
+                        c00 = fma(a0, b0, c00)
+                        c01 = fma(a0, b1, c01)
+                        c02 = fma(a0, b2, c02)
+                        c03 = fma(a0, b3, c03)
+                        c10 = fma(a1, b0, c10)
+                        c11 = fma(a1, b1, c11)
+                        c12 = fma(a1, b2, c12)
+                        c13 = fma(a1, b3, c13)
+                        c20 = fma(a2, b0, c20)
+                        c21 = fma(a2, b1, c21)
+                        c22 = fma(a2, b2, c22)
+                        c23 = fma(a2, b3, c23)
+                        c30 = fma(a3, b0, c30)
+                        c31 = fma(a3, b1, c31)
+                        c32 = fma(a3, b2, c32)
+                        c33 = fma(a3, b3, c33)
+                    }
+                    barrier()
+                    k0 += 16
+                }
+                let r0 = i0 + ty + 0
+                let r1 = i0 + ty + 16
+                let r2 = i0 + ty + 32
+                let r3 = i0 + ty + 48
+                let s0 = j0 + tx + 0
+                let s1 = j0 + tx + 16
+                let s2 = j0 + tx + 32
+                let s3 = j0 + tx + 48
+                if r0 < m && s0 < n { c[(z * m + r0) * n + s0] = c00 }
+                if r0 < m && s1 < n { c[(z * m + r0) * n + s1] = c01 }
+                if r0 < m && s2 < n { c[(z * m + r0) * n + s2] = c02 }
+                if r0 < m && s3 < n { c[(z * m + r0) * n + s3] = c03 }
+                if r1 < m && s0 < n { c[(z * m + r1) * n + s0] = c10 }
+                if r1 < m && s1 < n { c[(z * m + r1) * n + s1] = c11 }
+                if r1 < m && s2 < n { c[(z * m + r1) * n + s2] = c12 }
+                if r1 < m && s3 < n { c[(z * m + r1) * n + s3] = c13 }
+                if r2 < m && s0 < n { c[(z * m + r2) * n + s0] = c20 }
+                if r2 < m && s1 < n { c[(z * m + r2) * n + s1] = c21 }
+                if r2 < m && s2 < n { c[(z * m + r2) * n + s2] = c22 }
+                if r2 < m && s3 < n { c[(z * m + r2) * n + s3] = c23 }
+                if r3 < m && s0 < n { c[(z * m + r3) * n + s0] = c30 }
+                if r3 < m && s1 < n { c[(z * m + r3) * n + s1] = c31 }
+                if r3 < m && s2 < n { c[(z * m + r3) * n + s2] = c32 }
+                if r3 < m && s3 < n { c[(z * m + r3) * n + s3] = c33 }
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+@kernel
+pub fn matmul_f64(a: Tensor<f64>, b: Tensor<f64>, c: Tensor<f64>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f64> = shared(1040)     # a's tile: 16 values of k by 64 rows, each k's row 65 long
+    let tb: Shared<f64> = shared(1024)     # b's tile: 16 values of k by 64 columns
+    let tx = thread_id(0) & 15   # the runtime launches 16 x 16 blocks (nls_gpu.h); the mask proves every tile index in range
+    let ty = thread_id(1) & 15
+    let t = ty * 16 + tx
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = 0.0
+                var c01 = 0.0
+                var c02 = 0.0
+                var c03 = 0.0
+                var c10 = 0.0
+                var c11 = 0.0
+                var c12 = 0.0
+                var c13 = 0.0
+                var c20 = 0.0
+                var c21 = 0.0
+                var c22 = 0.0
+                var c23 = 0.0
+                var c30 = 0.0
+                var c31 = 0.0
+                var c32 = 0.0
+                var c33 = 0.0
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..4 {
+                        let e = t + 256 * q
+                        let r = e / 16
+                        let ka = e % 16
+                        var va = 0.0
+                        if i0 + r < m && k0 + ka < k { va = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        ta[ka * 65 + r] = va
+                        let kb = e / 64
+                        let s = e % 64
+                        var vb = 0.0
+                        if k0 + kb < k && j0 + s < n { vb = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        tb[kb * 64 + s] = vb
+                    }
+                    barrier()
+                    for kk in 0..16 {
+                        let a0 = ta[kk * 65 + ty + 0]
+                        let a1 = ta[kk * 65 + ty + 16]
+                        let a2 = ta[kk * 65 + ty + 32]
+                        let a3 = ta[kk * 65 + ty + 48]
+                        let b0 = tb[kk * 64 + tx + 0]
+                        let b1 = tb[kk * 64 + tx + 16]
+                        let b2 = tb[kk * 64 + tx + 32]
+                        let b3 = tb[kk * 64 + tx + 48]
+                        c00 = fma(a0, b0, c00)
+                        c01 = fma(a0, b1, c01)
+                        c02 = fma(a0, b2, c02)
+                        c03 = fma(a0, b3, c03)
+                        c10 = fma(a1, b0, c10)
+                        c11 = fma(a1, b1, c11)
+                        c12 = fma(a1, b2, c12)
+                        c13 = fma(a1, b3, c13)
+                        c20 = fma(a2, b0, c20)
+                        c21 = fma(a2, b1, c21)
+                        c22 = fma(a2, b2, c22)
+                        c23 = fma(a2, b3, c23)
+                        c30 = fma(a3, b0, c30)
+                        c31 = fma(a3, b1, c31)
+                        c32 = fma(a3, b2, c32)
+                        c33 = fma(a3, b3, c33)
+                    }
+                    barrier()
+                    k0 += 16
+                }
+                let r0 = i0 + ty + 0
+                let r1 = i0 + ty + 16
+                let r2 = i0 + ty + 32
+                let r3 = i0 + ty + 48
+                let s0 = j0 + tx + 0
+                let s1 = j0 + tx + 16
+                let s2 = j0 + tx + 32
+                let s3 = j0 + tx + 48
+                if r0 < m && s0 < n { c[(z * m + r0) * n + s0] = c00 }
+                if r0 < m && s1 < n { c[(z * m + r0) * n + s1] = c01 }
+                if r0 < m && s2 < n { c[(z * m + r0) * n + s2] = c02 }
+                if r0 < m && s3 < n { c[(z * m + r0) * n + s3] = c03 }
+                if r1 < m && s0 < n { c[(z * m + r1) * n + s0] = c10 }
+                if r1 < m && s1 < n { c[(z * m + r1) * n + s1] = c11 }
+                if r1 < m && s2 < n { c[(z * m + r1) * n + s2] = c12 }
+                if r1 < m && s3 < n { c[(z * m + r1) * n + s3] = c13 }
+                if r2 < m && s0 < n { c[(z * m + r2) * n + s0] = c20 }
+                if r2 < m && s1 < n { c[(z * m + r2) * n + s1] = c21 }
+                if r2 < m && s2 < n { c[(z * m + r2) * n + s2] = c22 }
+                if r2 < m && s3 < n { c[(z * m + r2) * n + s3] = c23 }
+                if r3 < m && s0 < n { c[(z * m + r3) * n + s0] = c30 }
+                if r3 < m && s1 < n { c[(z * m + r3) * n + s1] = c31 }
+                if r3 < m && s2 < n { c[(z * m + r3) * n + s2] = c32 }
+                if r3 < m && s3 < n { c[(z * m + r3) * n + s3] = c33 }
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# a.matmul(b) on GPU tensors of a narrow float type, with tensor cores (docs/decisions/0031-gpu-narrow-matmul.md):
+# each block makes a 64 x 64 tile of c with 128 threads, 4 warps of 32 x 32 each, as 2 x 4 tensor-core tiles of
+# 16 x 8, k in steps of 32. The products are added in f32 and rounded once to c's type when c is stored. Values past
+# the edges of a and b are stored as 0, and c's tile goes through shared f32, so ragged edges need no second code
+# path. Blocks loop over tiles and batches by the grid's size, so any shape fits the grid's limits; sa and sb are how
+# far apart the batches of a and b are (0 when a side has no batch axes). f16 and bf16 need compute capability 8.0,
+# FP8 8.9; the runtime launches these only there.
+@kernel
+pub fn matmul_f16(a: Tensor<f16>, b: Tensor<f16>, c: Tensor<f16>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f16> = shared(2560)        # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<f16> = shared(2304)        # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tc: Shared<f32> = shared(4352)      # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 40 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n { tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        else { tb[kb * 72 + s] = 0.0 }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n { c[(z * m + i0 + r) * n + j0 + s] = tc[r * 68 + s] }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+
+@kernel
+pub fn matmul_bf16(a: Tensor<bf16>, b: Tensor<bf16>, c: Tensor<bf16>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<bf16> = shared(2560)        # a's tile: 64 rows of 32 k, rows 40 long (80 bytes, 16-byte aligned)
+    let tb: Shared<bf16> = shared(2304)        # b's tile: 32 k of 64 columns, rows 72 long (144 bytes)
+    let tc: Shared<f32> = shared(4352)      # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 40 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 40 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n { tb[kb * 72 + s] = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        else { tb[kb * 72 + s] = 0.0 }
+                    }
+                    barrier()
+                    for h in 0..2 {
+                        let kk = h * 16
+                        let a0 = frag_a(ta, wr, kk, 40)
+                        let a1 = frag_a(ta, wr + 16, kk, 40)
+                        let b0 = frag_b(tb, kk, wc, 72)
+                        let b1 = frag_b(tb, kk, wc + 8, 72)
+                        let b2 = frag_b(tb, kk, wc + 16, 72)
+                        let b3 = frag_b(tb, kk, wc + 24, 72)
+                        c00 = mma(a0, b0, c00)
+                        c01 = mma(a0, b1, c01)
+                        c02 = mma(a0, b2, c02)
+                        c03 = mma(a0, b3, c03)
+                        c10 = mma(a1, b0, c10)
+                        c11 = mma(a1, b1, c11)
+                        c12 = mma(a1, b2, c12)
+                        c13 = mma(a1, b3, c13)
+                    }
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n { c[(z * m + i0 + r) * n + j0 + s] = tc[r * 68 + s] }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+
+@kernel
+pub fn matmul_f8e4m3(a: Tensor<f8e4m3>, b: Tensor<f8e4m3>, c: Tensor<f8e4m3>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f8e4m3> = shared(3072)        # a's tile: 64 rows of 32 k, rows 48 long (16-byte aligned)
+    let tb: Shared<f8e4m3> = shared(3072)        # b's tile transposed: 64 columns of 32 k, rows 48 long
+    let tc: Shared<f32> = shared(4352)      # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 48 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 48 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n { tb[s * 48 + kb] = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        else { tb[s * 48 + kb] = 0.0 }
+                    }
+                    barrier()
+                    let a0 = frag_a(ta, wr, 0, 48)
+                    let a1 = frag_a(ta, wr + 16, 0, 48)
+                    let b0 = frag_bt(tb, wc, 0, 48)
+                    let b1 = frag_bt(tb, wc + 8, 0, 48)
+                    let b2 = frag_bt(tb, wc + 16, 0, 48)
+                    let b3 = frag_bt(tb, wc + 24, 0, 48)
+                    c00 = mma(a0, b0, c00)
+                    c01 = mma(a0, b1, c01)
+                    c02 = mma(a0, b2, c02)
+                    c03 = mma(a0, b3, c03)
+                    c10 = mma(a1, b0, c10)
+                    c11 = mma(a1, b1, c11)
+                    c12 = mma(a1, b2, c12)
+                    c13 = mma(a1, b3, c13)
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n { c[(z * m + i0 + r) * n + j0 + s] = tc[r * 68 + s] }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+
+@kernel
+pub fn matmul_f8e5m2(a: Tensor<f8e5m2>, b: Tensor<f8e5m2>, c: Tensor<f8e5m2>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f8e5m2> = shared(3072)        # a's tile: 64 rows of 32 k, rows 48 long (16-byte aligned)
+    let tb: Shared<f8e5m2> = shared(3072)        # b's tile transposed: 64 columns of 32 k, rows 48 long
+    let tc: Shared<f32> = shared(4352)      # c's tile, rows 68 long
+    let t = thread_id(0)
+    let w = t / 32
+    let wr = (w / 2) * 32
+    let wc = (w % 2) * 32
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 64 < m {
+            var bj = block_id(0)
+            while bj * 64 < n {
+                let i0 = bi * 64
+                let j0 = bj * 64
+                var c00 = frag_zero()
+                var c01 = frag_zero()
+                var c02 = frag_zero()
+                var c03 = frag_zero()
+                var c10 = frag_zero()
+                var c11 = frag_zero()
+                var c12 = frag_zero()
+                var c13 = frag_zero()
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..16 {
+                        let e = t + 128 * q
+                        let r = e / 32
+                        let ka = e % 32
+                        if i0 + r < m && k0 + ka < k { ta[r * 48 + ka] = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        else { ta[r * 48 + ka] = 0.0 }
+                        let kb = e / 64
+                        let s = e % 64
+                        if k0 + kb < k && j0 + s < n { tb[s * 48 + kb] = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        else { tb[s * 48 + kb] = 0.0 }
+                    }
+                    barrier()
+                    let a0 = frag_a(ta, wr, 0, 48)
+                    let a1 = frag_a(ta, wr + 16, 0, 48)
+                    let b0 = frag_bt(tb, wc, 0, 48)
+                    let b1 = frag_bt(tb, wc + 8, 0, 48)
+                    let b2 = frag_bt(tb, wc + 16, 0, 48)
+                    let b3 = frag_bt(tb, wc + 24, 0, 48)
+                    c00 = mma(a0, b0, c00)
+                    c01 = mma(a0, b1, c01)
+                    c02 = mma(a0, b2, c02)
+                    c03 = mma(a0, b3, c03)
+                    c10 = mma(a1, b0, c10)
+                    c11 = mma(a1, b1, c11)
+                    c12 = mma(a1, b2, c12)
+                    c13 = mma(a1, b3, c13)
+                    barrier()
+                    k0 += 32
+                }
+                frag_store(tc, c00, wr, wc, 68)
+                frag_store(tc, c01, wr, wc + 8, 68)
+                frag_store(tc, c02, wr, wc + 16, 68)
+                frag_store(tc, c03, wr, wc + 24, 68)
+                frag_store(tc, c10, wr + 16, wc, 68)
+                frag_store(tc, c11, wr + 16, wc + 8, 68)
+                frag_store(tc, c12, wr + 16, wc + 16, 68)
+                frag_store(tc, c13, wr + 16, wc + 24, 68)
+                barrier()
+                for q in 0..32 {
+                    let e = t + 128 * q
+                    let r = e / 64
+                    let s = e % 64
+                    if i0 + r < m && j0 + s < n { c[(z * m + i0 + r) * n + j0 + s] = tc[r * 68 + s] }
+                }
+                barrier()
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# The same product with 128 x 128 tiles of c, for products large enough to fill the GPU with them (the runtime
+# chooses): each thread works out an 8 x 8 piece (rows ty + 16 i, columns tx + 16 j), so it reads 16 values from the
+# shared tiles for 64 multiply-adds, twice the work per read of the 64 x 64 kernel. k steps 8 at a time; a's piece is
+# stored with rows 129 apart. Each element of c is still the fma of its k products in order, so both kernels give
+# the same bits.
+@kernel
+pub fn matmul_f32_t128(a: Tensor<f32>, b: Tensor<f32>, c: Tensor<f32>, m: int, n: int, k: int, sa: int, sb: int, batch: int) {
+    let ta: Shared<f32> = shared(1032)     # a's tile: 8 values of k by 128 rows, each k's row 129 long
+    let tb: Shared<f32> = shared(1024)     # b's tile: 8 values of k by 128 columns
+    let tx = thread_id(0) & 15   # the runtime launches 16 x 16 blocks (nls_gpu.h); the mask proves every tile index in range
+    let ty = thread_id(1) & 15
+    let t = ty * 16 + tx
+    var z = block_id(2)
+    while z < batch {
+        var bi = block_id(1)
+        while bi * 128 < m {
+            var bj = block_id(0)
+            while bj * 128 < n {
+                let i0 = bi * 128
+                let j0 = bj * 128
+                var c00: f32 = 0.0
+                var c01: f32 = 0.0
+                var c02: f32 = 0.0
+                var c03: f32 = 0.0
+                var c04: f32 = 0.0
+                var c05: f32 = 0.0
+                var c06: f32 = 0.0
+                var c07: f32 = 0.0
+                var c10: f32 = 0.0
+                var c11: f32 = 0.0
+                var c12: f32 = 0.0
+                var c13: f32 = 0.0
+                var c14: f32 = 0.0
+                var c15: f32 = 0.0
+                var c16: f32 = 0.0
+                var c17: f32 = 0.0
+                var c20: f32 = 0.0
+                var c21: f32 = 0.0
+                var c22: f32 = 0.0
+                var c23: f32 = 0.0
+                var c24: f32 = 0.0
+                var c25: f32 = 0.0
+                var c26: f32 = 0.0
+                var c27: f32 = 0.0
+                var c30: f32 = 0.0
+                var c31: f32 = 0.0
+                var c32: f32 = 0.0
+                var c33: f32 = 0.0
+                var c34: f32 = 0.0
+                var c35: f32 = 0.0
+                var c36: f32 = 0.0
+                var c37: f32 = 0.0
+                var c40: f32 = 0.0
+                var c41: f32 = 0.0
+                var c42: f32 = 0.0
+                var c43: f32 = 0.0
+                var c44: f32 = 0.0
+                var c45: f32 = 0.0
+                var c46: f32 = 0.0
+                var c47: f32 = 0.0
+                var c50: f32 = 0.0
+                var c51: f32 = 0.0
+                var c52: f32 = 0.0
+                var c53: f32 = 0.0
+                var c54: f32 = 0.0
+                var c55: f32 = 0.0
+                var c56: f32 = 0.0
+                var c57: f32 = 0.0
+                var c60: f32 = 0.0
+                var c61: f32 = 0.0
+                var c62: f32 = 0.0
+                var c63: f32 = 0.0
+                var c64: f32 = 0.0
+                var c65: f32 = 0.0
+                var c66: f32 = 0.0
+                var c67: f32 = 0.0
+                var c70: f32 = 0.0
+                var c71: f32 = 0.0
+                var c72: f32 = 0.0
+                var c73: f32 = 0.0
+                var c74: f32 = 0.0
+                var c75: f32 = 0.0
+                var c76: f32 = 0.0
+                var c77: f32 = 0.0
+                var k0 = 0
+                while k0 < k {
+                    for q in 0..4 {
+                        let e = t + 256 * q
+                        let r = e / 8
+                        let ka = e % 8
+                        var va: f32 = 0.0
+                        if i0 + r < m && k0 + ka < k { va = a[z * sa + (i0 + r) * k + k0 + ka] }
+                        ta[ka * 129 + r] = va
+                        let kb = e / 128
+                        let s = e % 128
+                        var vb: f32 = 0.0
+                        if k0 + kb < k && j0 + s < n { vb = b[z * sb + (k0 + kb) * n + j0 + s] }
+                        tb[kb * 128 + s] = vb
+                    }
+                    barrier()
+                    for kk in 0..8 {
+                        let a0 = ta[kk * 129 + ty + 0]
+                        let a1 = ta[kk * 129 + ty + 16]
+                        let a2 = ta[kk * 129 + ty + 32]
+                        let a3 = ta[kk * 129 + ty + 48]
+                        let a4 = ta[kk * 129 + ty + 64]
+                        let a5 = ta[kk * 129 + ty + 80]
+                        let a6 = ta[kk * 129 + ty + 96]
+                        let a7 = ta[kk * 129 + ty + 112]
+                        let b0 = tb[kk * 128 + tx + 0]
+                        let b1 = tb[kk * 128 + tx + 16]
+                        let b2 = tb[kk * 128 + tx + 32]
+                        let b3 = tb[kk * 128 + tx + 48]
+                        let b4 = tb[kk * 128 + tx + 64]
+                        let b5 = tb[kk * 128 + tx + 80]
+                        let b6 = tb[kk * 128 + tx + 96]
+                        let b7 = tb[kk * 128 + tx + 112]
+                        c00 = fma(a0, b0, c00)
+                        c01 = fma(a0, b1, c01)
+                        c02 = fma(a0, b2, c02)
+                        c03 = fma(a0, b3, c03)
+                        c04 = fma(a0, b4, c04)
+                        c05 = fma(a0, b5, c05)
+                        c06 = fma(a0, b6, c06)
+                        c07 = fma(a0, b7, c07)
+                        c10 = fma(a1, b0, c10)
+                        c11 = fma(a1, b1, c11)
+                        c12 = fma(a1, b2, c12)
+                        c13 = fma(a1, b3, c13)
+                        c14 = fma(a1, b4, c14)
+                        c15 = fma(a1, b5, c15)
+                        c16 = fma(a1, b6, c16)
+                        c17 = fma(a1, b7, c17)
+                        c20 = fma(a2, b0, c20)
+                        c21 = fma(a2, b1, c21)
+                        c22 = fma(a2, b2, c22)
+                        c23 = fma(a2, b3, c23)
+                        c24 = fma(a2, b4, c24)
+                        c25 = fma(a2, b5, c25)
+                        c26 = fma(a2, b6, c26)
+                        c27 = fma(a2, b7, c27)
+                        c30 = fma(a3, b0, c30)
+                        c31 = fma(a3, b1, c31)
+                        c32 = fma(a3, b2, c32)
+                        c33 = fma(a3, b3, c33)
+                        c34 = fma(a3, b4, c34)
+                        c35 = fma(a3, b5, c35)
+                        c36 = fma(a3, b6, c36)
+                        c37 = fma(a3, b7, c37)
+                        c40 = fma(a4, b0, c40)
+                        c41 = fma(a4, b1, c41)
+                        c42 = fma(a4, b2, c42)
+                        c43 = fma(a4, b3, c43)
+                        c44 = fma(a4, b4, c44)
+                        c45 = fma(a4, b5, c45)
+                        c46 = fma(a4, b6, c46)
+                        c47 = fma(a4, b7, c47)
+                        c50 = fma(a5, b0, c50)
+                        c51 = fma(a5, b1, c51)
+                        c52 = fma(a5, b2, c52)
+                        c53 = fma(a5, b3, c53)
+                        c54 = fma(a5, b4, c54)
+                        c55 = fma(a5, b5, c55)
+                        c56 = fma(a5, b6, c56)
+                        c57 = fma(a5, b7, c57)
+                        c60 = fma(a6, b0, c60)
+                        c61 = fma(a6, b1, c61)
+                        c62 = fma(a6, b2, c62)
+                        c63 = fma(a6, b3, c63)
+                        c64 = fma(a6, b4, c64)
+                        c65 = fma(a6, b5, c65)
+                        c66 = fma(a6, b6, c66)
+                        c67 = fma(a6, b7, c67)
+                        c70 = fma(a7, b0, c70)
+                        c71 = fma(a7, b1, c71)
+                        c72 = fma(a7, b2, c72)
+                        c73 = fma(a7, b3, c73)
+                        c74 = fma(a7, b4, c74)
+                        c75 = fma(a7, b5, c75)
+                        c76 = fma(a7, b6, c76)
+                        c77 = fma(a7, b7, c77)
+                    }
+                    barrier()
+                    k0 += 8
+                }
+                let r0 = i0 + ty + 0
+                let r1 = i0 + ty + 16
+                let r2 = i0 + ty + 32
+                let r3 = i0 + ty + 48
+                let r4 = i0 + ty + 64
+                let r5 = i0 + ty + 80
+                let r6 = i0 + ty + 96
+                let r7 = i0 + ty + 112
+                let s0 = j0 + tx + 0
+                let s1 = j0 + tx + 16
+                let s2 = j0 + tx + 32
+                let s3 = j0 + tx + 48
+                let s4 = j0 + tx + 64
+                let s5 = j0 + tx + 80
+                let s6 = j0 + tx + 96
+                let s7 = j0 + tx + 112
+                if r0 < m {
+                    let row0 = (z * m + r0) * n
+                    if s0 < n { c[row0 + s0] = c00 }
+                    if s1 < n { c[row0 + s1] = c01 }
+                    if s2 < n { c[row0 + s2] = c02 }
+                    if s3 < n { c[row0 + s3] = c03 }
+                    if s4 < n { c[row0 + s4] = c04 }
+                    if s5 < n { c[row0 + s5] = c05 }
+                    if s6 < n { c[row0 + s6] = c06 }
+                    if s7 < n { c[row0 + s7] = c07 }
+                }
+                if r1 < m {
+                    let row1 = (z * m + r1) * n
+                    if s0 < n { c[row1 + s0] = c10 }
+                    if s1 < n { c[row1 + s1] = c11 }
+                    if s2 < n { c[row1 + s2] = c12 }
+                    if s3 < n { c[row1 + s3] = c13 }
+                    if s4 < n { c[row1 + s4] = c14 }
+                    if s5 < n { c[row1 + s5] = c15 }
+                    if s6 < n { c[row1 + s6] = c16 }
+                    if s7 < n { c[row1 + s7] = c17 }
+                }
+                if r2 < m {
+                    let row2 = (z * m + r2) * n
+                    if s0 < n { c[row2 + s0] = c20 }
+                    if s1 < n { c[row2 + s1] = c21 }
+                    if s2 < n { c[row2 + s2] = c22 }
+                    if s3 < n { c[row2 + s3] = c23 }
+                    if s4 < n { c[row2 + s4] = c24 }
+                    if s5 < n { c[row2 + s5] = c25 }
+                    if s6 < n { c[row2 + s6] = c26 }
+                    if s7 < n { c[row2 + s7] = c27 }
+                }
+                if r3 < m {
+                    let row3 = (z * m + r3) * n
+                    if s0 < n { c[row3 + s0] = c30 }
+                    if s1 < n { c[row3 + s1] = c31 }
+                    if s2 < n { c[row3 + s2] = c32 }
+                    if s3 < n { c[row3 + s3] = c33 }
+                    if s4 < n { c[row3 + s4] = c34 }
+                    if s5 < n { c[row3 + s5] = c35 }
+                    if s6 < n { c[row3 + s6] = c36 }
+                    if s7 < n { c[row3 + s7] = c37 }
+                }
+                if r4 < m {
+                    let row4 = (z * m + r4) * n
+                    if s0 < n { c[row4 + s0] = c40 }
+                    if s1 < n { c[row4 + s1] = c41 }
+                    if s2 < n { c[row4 + s2] = c42 }
+                    if s3 < n { c[row4 + s3] = c43 }
+                    if s4 < n { c[row4 + s4] = c44 }
+                    if s5 < n { c[row4 + s5] = c45 }
+                    if s6 < n { c[row4 + s6] = c46 }
+                    if s7 < n { c[row4 + s7] = c47 }
+                }
+                if r5 < m {
+                    let row5 = (z * m + r5) * n
+                    if s0 < n { c[row5 + s0] = c50 }
+                    if s1 < n { c[row5 + s1] = c51 }
+                    if s2 < n { c[row5 + s2] = c52 }
+                    if s3 < n { c[row5 + s3] = c53 }
+                    if s4 < n { c[row5 + s4] = c54 }
+                    if s5 < n { c[row5 + s5] = c55 }
+                    if s6 < n { c[row5 + s6] = c56 }
+                    if s7 < n { c[row5 + s7] = c57 }
+                }
+                if r6 < m {
+                    let row6 = (z * m + r6) * n
+                    if s0 < n { c[row6 + s0] = c60 }
+                    if s1 < n { c[row6 + s1] = c61 }
+                    if s2 < n { c[row6 + s2] = c62 }
+                    if s3 < n { c[row6 + s3] = c63 }
+                    if s4 < n { c[row6 + s4] = c64 }
+                    if s5 < n { c[row6 + s5] = c65 }
+                    if s6 < n { c[row6 + s6] = c66 }
+                    if s7 < n { c[row6 + s7] = c67 }
+                }
+                if r7 < m {
+                    let row7 = (z * m + r7) * n
+                    if s0 < n { c[row7 + s0] = c70 }
+                    if s1 < n { c[row7 + s1] = c71 }
+                    if s2 < n { c[row7 + s2] = c72 }
+                    if s3 < n { c[row7 + s3] = c73 }
+                    if s4 < n { c[row7 + s4] = c74 }
+                    if s5 < n { c[row7 + s5] = c75 }
+                    if s6 < n { c[row7 + s6] = c76 }
+                    if s7 < n { c[row7 + s7] = c77 }
+                }
+                bj += grid_dim(0)
+            }
+            bi += grid_dim(1)
+        }
+        z += grid_dim(2)
+    }
+}
+
+# exp and log for kernels (docs/decisions/0014-kernel-features.md). A kernel's exp(x) and log(x) call these, so the
+# GPU and the CPU run the same steps and get the same bits; there is no fused multiply-add. exp reduces x to
+# r = x - k ln 2 with |r| <= ln 2 / 2 (ln 2 in two parts, so k ln 2 is exact) and sums the Taylor series of e^r,
+# then scales by 2^k in two halves so that results near the ends of the range round once. log splits x into
+# 2^e m with sqrt(2)/2 < m <= sqrt(2) and sums the series of log m in s = (m - 1)/(m + 1), as fdlibm does.
+# Measured against correctly rounded results on 45,000 inputs each, across the whole range, subnormals included:
+# exp_f32 within 1.01 ulp, log_f32 within 0.74 ulp, exp_f64 within 1.09 ulp, log_f64 within 0.76 ulp.
+
+@device
+fn exp_f32(x: f32) -> f32 {
+    if x != x { return x }
+    if x > 88.72283935546875 { return f32_from_bits(0x7f800000) }
+    if x < -103.97207641601562 { return 0.0 }
+    let k = i32(floor(x * 1.4426950216293335 + 0.5))
+    let kf = f32(k)
+    let r = (x - kf * 0.693359375) - kf * -0.00021219444170128554
+    var p: f32 = 2.4801587642286904e-05
+    p = p * r + 0.00019841270113829523
+    p = p * r + 0.0013888889225199819
+    p = p * r + 0.008333333767950535
+    p = p * r + 0.0416666679084301
+    p = p * r + 0.1666666716337204
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    let k1 = k / 2
+    let k2 = k - k1
+    return p * f32_from_bits((k1 + 127) << 23) * f32_from_bits((k2 + 127) << 23)
+}
+
+@device
+fn log_f32(x: f32) -> f32 {
+    if x != x { return x }
+    if x < 0.0 { return f32_from_bits(0x7fc00000) }
+    if x == 0.0 { return -f32_from_bits(0x7f800000) }
+    if x == f32_from_bits(0x7f800000) { return x }
+    var y = x
+    var e: i32 = 0
+    if y < f32_from_bits(0x00800000) {
+        y = y * f32_from_bits(0x4b000000)   # 2^23: a subnormal becomes normal
+        e = -23
+    }
+    let b = f32_bits(y)
+    e += ((b >> 23) & 0xff) - 127
+    var m = f32_from_bits((b & 0x7fffff) | 0x3f800000)
+    if m > 1.4142135381698608 {
+        m = m * 0.5
+        e += 1
+    }
+    let f = m - 1.0
+    let s = f / (2.0 + f)
+    let z = s * s
+    var q: f32 = 0.2222222238779068
+    q = q * z + 0.2857142984867096
+    q = q * z + 0.4000000059604645
+    q = q * z + 0.6666666865348816
+    let rr = z * q
+    let hfsq = 0.5 * f * f
+    let ef = f32(e)
+    return ef * 0.693359375 - ((hfsq - (s * (hfsq + rr) + ef * -0.00021219444170128554)) - f)
+}
+
+@device
+fn exp_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 709.782712893384 { return f64_from_bits(0x7ff0000000000000) }
+    if x < -745.1332191019412 { return 0.0 }
+    let k = int(floor(x * 1.4426950408889634 + 0.5))
+    let kf = float(k)
+    let r = (x - kf * 0.6931471803691238) - kf * 1.9082149292705877e-10
+    var p = 1.6059043836821613e-10
+    p = p * r + 2.08767569878681e-09
+    p = p * r + 2.505210838544172e-08
+    p = p * r + 2.755731922398589e-07
+    p = p * r + 2.7557319223985893e-06
+    p = p * r + 2.48015873015873e-05
+    p = p * r + 0.0001984126984126984
+    p = p * r + 0.001388888888888889
+    p = p * r + 0.008333333333333333
+    p = p * r + 0.041666666666666664
+    p = p * r + 0.16666666666666666
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    let k1 = k / 2
+    let k2 = k - k1
+    return p * f64_from_bits((k1 + 1023) << 52) * f64_from_bits((k2 + 1023) << 52)
+}
+
+@device
+fn log_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x < 0.0 { return f64_from_bits(0x7ff8000000000000) }
+    if x == 0.0 { return -f64_from_bits(0x7ff0000000000000) }
+    if x == f64_from_bits(0x7ff0000000000000) { return x }
+    var y = x
+    var e = 0
+    if y < f64_from_bits(0x0010000000000000) {
+        y = y * f64_from_bits(0x4350000000000000)   # 2^54: a subnormal becomes normal
+        e = -54
+    }
+    let b = f64_bits(y)
+    e += ((b >> 52) & 0x7ff) - 1023
+    var m = f64_from_bits((b & 0xfffffffffffff) | 0x3ff0000000000000)
+    if m > 1.4142135623730951 {
+        m = m * 0.5
+        e += 1
+    }
+    let f = m - 1.0
+    let s = f / (2.0 + f)
+    let z = s * s
+    var q = 0.08695652173913043
+    q = q * z + 0.09523809523809523
+    q = q * z + 0.10526315789473684
+    q = q * z + 0.11764705882352941
+    q = q * z + 0.13333333333333333
+    q = q * z + 0.15384615384615385
+    q = q * z + 0.18181818181818182
+    q = q * z + 0.2222222222222222
+    q = q * z + 0.2857142857142857
+    q = q * z + 0.4
+    q = q * z + 0.6666666666666666
+    let rr = z * q
+    let hfsq = 0.5 * f * f
+    let ef = float(e)
+    return ef * 0.6931471803691238 - ((hfsq - (s * (hfsq + rr) + ef * 1.9082149292705877e-10)) - f)
+}
+
+# e^x - 1 for 0 <= x <= 44 (tanh's helper): x = k ln 2 + r with r in two parts, the Taylor series of e^r - 1, then
+# 2^k (e^r - 1) + (2^k - 1), which rounds once.
+@device
+fn expm1p_f64(x: f64) -> f64 {
+    let k = int(floor(x * 1.4426950408889634 + 0.5))
+    let kf = float(k)
+    let hi = x - kf * 0.6931471805598903
+    let lo = kf * 5.497923018708371e-14
+    let r = hi - lo
+    let c = (hi - r) - lo
+    var p = 7.647163731819816e-13
+    p = p * r + 1.1470745597729725e-11
+    p = p * r + 1.6059043836821613e-10
+    p = p * r + 2.08767569878681e-09
+    p = p * r + 2.505210838544172e-08
+    p = p * r + 2.755731922398589e-07
+    p = p * r + 2.7557319223985893e-06
+    p = p * r + 2.48015873015873e-05
+    p = p * r + 0.0001984126984126984
+    p = p * r + 0.001388888888888889
+    p = p * r + 0.008333333333333333
+    p = p * r + 0.041666666666666664
+    p = p * r + 0.16666666666666666
+    p = p * r + 0.5
+    let e = r + (r * r * p + c * (1.0 + r))
+    if k == 0 { return e }
+    let t = f64_from_bits((k + 1023) << 52)
+    if k > 52 { return (1.0 + e) * t }
+    return t * e + (t - 1.0)
+}
+
+@device
+fn expm1p_f32(x: f32) -> f32 {
+    let k = i32(floor(x * 1.4426950216293335 + 0.5))
+    let kf = f32(k)
+    let hi = x - kf * 0.693145751953125
+    let lo = kf * 1.428606765330187e-06
+    let r = hi - lo
+    let c = (hi - r) - lo
+    var p: f32 = 2.7557318844628753e-06
+    p = p * r + 2.4801587642286904e-05
+    p = p * r + 0.00019841270113829523
+    p = p * r + 0.0013888889225199819
+    p = p * r + 0.008333333767950535
+    p = p * r + 0.0416666679084301
+    p = p * r + 0.1666666716337204
+    p = p * r + 0.5
+    let e = r + (r * r * p + c * (1.0 + r))
+    if k == 0 { return e }
+    let t = f32_from_bits((k + 127) << 23)
+    if k > 23 { return (1.0 + e) * t }
+    return t * e + (t - 1.0)
+}
+
+# tanh: x itself below 2^-28 (2^-13 for f32), the Taylor series of tanh below 0.625, 1 - 2 / (e^2|x| + 1) above,
+# and 1 from 22 (10 for f32), where tanh rounds to 1.
+@device
+fn tanh_f64(x: f64) -> f64 {
+    if x != x { return x }
+    var a = x
+    if x < 0.0 { a = -x }
+    if a < 3.725290298461914e-09 { return x }
+    var r = 1.0
+    if a < 0.625 {
+        let z = a * a
+        var p = -4.6962953982309016e-09
+        p = p * z + 1.1587644432798853e-08
+        p = p * z + -2.859136662305254e-08
+        p = p * z + 7.054636946400968e-08
+        p = p * z + -1.7406618963571648e-07
+        p = p * z + 4.294911078273806e-07
+        p = p * z + -1.0597268320104654e-06
+        p = p * z + 2.6147711512907546e-06
+        p = p * z + -6.451689215655431e-06
+        p = p * z + 1.5918905069328964e-05
+        p = p * z + -3.927832388331683e-05
+        p = p * z + 9.691537956929451e-05
+        p = p * z + -0.00023912911424355248
+        p = p * z + 0.000590027440945586
+        p = p * z + -0.0014558343870513183
+        p = p * z + 0.003592128036572481
+        p = p * z + -0.008863235529902197
+        p = p * z + 0.021869488536155203
+        p = p * z + -0.05396825396825397
+        p = p * z + 0.13333333333333333
+        p = p * z + -0.3333333333333333
+        r = a + a * z * p
+    } else if a < 22.0 {
+        let t = expm1p_f64(a + a)
+        r = 1.0 - 2.0 / (t + 2.0)
+    }
+    if x < 0.0 { return -r }
+    return r
+}
+
+@device
+fn tanh_f32(x: f32) -> f32 {
+    if x != x { return x }
+    var a = x
+    if x < 0.0 { a = -x }
+    if a < 0.0001220703125 { return x }
+    var r: f32 = 1.0
+    if a < 0.625 {
+        let z = a * a
+        var p: f32 = 1.5918905774015002e-05
+        p = p * z + -3.92783222196158e-05
+        p = p * z + 9.69153770711273e-05
+        p = p * z + -0.0002391291200183332
+        p = p * z + 0.0005900274263694882
+        p = p * z + -0.0014558343682438135
+        p = p * z + 0.0035921279340982437
+        p = p * z + -0.0088632358238101
+        p = p * z + 0.021869488060474396
+        p = p * z + -0.05396825447678566
+        p = p * z + 0.13333334028720856
+        p = p * z + -0.3333333432674408
+        r = a + a * z * p
+    } else if a < 10.0 {
+        let t = expm1p_f32(a + a)
+        r = 1.0 - 2.0 / (t + 2.0)
+    }
+    if x < 0.0 { return -r }
+    return r
+}
+
+# The digits of 2/pi, 24 bits each: 2/pi = sum of pio2_digit(i) 2^(-24 (i + 1)), and 0 for i < 0. sin and cos use them
+# to reduce arguments of 2^20 pi/2 and more.
+@device
+fn pio2_digit(i: int) -> int {
+    if i < 0 { return 0 }
+    if i <= 29 {
+        if i <= 14 {
+            if i <= 7 {
+                if i <= 3 {
+                    if i <= 1 {
+                        if i <= 0 {
+                            return 10680707
+                        }
+                        return 7228996
+                    }
+                    if i <= 2 {
+                        return 1387004
+                    }
+                    return 2578385
+                }
+                if i <= 5 {
+                    if i <= 4 {
+                        return 16069853
+                    }
+                    return 12639074
+                }
+                if i <= 6 {
+                    return 9804092
+                }
+                return 4427841
+            }
+            if i <= 11 {
+                if i <= 9 {
+                    if i <= 8 {
+                        return 16666979
+                    }
+                    return 11263675
+                }
+                if i <= 10 {
+                    return 12935607
+                }
+                return 2387514
+            }
+            if i <= 13 {
+                if i <= 12 {
+                    return 4345298
+                }
+                return 14681673
+            }
+            return 3074569
+        }
+        if i <= 22 {
+            if i <= 18 {
+                if i <= 16 {
+                    if i <= 15 {
+                        return 13734428
+                    }
+                    return 16653803
+                }
+                if i <= 17 {
+                    return 1880361
+                }
+                return 10960616
+            }
+            if i <= 20 {
+                if i <= 19 {
+                    return 8533493
+                }
+                return 3062596
+            }
+            if i <= 21 {
+                return 8710556
+            }
+            return 7349940
+        }
+        if i <= 26 {
+            if i <= 24 {
+                if i <= 23 {
+                    return 6258241
+                }
+                return 3772886
+            }
+            if i <= 25 {
+                return 3769171
+            }
+            return 3798172
+        }
+        if i <= 28 {
+            if i <= 27 {
+                return 8675211
+            }
+            return 12450088
+        }
+        return 3874808
+    }
+    if i <= 44 {
+        if i <= 37 {
+            if i <= 33 {
+                if i <= 31 {
+                    if i <= 30 {
+                        return 9961438
+                    }
+                    return 366607
+                }
+                if i <= 32 {
+                    return 15675153
+                }
+                return 9132554
+            }
+            if i <= 35 {
+                if i <= 34 {
+                    return 7151469
+                }
+                return 3571407
+            }
+            if i <= 36 {
+                return 2607881
+            }
+            return 12013382
+        }
+        if i <= 41 {
+            if i <= 39 {
+                if i <= 38 {
+                    return 4155038
+                }
+                return 6285869
+            }
+            if i <= 40 {
+                return 7677882
+            }
+            return 13102053
+        }
+        if i <= 43 {
+            if i <= 42 {
+                return 15825725
+            }
+            return 473591
+        }
+        return 9065106
+    }
+    if i <= 52 {
+        if i <= 48 {
+            if i <= 46 {
+                if i <= 45 {
+                    return 15363067
+                }
+                return 6271263
+            }
+            if i <= 47 {
+                return 9264392
+            }
+            return 5636912
+        }
+        if i <= 50 {
+            if i <= 49 {
+                return 4652155
+            }
+            return 7056368
+        }
+        if i <= 51 {
+            return 13614112
+        }
+        return 10155062
+    }
+    if i <= 56 {
+        if i <= 54 {
+            if i <= 53 {
+                return 1944035
+            }
+            return 9527646
+        }
+        if i <= 55 {
+            return 15080200
+        }
+        return 6658437
+    }
+    if i <= 58 {
+        if i <= 57 {
+            return 6231200
+        }
+        return 6832269
+    }
+    return 16767104
+}
+
+# x = (4 n + q) pi/2 + r for |x| >= 2^20 pi/2: part 0 gives the quadrant q (0 to 3), part 1 and part 2 the two parts of
+# r, |r| <= pi/4. Payne and Hanek's method in integers: x = m 2^s = (m 2^v) 2^(24 u), so x 2/pi is the sum of
+# (m 2^v) d_i 2^(24 (u - i - 1)), and the terms before i = u - 1 are multiples of 4. T = (m 2^v) (d_(u-1) .. d_(u+8)),
+# in 24-bit digits t0 .. t13, is x 2/pi mod 4 times 2^216: t9 & 3 is the quadrant and t8 .. t0 the fraction, exact to
+# 2^-140, well below the 2^-114 the closest double to a multiple of pi/2 needs.
+@device
+fn rem_pio2_f64(x: f64, part: int) -> f64 {
+    let b = f64_bits(x) & 0x7fffffffffffffff
+    let s = ((b >> 52) & 0x7ff) - 1075
+    let m = (b & 0xfffffffffffff) | 0x10000000000000
+    let u = (s + 48) / 24 - 2
+    let v = s - 24 * u
+    let c0 = (m & ((1 << (24 - v)) - 1)) << v
+    let c1 = (m >> (24 - v)) & 0xffffff
+    let c2 = (m >> (48 - v)) & 0xffffff
+    var c3 = 0
+    if v > 19 { c3 = m >> (72 - v) }
+    var carry = 0
+    var col = 0
+    col = carry + c0 * pio2_digit(u + 8)
+    var t0 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 7) + c1 * pio2_digit(u + 8)
+    var t1 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 6) + c1 * pio2_digit(u + 7) + c2 * pio2_digit(u + 8)
+    var t2 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 5) + c1 * pio2_digit(u + 6) + c2 * pio2_digit(u + 7) + c3 * pio2_digit(u + 8)
+    var t3 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 4) + c1 * pio2_digit(u + 5) + c2 * pio2_digit(u + 6) + c3 * pio2_digit(u + 7)
+    var t4 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 3) + c1 * pio2_digit(u + 4) + c2 * pio2_digit(u + 5) + c3 * pio2_digit(u + 6)
+    var t5 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 2) + c1 * pio2_digit(u + 3) + c2 * pio2_digit(u + 4) + c3 * pio2_digit(u + 5)
+    var t6 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u + 1) + c1 * pio2_digit(u + 2) + c2 * pio2_digit(u + 3) + c3 * pio2_digit(u + 4)
+    var t7 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u) + c1 * pio2_digit(u + 1) + c2 * pio2_digit(u + 2) + c3 * pio2_digit(u + 3)
+    var t8 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c0 * pio2_digit(u - 1) + c1 * pio2_digit(u) + c2 * pio2_digit(u + 1) + c3 * pio2_digit(u + 2)
+    var t9 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c1 * pio2_digit(u - 1) + c2 * pio2_digit(u) + c3 * pio2_digit(u + 1)
+    var t10 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c2 * pio2_digit(u - 1) + c3 * pio2_digit(u)
+    var t11 = col & 0xffffff
+    carry = col >> 24
+    col = carry + c3 * pio2_digit(u - 1)
+    var t12 = col & 0xffffff
+    carry = col >> 24
+    col = carry
+    var t13 = col & 0xffffff
+    carry = col >> 24
+    var q = t9 & 3
+    var neg = false
+    if (t8 >> 23) != 0 {
+        # the fraction is 1/2 or more: use fraction - 1 and the next quadrant
+        neg = true
+        q = (q + 1) & 3
+        var cc = 1
+        var g = 0
+        g = (0xffffff - t0) + cc
+        cc = g >> 24
+        t0 = g & 0xffffff
+        g = (0xffffff - t1) + cc
+        cc = g >> 24
+        t1 = g & 0xffffff
+        g = (0xffffff - t2) + cc
+        cc = g >> 24
+        t2 = g & 0xffffff
+        g = (0xffffff - t3) + cc
+        cc = g >> 24
+        t3 = g & 0xffffff
+        g = (0xffffff - t4) + cc
+        cc = g >> 24
+        t4 = g & 0xffffff
+        g = (0xffffff - t5) + cc
+        cc = g >> 24
+        t5 = g & 0xffffff
+        g = (0xffffff - t6) + cc
+        cc = g >> 24
+        t6 = g & 0xffffff
+        g = (0xffffff - t7) + cc
+        cc = g >> 24
+        t7 = g & 0xffffff
+        g = (0xffffff - t8) + cc
+        cc = g >> 24
+        t8 = g & 0xffffff
+    }
+    if part == 0 {
+        if x < 0.0 { q = (4 - q) & 3 }
+        return float(q)
+    }
+    var sc = 0
+    while t8 == 0 && sc < 6 {
+        t8 = t7
+        t7 = t6
+        t6 = t5
+        t5 = t4
+        t4 = t3
+        t3 = t2
+        t2 = t1
+        t1 = t0
+        t0 = 0
+        sc += 1
+    }
+    let hi = (float(t8) * 16777216.0 + float(t7)) * f64_from_bits((1023 - 48 - 24 * sc) << 52)
+    let lo1 = (float(t6) * 16777216.0 + float(t5)) * f64_from_bits((1023 - 96 - 24 * sc) << 52)
+    let lo = lo1 + (float(t4) * 16777216.0 + float(t3)) * f64_from_bits((1023 - 144 - 24 * sc) << 52)
+    let fh = hi + lo
+    let fl = lo - (fh - hi)
+    # (fh + fl) pi/2 with Dekker's exact product
+    let k1 = 134217729.0 * fh
+    let ah = k1 - (k1 - fh)
+    let al = fh - ah
+    let k2 = 134217729.0 * 1.5707963267948966
+    let bh = k2 - (k2 - 1.5707963267948966)
+    let bl = 1.5707963267948966 - bh
+    let ph = fh * 1.5707963267948966
+    var pl = ((ah * bh - ph) + ah * bl + al * bh) + al * bl
+    pl += fh * 6.123233995736766e-17 + fl * 1.5707963267948966
+    var rh = ph + pl
+    var rl = pl - (rh - ph)
+    if neg != (x < 0.0) {
+        rh = -rh
+        rl = -rl
+    }
+    if part == 1 { return rh }
+    return rl
+}
+
+# sin(x + y) and cos(x + y) for |x + y| <= pi/4, with y a small correction: the Taylor series, in fdlibm's forms.
+@device
+fn ksin_f64(x: f64, y: f64) -> f64 {
+    let z = x * x
+    let v = z * x
+    var r = -8.22063524662433e-18
+    r = r * z + 2.8114572543455206e-15
+    r = r * z + -7.647163731819816e-13
+    r = r * z + 1.6059043836821613e-10
+    r = r * z + -2.505210838544172e-08
+    r = r * z + 2.7557319223985893e-06
+    r = r * z + -0.0001984126984126984
+    r = r * z + 0.008333333333333333
+    return x - ((z * (0.5 * y - v * r) - y) - v * -0.16666666666666666)
+}
+
+@device
+fn kcos_f64(x: f64, y: f64) -> f64 {
+    let z = x * x
+    var r = -1.5619206968586225e-16
+    r = r * z + 4.779477332387385e-14
+    r = r * z + -1.1470745597729725e-11
+    r = r * z + 2.08767569878681e-09
+    r = r * z + -2.755731922398589e-07
+    r = r * z + 2.48015873015873e-05
+    r = r * z + -0.001388888888888889
+    r = r * z + 0.041666666666666664
+    let hz = 0.5 * z
+    let w = 1.0 - hz
+    return w + (((1.0 - w) - hz) + (z * (z * r) - x * y))
+}
+
+# sin (cosine false) or cos (cosine true): x = n pi/2 + y0 + y1, then the series in the quadrant n. Below 2^20 pi/2 the
+# reduction is fdlibm's: pi/2 in up to three pairs of parts, as many as the cancellation needs.
+@device
+fn sincos_f64(x: f64, cosine: bool) -> f64 {
+    if x != x { return x }
+    var a = x
+    if x < 0.0 { a = -x }
+    if a == f64_from_bits(0x7ff0000000000000) { return f64_from_bits(0x7ff8000000000000) }
+    if a <= 0.7853981633974483 {
+        if cosine { return kcos_f64(x, 0.0) }
+        if a < 7.450580596923828e-09 { return x }
+        return ksin_f64(x, 0.0)
+    }
+    var n = 0
+    var y0 = 0.0
+    var y1 = 0.0
+    if a < 1647099.3291652855 {
+        let fnn = floor(x * 0.6366197723675814 + 0.5)
+        var r = x - fnn * 1.5707963267341256
+        var w = fnn * 6.077100506506192e-11
+        let j = (f64_bits(x) >> 52) & 0x7ff
+        y0 = r - w
+        var i = j - ((f64_bits(y0) >> 52) & 0x7ff)
+        if i > 16 {
+            var t = r
+            w = fnn * 6.077100506303966e-11
+            r = t - w
+            w = fnn * 2.0222662487959506e-21 - ((t - r) - w)
+            y0 = r - w
+            i = j - ((f64_bits(y0) >> 52) & 0x7ff)
+            if i > 49 {
+                t = r
+                w = fnn * 2.0222662487111665e-21
+                r = t - w
+                w = fnn * 8.4784276603689e-32 - ((t - r) - w)
+                y0 = r - w
+            }
+        }
+        y1 = (r - y0) - w
+        n = int(fnn)
+    } else {
+        n = int(rem_pio2_f64(x, 0))
+        y0 = rem_pio2_f64(x, 1)
+        y1 = rem_pio2_f64(x, 2)
+    }
+    if cosine { n += 1 }
+    let q = n & 3
+    if q == 0 { return ksin_f64(y0, y1) }
+    if q == 1 { return kcos_f64(y0, y1) }
+    if q == 2 { return -ksin_f64(y0, y1) }
+    return -kcos_f64(y0, y1)
+}
+
+@device
+fn sin_f64(x: f64) -> f64 { return sincos_f64(x, false) }
+
+@device
+fn cos_f64(x: f64) -> f64 { return sincos_f64(x, true) }
+
+@device
+fn ksin_f32(x: f32, y: f32) -> f32 {
+    let z = x * x
+    let v = z * x
+    var r: f32 = 1.6059044372074283e-10
+    r = r * z + -2.5052107943679403e-08
+    r = r * z + 2.7557318844628753e-06
+    r = r * z + -0.00019841270113829523
+    r = r * z + 0.008333333767950535
+    return x - ((z * (0.5 * y - v * r) - y) - v * -0.1666666716337204)
+}
+
+@device
+fn kcos_f32(x: f32, y: f32) -> f32 {
+    let z = x * x
+    var r: f32 = -1.147074536050896e-11
+    r = r * z + 2.0876755879584152e-09
+    r = r * z + -2.755731998149713e-07
+    r = r * z + 2.4801587642286904e-05
+    r = r * z + -0.0013888889225199819
+    r = r * z + 0.0416666679084301
+    let hz = 0.5 * z
+    let w = 1.0 - hz
+    return w + (((1.0 - w) - hz) + (z * (z * r) - x * y))
+}
+
+# Below 102,900 the reduction stays in f32: pi/2 in five 8-bit parts and a sixth, so n times each of the first five is
+# exact for n < 2^16, with the sum carried in two parts. Above it, f64's sin and cos, rounded to f32.
+@device
+fn sincos_f32(x: f32, cosine: bool) -> f32 {
+    if x != x { return x }
+    var a = x
+    if x < 0.0 { a = -x }
+    if a == f32_from_bits(0x7f800000) { return f32_from_bits(0x7fc00000) }
+    if a <= 0.7853981633974483 {
+        if cosine { return kcos_f32(x, 0.0) }
+        if a < 0.000244140625 { return x }
+        return ksin_f32(x, 0.0)
+    }
+    if a >= 102900.0 { return f32(sincos_f64(f64(x), cosine)) }
+    let fnn = floor(x * 0.6366197723675814 + 0.5)
+    var h = x - fnn * 1.5703125
+    var lo: f32 = 0.0
+    var p: f32 = 0.0
+    var s: f32 = 0.0
+    var bb: f32 = 0.0
+    p = -(fnn * 0.0004825592041015625)
+    s = h + p
+    bb = s - h
+    lo += (h - (s - bb)) + (p - bb)
+    h = s
+    p = -(fnn * 1.2665987014770508e-06)
+    s = h + p
+    bb = s - h
+    lo += (h - (s - bb)) + (p - bb)
+    h = s
+    p = -(fnn * 9.89530235528946e-10)
+    s = h + p
+    bb = s - h
+    lo += (h - (s - bb)) + (p - bb)
+    h = s
+    p = -(fnn * 2.5579538487363607e-12)
+    s = h + p
+    bb = s - h
+    lo += (h - (s - bb)) + (p - bb)
+    h = s
+    lo -= fnn * 5.390302953474238e-15
+    let y0 = h + lo
+    let y1 = lo - (y0 - h)
+    var n = i32(fnn)
+    if cosine { n += 1 }
+    let q = n & 3
+    if q == 0 { return ksin_f32(y0, y1) }
+    if q == 1 { return kcos_f32(y0, y1) }
+    if q == 2 { return -ksin_f32(y0, y1) }
+    return -kcos_f32(y0, y1)
+}
+
+@device
+fn sin_f32(x: f32) -> f32 { return sincos_f32(x, false) }
+
+@device
+fn cos_f32(x: f32) -> f32 { return sincos_f32(x, true) }
+
+# |x|^y for finite x != 0 and finite y. quick (f32's pow): e^(y log x) with std.gpu's exp and log, about 2^-45
+# relative error, far below f32's 2^-24. Otherwise in double-double arithmetic (pairs hi + lo, Dekker's exact products,
+# no fma): integer y from 2 to 64 by repeated squaring, which keeps exact results exact; else log x to about 2^-100,
+# times y, and e^(zh + zl).
+@device
+fn powpos_f64(ax: f64, y: f64, quick: bool) -> f64 {
+    if quick { return exp_f64(y * log_f64(ax)) }
+    if y == floor(y) && y >= 2.0 && y <= 64.0 {
+        var n = int(y)
+        var ph = 1.0
+        var pl = 0.0
+        var bh = ax
+        var bl = 0.0
+        while n > 0 {
+            if (n & 1) == 1 {
+                let sp6 = 134217729.0 * ph
+                let ma1h = sp6 - (sp6 - ph)
+                let ma1l = ph - ma1h
+                let sp7 = 134217729.0 * bh
+                let mb2h = sp7 - (sp7 - bh)
+                let mb2l = bh - mb2h
+                let mp3 = ph * bh
+                var me4 = ((ma1h * mb2h - mp3) + ma1h * mb2l + ma1l * mb2h) + ma1l * mb2l
+                me4 += ph * bl + pl * bh
+                let mh5 = mp3 + me4
+                pl = me4 - (mh5 - mp3)
+                ph = mh5
+            }
+            n = n >> 1
+            if n > 0 {
+                let sp13 = 134217729.0 * bh
+                let ma8h = sp13 - (sp13 - bh)
+                let ma8l = bh - ma8h
+                let sp14 = 134217729.0 * bh
+                let mb9h = sp14 - (sp14 - bh)
+                let mb9l = bh - mb9h
+                let mp10 = bh * bh
+                var me11 = ((ma8h * mb9h - mp10) + ma8h * mb9l + ma8l * mb9h) + ma8l * mb9l
+                me11 += bh * bl + bl * bh
+                let mh12 = mp10 + me11
+                bl = me11 - (mh12 - mp10)
+                bh = mh12
+            }
+        }
+        if ph >= 2.004168360008973e-292 && ph <= 4.9896007738368e+291 { return ph }
+    }
+    # log ax = e ln 2 + 2 atanh(f / (2 + f)), ax = 2^e (1 + f), sqrt(1/2) < 1 + f <= sqrt 2
+    var w = ax
+    var e = 0
+    if w < 2.2250738585072014e-308 {
+        w = w * 18014398509481984.0
+        e = -54
+    }
+    let b = f64_bits(w)
+    e += ((b >> 52) & 0x7ff) - 1023
+    var m = f64_from_bits((b & 0xfffffffffffff) | 0x3ff0000000000000)
+    if m > 1.4142135623730951 {
+        m = m * 0.5
+        e += 1
+    }
+    let f = m - 1.0
+    let ef = float(e)
+    let as15 = (ef * 0.6931471805598903) + (ef * 5.49792301870721e-14)
+    let ab16 = as15 - (ef * 0.6931471805598903)
+    var ae17 = ((ef * 0.6931471805598903) - (as15 - ab16)) + ((ef * 5.49792301870721e-14) - ab16)
+    ae17 += 0.0 + (ef * 1.1612227229362532e-26)
+    let ah18 = as15 + ae17
+    var el = ae17 - (ah18 - as15)
+    var eh = ah18
+    var lh = eh
+    var ll = el
+    if f != 0.0 {
+        let dh = 2.0 + f
+        let dl = f - (dh - 2.0)
+        let sh = f / dh
+        let sp19 = 134217729.0 * sh
+        let s1h = sp19 - (sp19 - sh)
+        let s1l = sh - s1h
+        let sp20 = 134217729.0 * dh
+        let d1h = sp20 - (sp20 - dh)
+        let d1l = dh - d1h
+        let xh = sh * dh
+        let xl = ((s1h * d1h - xh) + s1h * d1l + s1l * d1h) + s1l * d1l
+        let sl = (((f - xh) - xl) - sh * dl) / dh
+        let sp26 = 134217729.0 * sh
+        let ma21h = sp26 - (sp26 - sh)
+        let ma21l = sh - ma21h
+        let sp27 = 134217729.0 * sh
+        let mb22h = sp27 - (sp27 - sh)
+        let mb22l = sh - mb22h
+        let mp23 = sh * sh
+        var me24 = ((ma21h * mb22h - mp23) + ma21h * mb22l + ma21l * mb22h) + ma21l * mb22l
+        me24 += sh * sl + sl * sh
+        let mh25 = mp23 + me24
+        var zl = me24 - (mh25 - mp23)
+        var zh = mh25
+        var t = 0.034482758620689655
+        t = t * zh + 0.037037037037037035
+        t = t * zh + 0.04
+        t = t * zh + 0.043478260869565216
+        t = t * zh + 0.047619047619047616
+        t = t * zh + 0.05263157894736842
+        t = t * zh + 0.058823529411764705
+        t = t * zh + 0.06666666666666667
+        t = t * zh + 0.07692307692307693
+        t = t * zh + 0.09090909090909091
+        t = t * zh + 0.1111111111111111
+        var qh = t
+        var ql = 0.0
+        let sp33 = 134217729.0 * qh
+        let ma28h = sp33 - (sp33 - qh)
+        let ma28l = qh - ma28h
+        let sp34 = 134217729.0 * zh
+        let mb29h = sp34 - (sp34 - zh)
+        let mb29l = zh - mb29h
+        let mp30 = qh * zh
+        var me31 = ((ma28h * mb29h - mp30) + ma28h * mb29l + ma28l * mb29h) + ma28l * mb29l
+        me31 += qh * zl + ql * zh
+        let mh32 = mp30 + me31
+        ql = me31 - (mh32 - mp30)
+        qh = mh32
+        let as35 = qh + 0.14285714285714285
+        let ab36 = as35 - qh
+        var ae37 = (qh - (as35 - ab36)) + (0.14285714285714285 - ab36)
+        ae37 += ql + 7.93016446160826e-18
+        let ah38 = as35 + ae37
+        ql = ae37 - (ah38 - as35)
+        qh = ah38
+        let sp44 = 134217729.0 * qh
+        let ma39h = sp44 - (sp44 - qh)
+        let ma39l = qh - ma39h
+        let sp45 = 134217729.0 * zh
+        let mb40h = sp45 - (sp45 - zh)
+        let mb40l = zh - mb40h
+        let mp41 = qh * zh
+        var me42 = ((ma39h * mb40h - mp41) + ma39h * mb40l + ma39l * mb40h) + ma39l * mb40l
+        me42 += qh * zl + ql * zh
+        let mh43 = mp41 + me42
+        ql = me42 - (mh43 - mp41)
+        qh = mh43
+        let as46 = qh + 0.2
+        let ab47 = as46 - qh
+        var ae48 = (qh - (as46 - ab47)) + (0.2 - ab47)
+        ae48 += ql + -1.1102230246251566e-17
+        let ah49 = as46 + ae48
+        ql = ae48 - (ah49 - as46)
+        qh = ah49
+        let sp55 = 134217729.0 * qh
+        let ma50h = sp55 - (sp55 - qh)
+        let ma50l = qh - ma50h
+        let sp56 = 134217729.0 * zh
+        let mb51h = sp56 - (sp56 - zh)
+        let mb51l = zh - mb51h
+        let mp52 = qh * zh
+        var me53 = ((ma50h * mb51h - mp52) + ma50h * mb51l + ma50l * mb51h) + ma50l * mb51l
+        me53 += qh * zl + ql * zh
+        let mh54 = mp52 + me53
+        ql = me53 - (mh54 - mp52)
+        qh = mh54
+        let as57 = qh + 0.3333333333333333
+        let ab58 = as57 - qh
+        var ae59 = (qh - (as57 - ab58)) + (0.3333333333333333 - ab58)
+        ae59 += ql + 1.850371707708594e-17
+        let ah60 = as57 + ae59
+        ql = ae59 - (ah60 - as57)
+        qh = ah60
+        let sp66 = 134217729.0 * qh
+        let ma61h = sp66 - (sp66 - qh)
+        let ma61l = qh - ma61h
+        let sp67 = 134217729.0 * zh
+        let mb62h = sp67 - (sp67 - zh)
+        let mb62l = zh - mb62h
+        let mp63 = qh * zh
+        var me64 = ((ma61h * mb62h - mp63) + ma61h * mb62l + ma61l * mb62h) + ma61l * mb62l
+        me64 += qh * zl + ql * zh
+        let mh65 = mp63 + me64
+        ql = me64 - (mh65 - mp63)
+        qh = mh65
+        let as68 = qh + 1.0
+        let ab69 = as68 - qh
+        var ae70 = (qh - (as68 - ab69)) + (1.0 - ab69)
+        ae70 += ql + 0.0
+        let ah71 = as68 + ae70
+        ql = ae70 - (ah71 - as68)
+        qh = ah71
+        let sp77 = 134217729.0 * qh
+        let ma72h = sp77 - (sp77 - qh)
+        let ma72l = qh - ma72h
+        let sp78 = 134217729.0 * (sh + sh)
+        let mb73h = sp78 - (sp78 - (sh + sh))
+        let mb73l = (sh + sh) - mb73h
+        let mp74 = qh * (sh + sh)
+        var me75 = ((ma72h * mb73h - mp74) + ma72h * mb73l + ma72l * mb73h) + ma72l * mb73l
+        me75 += qh * (sl + sl) + ql * (sh + sh)
+        let mh76 = mp74 + me75
+        ql = me75 - (mh76 - mp74)
+        qh = mh76
+        let as79 = eh + qh
+        let ab80 = as79 - eh
+        var ae81 = (eh - (as79 - ab80)) + (qh - ab80)
+        ae81 += el + ql
+        let ah82 = as79 + ae81
+        ll = ae81 - (ah82 - as79)
+        lh = ah82
+    }
+    let zt = y * lh
+    if zt > 709.79 { return f64_from_bits(0x7ff0000000000000) }
+    if zt < -745.2 { return 0.0 }
+    let sp83 = 134217729.0 * y
+    let y1h = sp83 - (sp83 - y)
+    let y1l = y - y1h
+    let sp84 = 134217729.0 * lh
+    let l1h = sp84 - (sp84 - lh)
+    let l1l = lh - l1h
+    var zl = ((y1h * l1h - zt) + y1h * l1l + y1l * l1h) + y1l * l1l
+    zl += y * ll
+    let zh = zt + zl
+    zl = zl - (zh - zt)
+    # e^(zh + zl): zh + zl = k ln 2 + r, ln 2 in three parts, the first two times k exact
+    let k = int(floor(zh * 1.4426950408889634 + 0.5))
+    let kf = float(k)
+    let rh = zh - kf * 0.6931471805598903
+    let rb = -(kf * 5.49792301870721e-14)
+    let s = rh + rb
+    let sb = s - rh
+    var re = (rh - (s - sb)) + (rb - sb)
+    re += zl - kf * 1.1612227229362532e-26
+    let r = s + re
+    var p = 1.6059043836821613e-10
+    p = p * r + 2.08767569878681e-09
+    p = p * r + 2.505210838544172e-08
+    p = p * r + 2.755731922398589e-07
+    p = p * r + 2.7557319223985893e-06
+    p = p * r + 2.48015873015873e-05
+    p = p * r + 0.0001984126984126984
+    p = p * r + 0.001388888888888889
+    p = p * r + 0.008333333333333333
+    p = p * r + 0.041666666666666664
+    p = p * r + 0.16666666666666666
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    let k1 = k / 2
+    let k2 = k - k1
+    return p * f64_from_bits((k1 + 1023) << 52) * f64_from_bits((k2 + 1023) << 52)
+}
+
+# y is an odd integer
+@device
+fn isodd_f64(y: f64) -> bool {
+    var a = y
+    if y < 0.0 { a = -y }
+    return a < 9007199254740992.0 && y == floor(y) && floor(y * 0.5) * 2.0 != y
+}
+
+# pow with C's special cases: x^0 = 1 and 1^y = 1 (NaN too), x^+-inf by |x| against 1, 0^y and inf^y by the sign of y
+# (keeping the sign of x for odd integer y), NaN for x < 0 and y not an integer.
+@device
+fn pow_impl_f64(x: f64, y: f64, quick: bool) -> f64 {
+    if y == 0.0 { return 1.0 }
+    if x == 1.0 { return 1.0 }
+    if x != x || y != y { return x + y }
+    if y == 1.0 { return x }
+    if y == 2.0 { return x * x }
+    if y == -1.0 { return 1.0 / x }
+    let inf = f64_from_bits(0x7ff0000000000000)
+    var ax = x
+    if x < 0.0 { ax = -x }
+    var ay = y
+    if y < 0.0 { ay = -y }
+    if y == 0.5 && ax != inf && x != 0.0 { return sqrt(x) }
+    if ay == inf {
+        if ax == 1.0 { return 1.0 }
+        if (ax > 1.0) == (y > 0.0) { return inf }
+        return 0.0
+    }
+    let odd = isodd_f64(y) && f64_bits(x) < 0
+    if x == 0.0 || ax == inf {
+        var big = 0.0
+        if (x == 0.0) == (y < 0.0) { big = inf }
+        if odd { return -big }
+        return big
+    }
+    if x < 0.0 && y != floor(y) { return f64_from_bits(0x7ff8000000000000) }
+    let r = powpos_f64(ax, y, quick)
+    if odd { return -r }
+    return r
+}
+
+@device
+fn pow_f64(x: f64, y: f64) -> f64 { return pow_impl_f64(x, y, false) }
+
+@device
+fn pow_f32(x: f32, y: f32) -> f32 {
+    if y == 2.0 { return x * x }
+    if y == 1.0 { return x }
+    if y == -1.0 { return 1.0 / x }
+    return f32(pow_impl_f64(f64(x), f64(y), true))
+}
+
+# A reduction whose broadcast operands leave more axes than its kernel takes (runtime/nls_fuse.h) first copies each
+# such operand to a contiguous tensor of the full shape with these: out[i] = x at i's position, read through x's
+# strides (0 on a broadcast axis). The runtime launches them itself on the raw words, so one kernel serves every
+# element type of that width. d0..d7 are the shape, innermost last, padded in front with 1.
+@kernel
+fn expand_b32(out: Tensor<i32>, x: Tensor<i32>, n: int, d0: int, d1: int, d2: int, d3: int, d4: int, d5: int, d6: int,
+              d7: int, s0: int, s1: int, s2: int, s3: int, s4: int, s5: int, s6: int, s7: int) {
+    var i = global_id(0)
+    while i < n {
+        out[i] = x[expand_at(i, d0, d1, d2, d3, d4, d5, d6, d7, s0, s1, s2, s3, s4, s5, s6, s7)]
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+@kernel
+fn expand_b64(out: Tensor<i64>, x: Tensor<i64>, n: int, d0: int, d1: int, d2: int, d3: int, d4: int, d5: int, d6: int,
+              d7: int, s0: int, s1: int, s2: int, s3: int, s4: int, s5: int, s6: int, s7: int) {
+    var i = global_id(0)
+    while i < n {
+        out[i] = x[expand_at(i, d0, d1, d2, d3, d4, d5, d6, d7, s0, s1, s2, s3, s4, s5, s6, s7)]
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+@device
+fn expand_at(i: int, d0: int, d1: int, d2: int, d3: int, d4: int, d5: int, d6: int, d7: int, s0: int, s1: int, s2: int,
+             s3: int, s4: int, s5: int, s6: int, s7: int) -> int {
+    var r = i
+    var at = (r % d7) * s7
+    r = r / d7
+    at += (r % d6) * s6
+    r = r / d6
+    at += (r % d5) * s5
+    r = r / d5
+    at += (r % d4) * s4
+    r = r / d4
+    at += (r % d3) * s3
+    r = r / d3
+    at += (r % d2) * s2
+    r = r / d2
+    at += (r % d1) * s1
+    r = r / d1
+    return at + (r % d0) * s0
+}
+
+# all_reduce on GPUs without NCCL (std.dist's p2p transport, runtime/nls_dist.h): acc[i] = acc[i] op x[i], with op 0
+# sum, 1 max and 2 min. The runtime launches these itself, once per rank in rank order, so every rank gets the same
+# bits as on the CPU. A NaN on either side wins, as on the CPU; an integer sum that overflows stops the program.
+@kernel
+fn reduce_f32(acc: Tensor<f32>, x: Tensor<f32>, op: int) {
+    let i = global_id(0)
+    if i < len(acc) {
+        let a = acc[i]
+        let b = x[i]
+        if a == a {
+            if b != b { acc[i] = b } else if op == 0 { acc[i] = a + b } else if op == 1 {
+                if b > a { acc[i] = b }
+            } else if b < a { acc[i] = b }
+        }
+    }
+}
+
+@kernel
+fn reduce_f64(acc: Tensor<f64>, x: Tensor<f64>, op: int) {
+    let i = global_id(0)
+    if i < len(acc) {
+        let a = acc[i]
+        let b = x[i]
+        if a == a {
+            if b != b { acc[i] = b } else if op == 0 { acc[i] = a + b } else if op == 1 {
+                if b > a { acc[i] = b }
+            } else if b < a { acc[i] = b }
+        }
+    }
+}
+
+@kernel
+fn reduce_i32(acc: Tensor<i32>, x: Tensor<i32>, op: int) {
+    let i = global_id(0)
+    if i < len(acc) {
+        let a = acc[i]
+        let b = x[i]
+        if op == 0 { acc[i] = a + b } else if op == 1 {
+            if b > a { acc[i] = b }
+        } else if b < a { acc[i] = b }
+    }
+}
+
+@kernel
+fn reduce_i64(acc: Tensor<i64>, x: Tensor<i64>, op: int) {
+    let i = global_id(0)
+    if i < len(acc) {
+        let a = acc[i]
+        let b = x[i]
+        if op == 0 { acc[i] = a + b } else if op == 1 {
+            if b > a { acc[i] = b }
+        } else if b < a { acc[i] = b }
+    }
+}
+
+# -- f16, bf16 and FP8 elements (docs/decisions/0035-kernel-narrow-types.md) ----------------------------------------
+# f16, bf16, f8e4m3 and f8e5m2 in kernels: a kernel reads an element of a tensor or shared array of
+# one of these types as its code (the raw bits, zero-extended into an i32) and turns it into an f32 with the type's
+# dec function; storing turns an f32 into a code with its enc function. Every value of these types is an f32, so dec
+# is exact; enc rounds to nearest, ties to even, with the CPU's rules (runtime/nls_tensor.h, nls_tenc_f): past the
+# largest value f16, bf16 and f8e5m2 become infinity and f8e4m3 NaN. NaN keeps its sign; f16 and bf16 also keep the
+# top bits of its payload, as the CPU's conversions do.
+
+# code -> value for a format of eb exponent bits, mb mantissa bits and exponent bias b. ieee: an exponent of all
+# ones means infinity or NaN; otherwise (f8e4m3) only the code with every bit but the sign set is NaN.
+@device
+fn lowp_dec(c: i32, eb: i32, mb: i32, b: i32, ieee: bool) -> f32 {
+    let emask = (i32(1) << eb) - 1
+    let sign = (c >> (eb + mb)) & 1
+    let e = (c >> mb) & emask
+    let m = c & ((i32(1) << mb) - 1)
+    var v: f32 = 0.0
+    if ieee && e == emask {
+        v = f32_from_bits(0x7f800000)
+        if m != 0 { v = f32_from_bits(0x7fc00000) }
+    } else if !ieee && e == emask && m == (i32(1) << mb) - 1 {
+        v = f32_from_bits(0x7fc00000)
+    } else if e == 0 {
+        v = f32(m) * f32_from_bits((128 - b - mb) << 23)
+    } else {
+        v = f32_from_bits(((e + 127 - b) << 23) | (m << (23 - mb)))
+    }
+    if sign == 1 { return -v }
+    return v
+}
+
+# value -> code, rounded once; nan is the code for NaN without its sign.
+@device
+fn lowp_enc(x: f32, eb: i32, mb: i32, b: i32, ieee: bool, nan: i32) -> i32 {
+    let u = f32_bits(x)
+    let sign = ((u >>> 31) & 1) << (eb + mb)
+    let a = u & 0x7fffffff
+    if a > 0x7f800000 { return sign | nan }
+    let emask = (i32(1) << eb) - 1
+    var top = ((emask - 1) << mb) | ((i32(1) << mb) - 1)  # the largest finite code
+    var over = sign | (emask << mb)                  # what is past it: infinity, or NaN without one
+    if !ieee {
+        top = (emask << mb) | ((i32(1) << mb) - 2)
+        over = sign | nan
+    }
+    let sh = 23 - mb
+    var q: i32 = 0
+    if a >= ((128 - b) << 23) {
+        # normal in the target: rebias the exponent, then round off sh bits; a carry moves into the exponent
+        let r = a - ((127 - b) << 23)
+        q = (r + (i32(1) << (sh - 1)) - 1 + ((r >> sh) & 1)) >> sh
+        if q > top { return over }
+        return sign | q
+    }
+    # subnormal in the target: units of 2^(1 - b - mb)
+    var m = a & 0x7fffff
+    var e = a >> 23
+    if e == 0 { e = 1 } else { m = m | 0x800000 }
+    let shift = 151 - b - mb - e
+    if shift > 25 { return sign }
+    q = m >> shift
+    let rem = m & ((i32(1) << shift) - 1)
+    let half = i32(1) << (shift - 1)
+    if rem > half || (rem == half && (q & 1) == 1) { q += 1 }
+    return sign | q
+}
+
+@device
+fn bf16_dec(c: i32) -> f32 { return f32_from_bits(c << 16) }
+
+@device
+fn bf16_enc(x: f32) -> i32 {
+    let u = f32_bits(x)
+    if x != x { return ((u >>> 16) & 0xffff) | 0x40 }
+    return ((u + 0x7fff + ((u >>> 16) & 1)) >>> 16) & 0xffff
+}
+
+@device
+fn f16_dec(c: i32) -> f32 { return lowp_dec(c, 5, 10, 15, true) }
+
+@device
+fn f16_enc(x: f32) -> i32 {
+    if x != x {
+        let u = f32_bits(x)
+        return (((u >>> 31) & 1) << 15) | 0x7e00 | ((u >>> 13) & 0x3ff)
+    }
+    return lowp_enc(x, 5, 10, 15, true, 0x7e00)
+}
+
+@device
+fn f8e4m3_dec(c: i32) -> f32 { return lowp_dec(c, 4, 3, 7, false) }
+
+@device
+fn f8e4m3_enc(x: f32) -> i32 { return lowp_enc(x, 4, 3, 7, false, 0x7f) }
+
+@device
+fn f8e5m2_dec(c: i32) -> f32 { return lowp_dec(c, 5, 2, 15, true) }
+
+@device
+fn f8e5m2_enc(x: f32) -> i32 { return lowp_enc(x, 5, 2, 15, true, 0x7e) }
+
+# -- conversions on the GPU (decision 0041) ----------------------------------------------------------------------------
+# Rounding an f64 into one of these types once, as the CPU's nls_tenc_d does: the f64 is first rounded to an f32 by
+# rounding to odd (toward zero, then the last bit set if anything was lost), which keeps every bit the second rounding
+# needs since an f32 has at least two more bits than each of these types, also in their subnormal ranges; then the
+# f32 is rounded to nearest even with the type's enc function. NaN becomes the type's NaN with x's sign and no payload,
+# as on the CPU.
+
+# x rounded to an f32 to odd.
+@device
+fn f32_odd(x: f64) -> f32 {
+    let t = f32(x)
+    if f64(t) == x { return t }
+    var u = f32_bits(t)
+    if (u & 1) == 0 {
+        if abs(f64(t)) > abs(x) { u = u - 1 } else { u = u + 1 }
+    }
+    return f32_from_bits(u)
+}
+
+# x's sign bit (1 for negative, NaN included).
+@device
+fn f64_sign(x: f64) -> i32 { return i32((f64_bits(x) >>> 63) & 1) }
+
+@device
+fn bf16_enc_f64(x: f64) -> i32 {
+    if x != x { return (f64_sign(x) << 15) | 0x7fc0 }
+    return bf16_enc(f32_odd(x))
+}
+
+@device
+fn f16_enc_f64(x: f64) -> i32 {
+    if x != x { return (f64_sign(x) << 15) | 0x7e00 }
+    return lowp_enc(f32_odd(x), 5, 10, 15, true, 0x7e00)
+}
+
+@device
+fn f8e4m3_enc_f64(x: f64) -> i32 {
+    if x != x { return (f64_sign(x) << 7) | 0x7f }
+    return lowp_enc(f32_odd(x), 4, 3, 7, false, 0x7f)
+}
+
+@device
+fn f8e5m2_enc_f64(x: f64) -> i32 {
+    if x != x { return (f64_sign(x) << 7) | 0x7e }
+    return lowp_enc(f32_odd(x), 5, 2, 15, true, 0x7e)
+}
+
+# v rounded to its top keep significant bits, ties to even, as an f64 (exact): runtime/nls_tensor.h's
+# nls_tround_i64, so that an i64 is rounded once into a narrow type.
+@device
+fn round_keep_i64(v: i64, keep: i32) -> f64 {
+    if v == -9223372036854775807 - 1 { return -9223372036854775808.0 }
+    var a = v
+    if v < 0 { a = -v }
+    var len: i64 = 0
+    while len < 63 && (a >> len) != 0 { len += 1 }
+    let s = len - i64(keep)
+    if s <= 0 { return f64(v) }
+    var q = a >> s
+    let rem = a & ((i64(1) << s) - 1)
+    let half = i64(1) << (s - 1)
+    if rem > half || (rem == half && (q & 1) == 1) { q += 1 }
+    let r = f64(q) * f64_from_bits((1023 + s) << 52)
+    if v < 0 { return -r }
+    return r
+}

@@ -1,0 +1,1533 @@
+# std.kplan: run a tensor kernel program on a GPU, or on the CPU with the GPU's rules (docs/decisions/0025-kernel-plans-on-the-gpu.md).
+#
+#   import std.kplan
+#   import std.dist
+#   let g = dist.init()?
+#   var p = kplan.load(fs.read("step.plan.json")?, g.gpu(), g)?   # the JSON that `neuralese plan kernel.nls` writes
+#   let outs = p.run({"x": x, "w": w})?                            # {name: Tensor<f32>}, on the CPU
+#
+# The plan is the program after the compiler has inlined its words, worked out its shapes and written out its grads
+# (compiler/kc.nls, plan). This module walks it and starts one of a few kernels for each operation: one for every
+# elementwise operation (with broadcasting, and for copies, fills and transposes), one for sums and maxima along an
+# axis, one for scans, one for gathers and two for the FP8 round trip. Matrix products are t.matmul (cuBLAS on a GPU
+# when it is found), and collectives are std.dist's. The buffers of the other operations are made once, on the
+# device, when the plan loads, as the C keeps them in static arrays. Inputs are copied to the device on each run and
+# outputs back to the CPU.
+#
+# Results are the C back end's, operation for operation, with two differences: exp, log, tanh, sin and cos are
+# std.gpu's (within about 1 ulp of the C library's), and a gather index out of range is reported when the run ends,
+# not when it is met.
+#
+# Speed (docs/decisions/0036-fast-kernel-plans.md). When the plan loads, runs of elementwise operations over the same
+# shape become one launch of fused_f32, a small interpreter whose registers live in shared memory, with the same
+# bits as the separate kernels. Reshapes become views of their source, and fills of a number are made once at load.
+# On a GPU, the passes of a loop are recorded as CUDA graphs on a stream of the plan's own, in pieces that end at each
+# collective; the collectives run between the pieces. A product of two bf16 values whose result is rounded to bf16
+# (what bf16 training programs write) runs on tensor cores, as gpu.matmul_bf16 does it, on a GPU of compute
+# capability 8.0 or later; on the CPU it is worked out the same way. kplan.opts() reads NLS_KPLAN_FUSE,
+# NLS_KPLAN_GRAPHS and NLS_KPLAN_BF16, and any of them set to 0 turns that part off; load_with takes the choices
+# directly, and summary() counts the launches.
+
+import std.dist
+import std.gpu
+import std.json
+import std.os
+import std.strings
+
+fn threads() -> int { return 256 }
+
+# Blocks for n elements, each thread taking every grid-th element after its first.
+fn blocks(n: int) -> int {
+    var b = (n + threads() - 1) / threads()
+    if b > 65536 { b = 65536 }
+    if b < 1 { b = 1 }
+    return b
+}
+
+# -- kernels ------------------------------------------------------------------------------------------------------
+
+# a when it is greater or NaN, else b, as the C back end's nls_max; with < for nls_min.
+@device
+fn max_nan(a: f32, b: f32) -> f32 {
+    if a > b || a != a { return a }
+    return b
+}
+
+@device
+fn min_nan(a: f32, b: f32) -> f32 {
+    if a < b || a != a { return a }
+    return b
+}
+
+# v rounded to bfloat16, to nearest even, as torch does (the C back end's nls_bf16).
+@device
+fn bf16_f32(v: f32) -> f32 {
+    let u = i64(f32_bits(v))
+    var mag = u
+    if u < 0 { mag = u + 2147483648 }
+    if mag >= 0x7f800000 { return v }
+    mag = mag + 0x7fff + (mag / 65536) % 2
+    mag = (mag / 65536) * 65536
+    if u < 0 { return f32_from_bits(i32(mag - 2147483648)) }
+    return f32_from_bits(i32(mag))
+}
+
+# One elementwise operation by its code (code_of below).
+@device
+fn apply(op: int, x: f32, y: f32, z: f32) -> f32 {
+    if op == 0 { return -x }
+    if op == 1 { return exp(x) }
+    if op == 2 { return log(x) }
+    if op == 3 { return tanh(x) }
+    if op == 4 { return sin(x) }
+    if op == 5 { return cos(x) }
+    if op == 6 { return max_nan(x, 0.0) }
+    if op == 7 { return sqrt(x) }
+    if op == 8 { return 1.0 / x }
+    if op == 9 { return bf16_f32(x) }
+    if op == 20 { return x + y }
+    if op == 21 { return x - y }
+    if op == 22 { return x * y }
+    if op == 23 { return x / y }
+    if op == 24 { return max_nan(x, y) }
+    if op == 25 { return min_nan(x, y) }
+    if op == 26 {
+        if x > y { return 1.0 }
+        return 0.0
+    }
+    if op == 30 {
+        if x != 0.0 { return y }
+        return z
+    }
+    return x
+}
+
+# y[i] = apply(op, a, b, c) with each operand read through m: [nd, the nd sizes of y, then a's, b's and c's stride
+# along each of y's axes] (0 where an operand is broadcast). Bit k of nums set: operand k is the number nk instead.
+@kernel
+fn ew_f32(y: Tensor<f32>, a: Tensor<f32>, b: Tensor<f32>, c: Tensor<f32>, m: Tensor<i64>, op: int, nums: int,
+          na: f32, nb: f32, nc: f32) {
+    let n = len(y)
+    let nd = m[0]
+    var i = global_id(0)
+    while i < n {
+        var r = i
+        var oa = 0
+        var ob = 0
+        var oc = 0
+        var k = nd - 1
+        while k >= 0 {
+            let size = m[1 + k]
+            let q = r % size
+            r = r / size
+            oa += q * m[1 + nd + k]
+            ob += q * m[1 + 2 * nd + k]
+            oc += q * m[1 + 3 * nd + k]
+            k -= 1
+        }
+        var x = na
+        if nums % 2 == 0 { x = a[oa] }
+        var w = nb
+        if (nums / 2) % 2 == 0 { w = b[ob] }
+        var z = nc
+        if (nums / 4) % 2 == 0 { z = c[oc] }
+        y[i] = apply(op, x, w, z)
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# A run of elementwise operations of one shape in one launch (fusion; docs/decisions/0028-fused-kernel-plans.md).
+# Each thread keeps its element's values in 24 registers, kept in shared memory: registers 0 to 7 are the inputs
+# x0 to x7 read through m ([nd, the nd sizes of the output, then each input's stride along each axis]), and 8 and up
+# the operations' results. prog is [count, then 5 numbers for each step: code, register written, and 3 operands],
+# an operand being a register (below 24) or nums[k - 24]. Code -1 stores register a into output dst (o0 to o5).
+# Each operation is apply's, on f32, so the results are the separate kernels' to the bit.
+@kernel
+fn fused_f32(o0: Tensor<f32>, o1: Tensor<f32>, o2: Tensor<f32>, o3: Tensor<f32>, o4: Tensor<f32>, o5: Tensor<f32>,
+             x0: Tensor<f32>, x1: Tensor<f32>, x2: Tensor<f32>, x3: Tensor<f32>, x4: Tensor<f32>, x5: Tensor<f32>,
+             x6: Tensor<f32>, x7: Tensor<f32>, m: Tensor<i64>, prog: Tensor<i64>, nums: Tensor<f32>, nin: int,
+             n: int) {
+    let r: Shared<f32> = shared(6144)
+    let t = thread_id(0)
+    let w = block_dim(0)
+    let nd = m[0]
+    let steps = prog[0]
+    var i = global_id(0)
+    while i < n {
+        var rem = i
+        var f0 = 0
+        var f1 = 0
+        var f2 = 0
+        var f3 = 0
+        var f4 = 0
+        var f5 = 0
+        var f6 = 0
+        var f7 = 0
+        var k = nd - 1
+        while k >= 0 {
+            let size = m[1 + k]
+            let q = rem % size
+            rem = rem / size
+            f0 += q * m[1 + nd + k]
+            f1 += q * m[1 + 2 * nd + k]
+            f2 += q * m[1 + 3 * nd + k]
+            f3 += q * m[1 + 4 * nd + k]
+            f4 += q * m[1 + 5 * nd + k]
+            f5 += q * m[1 + 6 * nd + k]
+            f6 += q * m[1 + 7 * nd + k]
+            f7 += q * m[1 + 8 * nd + k]
+            k -= 1
+        }
+        if nin > 0 { r[t] = x0[f0] }
+        if nin > 1 { r[w + t] = x1[f1] }
+        if nin > 2 { r[2 * w + t] = x2[f2] }
+        if nin > 3 { r[3 * w + t] = x3[f3] }
+        if nin > 4 { r[4 * w + t] = x4[f4] }
+        if nin > 5 { r[5 * w + t] = x5[f5] }
+        if nin > 6 { r[6 * w + t] = x6[f6] }
+        if nin > 7 { r[7 * w + t] = x7[f7] }
+        var p = 0
+        while p < steps {
+            let at = 1 + 5 * p
+            let code = prog[at]
+            let dst = prog[at + 1]
+            let sa = prog[at + 2]
+            var a = nums[0]
+            if sa < 24 { a = r[sa * w + t] } else { a = nums[sa - 24] }
+            if code == -1 {
+                if dst == 0 { o0[i] = a }
+                if dst == 1 { o1[i] = a }
+                if dst == 2 { o2[i] = a }
+                if dst == 3 { o3[i] = a }
+                if dst == 4 { o4[i] = a }
+                if dst == 5 { o5[i] = a }
+            } else {
+                let sb = prog[at + 3]
+                var b = nums[0]
+                if sb < 24 { b = r[sb * w + t] } else { b = nums[sb - 24] }
+                let sc = prog[at + 4]
+                var c = nums[0]
+                if sc < 24 { c = r[sc * w + t] } else { c = nums[sc - 24] }
+                r[dst * w + t] = apply(code, a, b, c)
+            }
+            p += 1
+        }
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# The sum (mx 0) or the maximum (mx 1) along the middle axis of x seen as [outer, n, inner], added in order as the C
+# back end adds.
+@kernel
+fn reduce_f32(x: Tensor<f32>, y: Tensor<f32>, outer: int, n: int, inner: int, mx: int) {
+    let total = outer * inner
+    var i = global_id(0)
+    while i < total {
+        let p = i / inner
+        let q = i % inner
+        var acc: f32 = 0.0
+        if mx == 1 { acc = -f32_from_bits(0x7f800000) }
+        var k = 0
+        while k < n {
+            let v = x[(p * n + k) * inner + q]
+            if mx == 1 { acc = max_nan(acc, v) } else { acc = acc + v }
+            k += 1
+        }
+        y[i] = acc
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# h = a * h + b along the middle axis of [outer, t, inner], from h = 0; a and b have y's shape, or are the numbers
+# na and nb (bits 0 and 1 of nums).
+@kernel
+fn scan_f32(a: Tensor<f32>, b: Tensor<f32>, y: Tensor<f32>, outer: int, t: int, inner: int, nums: int, na: f32,
+            nb: f32) {
+    let total = outer * inner
+    var i = global_id(0)
+    while i < total {
+        let p = i / inner
+        let q = i % inner
+        var h: f32 = 0.0
+        var s = 0
+        while s < t {
+            let j = (p * t + s) * inner + q
+            var x = na
+            if nums % 2 == 0 { x = a[j] }
+            var w = nb
+            if (nums / 2) % 2 == 0 { w = b[j] }
+            h = x * h + w
+            y[j] = h
+            s += 1
+        }
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# Rows of x seen as [outer, n, inner], picked along the middle axis by idx (jj indexes, negative ones counting from
+# the end). An index out of range sets bad[0] and writes 0.
+@kernel
+fn gather_f32(x: Tensor<f32>, idx: Tensor<f32>, y: Tensor<f32>, bad: Tensor<i32>, outer: int, n: int, inner: int,
+              jj: int) {
+    let total = outer * jj * inner
+    let nf = f32(n)
+    var e = global_id(0)
+    while e < total {
+        let p = e / (jj * inner)
+        let rest = e % (jj * inner)
+        let j = rest / inner
+        let q = rest % inner
+        let v = idx[j]
+        var ok = v > -nf - 1.0 && v < nf
+        var r = 0
+        if ok {
+            r = int(v)
+            if r < 0 { r += n }
+            ok = r >= 0 && r < n
+        }
+        if ok {
+            y[e] = x[(p * n + r) * inner + q]
+        } else {
+            y[e] = 0.0
+            bad[0] = 1
+        }
+        e += grid_dim(0) * block_dim(0)
+    }
+}
+
+# The largest |x| into out[0], NaN when x holds one; one block.
+@kernel
+fn absmax_f32(x: Tensor<f32>, out: Tensor<f32>) {
+    let tile: Shared<f32> = shared(256)
+    let t = thread_id(0)
+    var acc: f32 = 0.0
+    var j = t
+    while j < len(x) {
+        acc = max_nan(acc, abs(x[j]))
+        j += block_dim(0)
+    }
+    tile[t] = acc
+    barrier()
+    var half = block_dim(0) / 2
+    while half > 0 {
+        if t < half { tile[t] = max_nan(tile[t], tile[t + half]) }
+        barrier()
+        half = half / 2
+    }
+    if t == 0 { out[0] = tile[0] }
+}
+
+# v rounded to mbits mantissa bits, exponents from emin (subnormals below), to nearest even (nls_round_fp).
+@device
+fn round_fp(v: f32, mbits: int, emin: int) -> f32 {
+    if v == 0.0 || v != v || abs(v) == f32_from_bits(0x7f800000) { return v }
+    let u = i64(f32_bits(v))
+    var mag = u
+    if u < 0 { mag = u + 2147483648 }
+    var e = mag / 8388608 - 127
+    if e < emin { e = emin }
+    let q = f32_from_bits(i32((e - mbits + 127) * 8388608))
+    let z = v / q
+    var f = floor(z)
+    let d = z - f
+    if d > 0.5 || (d == 0.5 && f - 2.0 * floor(f / 2.0) == 1.0) { f = f + 1.0 }
+    return f * q
+}
+
+# The per-tensor FP8 round trip of tensorwise FP8 training: scale = max(amax, 1e-12) / mx, x / scale clamped to the
+# format's largest and rounded, then the scale multiplied back in.
+@kernel
+fn fp8_f32(x: Tensor<f32>, y: Tensor<f32>, amax: Tensor<f32>, mbits: int, emin: int, mx: f32) {
+    let s = max_nan(amax[0], 0.000000000001) / mx
+    var i = global_id(0)
+    while i < len(y) {
+        var t = x[i] / s
+        if t > mx { t = mx } else if t < -mx { t = -mx }
+        y[i] = round_fp(t, mbits, emin) * s
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# y = x rounded to bf16, to nearest even, as storing an f32 in a bf16 tensor does.
+@kernel
+fn to_bf16(y: Tensor<bf16>, x: Tensor<f32>) {
+    var i = global_id(0)
+    while i < len(y) {
+        y[i] = x[i]
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# y = x, the bf16 values as f32 (exactly).
+@kernel
+fn of_bf16(y: Tensor<f32>, x: Tensor<bf16>) {
+    var i = global_id(0)
+    while i < len(y) {
+        y[i] = x[i]
+        i += grid_dim(0) * block_dim(0)
+    }
+}
+
+# -- the plan ------------------------------------------------------------------------------------------------------
+
+# An input or output: its name and shape.
+pub struct Arg {
+    name: str
+    shape: [int]
+}
+
+# One statement. kind 0 is an operation, 1 a copy, 2 a loop, whose body is the statements after it up to hi; 3 a
+# fused kernel, 4 a view, 5 made at load and 6 a matrix product on tensor cores in bf16.
+struct S {
+    kind: int
+    op: str
+    code: int          # the elementwise code, -1 for other operations
+    d: int             # the buffer written (1 and up)
+    a: [int]           # argument buffers, 0 where the argument is a number
+    n: [float]         # the numbers, where a[k] is 0
+    axis: int
+    perm: [int]
+    hi: int
+    carry: [int]
+    fin: [int]
+    meta: Tensor<i64>  # how ew_f32 reads the operands
+    metas: [Tensor<i64>]   # more tables: a loop's counter and carries, a scan's operands, all_to_all's way back
+    tmp: [Tensor<f32>] # scratch buffers on the device
+    bt: [Tensor<bf16>] # kind 6: the operands in bf16, on the device
+    mh: [int]          # meta, on the CPU
+    ops: int           # the plan's operations it stands for (a fused kernel's)
+}
+
+pub struct Plan {
+    dev: str
+    g: dist.Group
+    inputs: [Arg]
+    outputs: [Arg]
+    in_ids: [int]
+    out_ids: [int]
+    shapes: [[int]]
+    body: [S]
+    vals: [Tensor<f32>]
+    bad: Tensor<i32>
+    graphs: bool
+    streams: [gpu.Stream]  # the stream graphs record on and replay on, when graphs
+    gr: [gpu.Graph]        # a graph of one pass of a loop's body, for the loop at gr_at
+    gr_at: [int]
+    dummy: Tensor<f32>     # fills fused_f32's unused places
+    recording: bool        # inside gpu.capture: loops run as they are
+}
+
+# How a plan runs: fuse runs elementwise operations of one shape in one kernel, makes reshapes views and constants
+# once; graphs records one pass of a loop's body in a CUDA graph and replays it (on a GPU only).
+pub struct Opts {
+    fuse: bool
+    graphs: bool
+    bf16: bool     # products rounded to bf16 on tensor cores
+}
+
+# All on; NLS_KPLAN_FUSE=0, NLS_KPLAN_GRAPHS=0 or NLS_KPLAN_BF16=0 in the environment turns one off.
+pub fn opts() -> Opts {
+    return Opts { fuse: os.env("NLS_KPLAN_FUSE").unwrap_or("1") != "0",
+                  graphs: os.env("NLS_KPLAN_GRAPHS").unwrap_or("1") != "0",
+                  bf16: os.env("NLS_KPLAN_BF16").unwrap_or("1") != "0" }
+}
+
+fn code_of(op: str) -> int {
+    let names = ["neg", "exp", "log", "tanh", "sin", "cos", "relu", "sqrt", "recip", "bf16"]
+    for k in 0..names.len() { if names[k] == op { return k } }
+    if op == "grad_bf16" || op == "grad_fp8_e5m2" { return 10 }
+    let two = ["add", "sub", "mul", "div", "max", "min", "gt"]
+    for k in 0..two.len() { if two[k] == op { return 20 + k } }
+    if op == "where" { return 30 }
+    return -1
+}
+
+fn prod(xs: [int]) -> int {
+    var n = 1
+    for x in xs { n = n * x }
+    return n
+}
+
+fn part(xs: [int], a: int, z: int) -> [int] {
+    var out: [int] = []
+    for i in a..z { out.push(xs[i]) }
+    return out
+}
+
+fn same(a: [int], b: [int]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn strides(shape: [int]) -> [int] {
+    var st: [int] = []
+    for d in shape { st.push(0) }
+    var acc = 1
+    var i = shape.len() - 1
+    while i >= 0 {
+        st[i] = acc
+        acc = acc * shape[i]
+        i -= 1
+    }
+    return st
+}
+
+# The strides of an operand of shape s broadcast to out, along out's axes.
+fn bstrides(s: [int], out: [int]) -> [int] {
+    let st = strides(s)
+    let off = out.len() - s.len()
+    var r: [int] = []
+    for k in 0..out.len() {
+        if k < off || s[k - off] == 1 { r.push(0) } else { r.push(st[k - off]) }
+    }
+    return r
+}
+
+fn shape_str(s: [int]) -> str {
+    var parts: [str] = []
+    for d in s { parts.push(str(d)) }
+    return "[" + strings.join(parts, ", ") + "]"
+}
+
+fn ints(v: json.Json, what: str) -> Result<[int], str> {
+    var out: [int] = []
+    match v.as_list() {
+        Some(xs) => {
+            for x in xs {
+                match x.as_int() {
+                    Some(n) => out.push(n)
+                    None => return Err("the plan's " + what + " holds something other than integers")
+                }
+            }
+        }
+        None => return Err("the plan's " + what + " is not a list")
+    }
+    return Ok(out)
+}
+
+fn field(v: json.Json, key: str) -> Result<json.Json, str> {
+    match v.get(key) {
+        Some(x) => return Ok(x)
+        None => return Err("a plan statement has no " + key)
+    }
+}
+
+fn on(dev: str, xs: [int]) -> Tensor<i64> {
+    let t = Tensor.from(xs).i64()
+    return t.to(dev)
+}
+
+fn zeros(dev: str, shape: [int]) -> Tensor<f32> {
+    let t: Tensor<f32> = Tensor.zeros(shape)
+    return t.to(dev)
+}
+
+# ew_f32's table for an output of shape out and operands of the given shapes (a number has shape []).
+fn table(out: [int], ops: [[int]]) -> [int] {
+    var flat = true
+    for s in ops { if !same(s, out) && prod(s) != 1 { flat = false } }
+    var dims: [int] = []
+    var per: [[int]] = []
+    if flat {
+        dims.push(prod(out))
+        for s in ops {
+            if prod(s) == 1 && prod(out) != 1 { per.push([0]) } else { per.push([1]) }
+        }
+    } else {
+        dims = out
+        for s in ops { per.push(bstrides(s, out)) }
+    }
+    while per.len() < 3 {
+        var z: [int] = []
+        for d in dims { z.push(0) }
+        per.push(z)
+    }
+    var m: [int] = [dims.len()]
+    for d in dims { m.push(d) }
+    for p in per { for x in p { m.push(x) } }
+    return m
+}
+
+fn new_s(kind: int, op: str, d: int) -> S {
+    let none: Tensor<i64> = Tensor.zeros([1]).i64()
+    return S { kind: kind, op: op, code: -1, d: d, a: [], n: [], axis: 0, perm: [], hi: 0, carry: [], fin: [],
+               meta: none, metas: [], tmp: [], bt: [], mh: [], ops: 1 }
+}
+
+struct Loader {
+    dev: str
+    world: int
+    shapes: [[int]]
+    out: [S]
+}
+
+impl Loader {
+    fn shape(self, id: int) -> [int] { return self.shapes[id - 1] }
+
+    fn arg_shape(self, s: S, k: int) -> [int] {
+        if s.a[k] == 0 { return [] }
+        return self.shape(s.a[k])
+    }
+
+    fn add(var self, st: json.Json) -> Result<int, str> {
+        let op = field(st, "op")?.as_str().unwrap_or("")
+        var s = new_s(0, op, 0)
+        if op == "loop" {
+            s.kind = 2
+            let c = field(st, "count")?
+            match c.as_int() {
+                Some(id) => {
+                    s.a = [id]
+                    s.n = [0.0]
+                }
+                None => {
+                    s.a = [0]
+                    s.n = [c.get("n").unwrap_or(json.Json.Null).as_float().unwrap_or(0.0)]
+                }
+            }
+            s.d = field(st, "i")?.as_int().unwrap_or(0)
+            s.carry = ints(field(st, "carry")?, "carry")?
+            s.fin = ints(field(st, "fin")?, "fin")?
+            s.metas.push(on(self.dev, [1, 1, 0, 0, 0]))
+            for c in s.carry { s.metas.push(on(self.dev, [1, prod(self.shape(c)), 1, 0, 0])) }
+            let at = self.out.len()
+            self.out.push(s)
+            match field(st, "body")?.as_list() {
+                Some(xs) => { for x in xs { let _ = self.add(x)? } }
+                None => return Err("a plan loop's body is not a list")
+            }
+            self.out[at].hi = self.out.len()
+            return Ok(0)
+        }
+        s.d = field(st, "d")?.as_int().unwrap_or(0)
+        if s.d < 1 || s.d > self.shapes.len() { return Err("a plan statement writes buffer " + str(s.d) + ", which it does not have") }
+        match field(st, "a")?.as_list() {
+            Some(xs) => {
+                for x in xs {
+                    match x.as_int() {
+                        Some(id) => {
+                            if id < 1 || id > self.shapes.len() { return Err("a plan statement reads buffer " + str(id) + ", which it does not have") }
+                            s.a.push(id)
+                            s.n.push(0.0)
+                        }
+                        None => {
+                            s.a.push(0)
+                            s.n.push(x.get("n").unwrap_or(json.Json.Null).as_float().unwrap_or(0.0))
+                        }
+                    }
+                }
+            }
+            None => return Err("a plan statement's arguments are not a list")
+        }
+        if op == "copy" {
+            s.kind = 1
+            s.code = 10
+            s.mh = table(self.shape(s.d), [self.shape(s.d)])
+            s.meta = on(self.dev, s.mh)
+            self.out.push(s)
+            return Ok(0)
+        }
+        if st.get("axis").is_some() { s.axis = field(st, "axis")?.as_int().unwrap_or(0) }
+        if st.get("perm").is_some() { s.perm = ints(field(st, "perm")?, "perm")? }
+        let so = self.shape(s.d)
+        s.code = code_of(op)
+        if s.code >= 0 {
+            var ops: [[int]] = []
+            for k in 0..s.a.len() { ops.push(self.arg_shape(s, k)) }
+            s.mh = table(so, ops)
+            s.meta = on(self.dev, s.mh)
+        } else if op == "reshape" {   # a view of its argument: the same elements in the same order
+            s.kind = 4
+        } else if op == "const" || op == "fill" {
+            s.code = 10
+            s.mh = table(so, [self.arg_shape(s, 0)])
+            s.meta = on(self.dev, s.mh)
+            if op == "fill" {   # fill(value, like): the value read like a number
+                s.a = [s.a[0]]
+                s.n = [s.n[0]]
+            }
+        } else if op == "transpose" {
+            let xs = strides(self.arg_shape(s, 0))
+            var m: [int] = [so.len()]
+            for x in so { m.push(x) }
+            for j in 0..s.perm.len() { m.push(xs[s.perm[j]]) }
+            for j in 0..2 * so.len() { m.push(0) }
+            s.code = 10
+            s.mh = m
+            s.meta = on(self.dev, m)
+        } else if op == "scan" {
+            for k in 0..2 {   # broadcast operands made dense first, as the C does
+                if s.a[k] != 0 && !same(self.shape(s.a[k]), so) {
+                    s.tmp.push(zeros(self.dev, so))
+                    s.metas.push(on(self.dev, table(so, [self.shape(s.a[k])])))
+                }
+            }
+        } else if op == "fp8_e4m3" || op == "fp8_e5m2" {
+            s.tmp.push(zeros(self.dev, [1]))
+        } else if op == "all_to_all" {
+            let pre = prod(part(so, 0, s.axis))
+            let len = so[s.axis]
+            let post = prod(part(so, s.axis + 1, so.len()))
+            if len % self.world != 0 {
+                return Err("all_to_all splits an axis that does not divide by the number of ranks")
+            }
+            if pre > 1 {
+                let blk = len / self.world
+                # send buffer [world, pre, blk, post] from x [pre, world, blk, post]
+                s.meta = on(self.dev, [4, self.world, pre, blk, post, blk * post, len * post, post, 1, 0, 0, 0, 0, 0,
+                                       0, 0, 0])
+                s.tmp.push(zeros(self.dev, so))
+                # and back: out [pre, world, blk, post] from what arrived [world, pre, blk, post]
+                s.metas.push(on(self.dev, [4, pre, self.world, blk, post, blk * post, pre * blk * post, post, 1, 0, 0,
+                                           0, 0, 0, 0, 0, 0]))
+                s.perm = [pre, blk, post]
+            }
+        } else if (op != "sum" && op != "maxr" && op != "matmul" && op != "gather" && op != "all_reduce_sum" &&
+                   op != "sum_values") {
+            return Err("the GPU runs no " + op + " yet")
+        }
+        self.out.push(s)
+        return Ok(0)
+    }
+}
+
+# -- fusion -------------------------------------------------------------------------------------------------------
+
+# A run of elementwise operations of one shape waiting to be launched as one kernel: the statements (by place in the
+# loaded body), the buffers they write and the buffers they read that none of them writes.
+struct G {
+    shape: [int]
+    mem: [int]
+    writes: [int]
+    reads: [int]
+}
+
+fn has(xs: [int], x: int) -> bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+# The strides of operand k of a statement with ew_f32 table mh along every axis of fd (the output's shape, [1] for a
+# number): the table's own when it has fd's axes, else from its one flat axis (1: in order, 0: broadcast).
+fn full_row(mh: [int], k: int, fd: [int]) -> [int] {
+    let nd = mh[0]
+    if nd == fd.len() && same(part(mh, 1, 1 + nd), fd) { return part(mh, 1 + (k + 1) * nd, 1 + (k + 2) * nd) }
+    if mh[2 + k] != 0 { return strides(fd) }
+    var z: [int] = []
+    for d in fd { z.push(0) }
+    return z
+}
+
+fn zero_row(r: [int]) -> bool {
+    for x in r { if x != 0 { return false } }
+    return true
+}
+
+struct Fuser {
+    dev: str
+    shapes: [[int]]
+    body: [S]          # as loaded
+    ext: [bool]        # buffers kept whatever reads them: inputs, outputs, loop counters, counts and carries
+    readers: [[int]]   # the statements that read each buffer
+    out: [S]
+    pend: [G]
+}
+
+impl Fuser {
+    fn fd(self, s: S) -> [int] {
+        let so = self.shapes[s.d - 1]
+        if so.len() == 0 { return [1] }
+        return so
+    }
+
+    fn fusible(self, s: S) -> bool { return (s.kind == 0 || s.kind == 1) && s.code >= 0 }
+
+    # The arguments and numbers s's kernel reads, as Plan.op passes them.
+    fn args(self, s: S) -> [int] {
+        if s.kind == 1 || s.op == "transpose" { return [s.a[0]] }
+        return s.a
+    }
+
+    fn nums(self, s: S) -> [float] {
+        if s.kind == 1 || s.op == "transpose" { return [0.0] }
+        return s.n
+    }
+
+    fn conflict(self, g: G, s: S) -> bool {
+        for a in s.a { if a != 0 && has(g.writes, a) { return true } }
+        return has(g.reads, s.d) || has(g.writes, s.d)
+    }
+
+    # Whether s can join g: what it reads of g's results it reads element for element.
+    fn joins(self, g: G, s: S) -> bool {
+        if has(g.reads, s.d) { return false }
+        let a = self.args(s)
+        let fd = self.fd(s)
+        for k in 0..a.len() {
+            if a[k] != 0 && has(g.writes, a[k]) && !same(full_row(s.mh, k, fd), strides(fd)) { return false }
+        }
+        return true
+    }
+
+    fn add(var self, i: int) {
+        let s = self.body[i]
+        let so = self.shapes[s.d - 1]
+        var j = self.pend.len() - 1
+        while j >= 0 {
+            if !same(self.pend[j].shape, so) && self.conflict(self.pend[j], s) { self.flush(j) }
+            j -= 1
+        }
+        var t = -1
+        for k in 0..self.pend.len() { if same(self.pend[k].shape, so) { t = k } }
+        if t >= 0 && !self.joins(self.pend[t], s) {
+            self.flush(t)
+            t = -1
+        }
+        if t < 0 {
+            self.pend.push(G { shape: so, mem: [], writes: [], reads: [] })
+            t = self.pend.len() - 1
+        }
+        var g = self.pend[t]
+        g.mem.push(i)
+        for a in s.a { if a != 0 && !has(g.writes, a) && !has(g.reads, a) { g.reads.push(a) } }
+        g.writes.push(s.d)
+        self.pend[t] = g
+    }
+
+    fn flush(var self, j: int) {
+        let g = self.pend[j]
+        var rest: [G] = []
+        for k in 0..self.pend.len() { if k != j { rest.push(self.pend[k]) } }
+        self.pend = rest
+        var at = 0
+        while at < g.mem.len() {
+            let n = self.chunk(g.mem, at)
+            if n == 1 { self.out.push(self.body[g.mem[at]]) } else { self.out.push(self.make(part(g.mem, at, at + n))) }
+            at += n
+        }
+    }
+
+    fn flush_all(var self) {
+        while self.pend.len() > 0 { self.flush(0) }
+    }
+
+    # Whether member m's result must be written: something outside ms reads it, or it is kept.
+    fn stored(self, ms: [int], m: int) -> bool {
+        let d = self.body[m].d
+        if self.ext[d - 1] { return true }
+        for r in self.readers[d - 1] { if !has(ms, r) { return true } }
+        return false
+    }
+
+    # The inputs the statements ms read from memory: [buffer, strides...] for each.
+    fn loads(self, ms: [int]) -> [[int]] {
+        var xs: [[int]] = []
+        var made: [int] = []
+        for m in ms {
+            let s = self.body[m]
+            let a = self.args(s)
+            let fd = self.fd(s)
+            for k in 0..a.len() {
+                if a[k] != 0 && !has(made, a[k]) {
+                    var key = [a[k]]
+                    for x in full_row(s.mh, k, fd) { key.push(x) }
+                    var seen = false
+                    for x in xs { if same(x, key) { seen = true } }
+                    if !seen { xs.push(key) }
+                }
+            }
+            made.push(s.d)
+        }
+        return xs
+    }
+
+    fn stores(self, ms: [int]) -> int {
+        var n = 0
+        for m in ms { if self.stored(ms, m) { n += 1 } }
+        return n
+    }
+
+    # How many of mem's statements from at go in one kernel: at most 16, reading at most 8 inputs and writing at
+    # most 6 outputs.
+    fn chunk(self, mem: [int], at: int) -> int {
+        var n = 1
+        while at + n < mem.len() && n < 16 && self.loads(part(mem, at, at + n + 1)).len() <= 8 { n += 1 }
+        while n > 1 && (self.stores(part(mem, at, at + n)) > 6 || self.loads(part(mem, at, at + n)).len() > 8) {
+            n -= 1
+        }
+        return n
+    }
+
+    # The statement that runs ms in one launch of fused_f32.
+    fn make(self, ms: [int]) -> S {
+        let first = self.body[ms[0]]
+        let fd = self.fd(first)
+        let xs = self.loads(ms)
+        var prog: [int] = [0]
+        var nums: [float] = [0.0]
+        var made: [int] = []
+        var steps = 0
+        for c in 0..ms.len() {
+            let s = self.body[ms[c]]
+            let a = self.args(s)
+            let n = self.nums(s)
+            var code = s.code
+            if s.kind == 1 || s.op == "transpose" { code = 10 }
+            prog.push(code)
+            prog.push(8 + c)
+            for k in 0..3 {
+                if k < a.len() && a[k] != 0 {
+                    var r = -1
+                    for q in 0..made.len() { if made[q] == a[k] { r = 8 + q } }
+                    if r < 0 {
+                        var key = [a[k]]
+                        for x in full_row(s.mh, k, fd) { key.push(x) }
+                        for q in 0..xs.len() { if same(xs[q], key) { r = q } }
+                    }
+                    prog.push(r)
+                } else {
+                    var v = 0.0
+                    if k < n.len() { v = n[k] }
+                    prog.push(24 + nums.len())
+                    nums.push(v)
+                }
+            }
+            made.push(s.d)
+            steps += 1
+        }
+        var outs: [int] = []
+        for c in 0..ms.len() {
+            if self.stored(ms, ms[c]) {
+                prog.push(-1)
+                prog.push(outs.len())
+                prog.push(8 + c)
+                prog.push(0)
+                prog.push(0)
+                outs.push(self.body[ms[c]].d)
+                steps += 1
+            }
+        }
+        prog[0] = steps
+        # the table: one flat axis when every input is read in order or is one number
+        var flat = true
+        for x in xs {
+            let r = part(x, 1, x.len())
+            if !same(r, strides(fd)) && !zero_row(r) { flat = false }
+        }
+        var m: [int] = []
+        if flat {
+            m = [1, prod(fd)]
+            for x in xs {
+                if zero_row(part(x, 1, x.len())) { m.push(0) } else { m.push(1) }
+            }
+            while m.len() < 10 { m.push(0) }
+        } else {
+            m = [fd.len()]
+            for d in fd { m.push(d) }
+            for x in xs { for k in 1..x.len() { m.push(x[k]) } }
+            for k in xs.len()..8 { for d in fd { m.push(0) } }
+        }
+        var ins: [int] = []
+        for x in xs { ins.push(x[0]) }
+        var f = new_s(3, "fused", first.d)
+        f.ops = ms.len()
+        f.a = ins
+        f.carry = outs
+        f.meta = on(self.dev, m)
+        f.metas = [on(self.dev, prog)]
+        let t: Tensor<f64> = Tensor.from(nums)
+        let tf: Tensor<f32> = t.f32()
+        f.tmp = [tf.to(self.dev)]
+        return f
+    }
+
+    # Statements lo to hi of the loaded body, fused, onto out; loops keep their bodies apart.
+    fn region(var self, lo: int, hi: int) {
+        var i = lo
+        while i < hi {
+            let s = self.body[i]
+            if s.kind == 2 {
+                self.flush_all()
+                let at = self.out.len()
+                self.out.push(s)
+                self.region(i + 1, s.hi)
+                self.flush_all()
+                var l = self.out[at]
+                l.hi = self.out.len()
+                self.out[at] = l
+                i = s.hi
+                continue
+            }
+            if s.kind == 5 {
+                self.out.push(s)
+            } else if self.fusible(s) {
+                self.add(i)
+            } else {
+                var j = self.pend.len() - 1
+                while j >= 0 {
+                    if self.conflict(self.pend[j], s) { self.flush(j) }
+                    j -= 1
+                }
+                self.out.push(s)
+            }
+            i += 1
+        }
+    }
+}
+
+fn args_of(v: json.Json, what: str) -> Result<[[json.Json]], str> {
+    var out: [[json.Json]] = []
+    match v.get(what) {
+        Some(x) => {
+            match x.as_list() {
+                Some(xs) => {
+                    for e in xs {
+                        match e.as_list() {
+                            Some(t) => {
+                                if t.len() != 3 { return Err("the plan's " + what + " are not [name, shape, buffer]") }
+                                out.push(t)
+                            }
+                            None => return Err("the plan's " + what + " are not [name, shape, buffer]")
+                        }
+                    }
+                }
+                None => return Err("the plan's " + what + " is not a list")
+            }
+        }
+        None => return Err("the plan has no " + what)
+    }
+    return Ok(out)
+}
+
+# Whether dev works out bf16 products on tensor cores: a GPU of compute capability 8.0 or later. The CPU works them out
+# the same way, so it does too.
+fn tensor_cores(dev: str) -> bool {
+    if !dev.starts_with("cuda:") { return true }
+    match gpu.device(int(dev.slice(5, dev.len()))) {
+        Ok(d) => return int(d.capability.split(".")[0]) >= 8
+        Err(_) => return false
+    }
+}
+
+# The body with each product of two bf16 values whose result only bf16 reads made kind 6, a product on tensor cores.
+# A value is bf16 when its buffer is written once, by bf16 or by a copy, transpose, reshape or grad_bf16 of a bf16
+# value. gpu.matmul_bf16 adds the exact products in f32 and rounds each element once, so bf16 of its result is the
+# rounding bf16 makes of the f32 product, the sums in another order.
+fn bf16_products(body: [S], shapes: [[int]], keep: [bool], moved: [int], dev: str) -> [S] {
+    var out = body
+    var writes: [int] = []
+    var readers: [[int]] = []
+    var exact: [bool] = []
+    for x in shapes {
+        writes.push(0)
+        readers.push([])
+        exact.push(false)
+    }
+    for i in 0..body.len() {
+        let s = body[i]
+        writes[s.d - 1] += 1
+        for a in s.a { if a != 0 { readers[a - 1].push(i) } }
+    }
+    for i in 0..body.len() {
+        let s = body[i]
+        let d = s.d
+        if s.kind == 2 || writes[d - 1] != 1 || has(moved, d) { continue }
+        if s.kind == 0 && s.op == "bf16" {
+            exact[d - 1] = true
+        } else if ((s.kind == 1 || s.kind == 4 || s.op == "grad_bf16" || s.op == "transpose" || s.op == "reshape") &&
+                   s.a.len() > 0 && s.a[0] != 0) {
+            exact[d - 1] = exact[s.a[0] - 1]
+        } else if s.kind == 0 && s.op == "matmul" && !keep[d - 1] && exact[s.a[0] - 1] && exact[s.a[1] - 1] {
+            var only = readers[d - 1].len() > 0
+            for r in readers[d - 1] { if body[r].kind != 0 || body[r].op != "bf16" { only = false } }
+            if only {
+                var m = s
+                m.kind = 6
+                m.bt = [gpu.empty_bf16(shapes[s.a[0] - 1], dev), gpu.empty_bf16(shapes[s.a[1] - 1], dev)]
+                out[i] = m
+                exact[d - 1] = true
+            }
+        }
+    }
+    return out
+}
+
+# The plan in text (from `neuralese plan`), ready to run on dev ("cpu", or "cuda:N") in group g, with opts().
+pub fn load(text: str, dev: str, g: dist.Group) -> Result<Plan, str> { return load_with(text, dev, g, opts()) }
+
+# Buffers read whatever the plan's statements do: inputs, outputs, loop counters, counts, carries and their values.
+fn kept(n: int, body: [S], ins: [int], outs: [int]) -> [bool] {
+    var ext: [bool] = []
+    for i in 0..n { ext.push(false) }
+    for i in ins { ext[i - 1] = true }
+    for i in outs { ext[i - 1] = true }
+    for s in body {
+        if s.kind == 2 {
+            ext[s.d - 1] = true
+            if s.a[0] != 0 { ext[s.a[0] - 1] = true }
+            for c in s.carry { ext[c - 1] = true }
+            for c in s.fin { ext[c - 1] = true }
+        }
+    }
+    return ext
+}
+
+pub fn load_with(text: str, dev: str, g: dist.Group, o: Opts) -> Result<Plan, str> {
+    let doc = json.parse(text)?
+    if doc.get("version").unwrap_or(json.Json.Null).as_int().unwrap_or(0) != 1 {
+        return Err("not a plan from `neuralese plan` (version 1)")
+    }
+    var shapes: [[int]] = []
+    match doc.get("buffers") {
+        Some(b) => {
+            match b.as_list() {
+                Some(xs) => { for x in xs { shapes.push(ints(x, "buffers")?) } }
+                None => return Err("the plan's buffers are not a list")
+            }
+        }
+        None => return Err("the plan has no buffers")
+    }
+    var p = Plan { dev: dev, g: g, inputs: [], outputs: [], in_ids: [], out_ids: [], shapes: shapes, body: [], vals: [],
+                   bad: Tensor.zeros([1]).i32().to(dev), graphs: o.graphs && dev != "cpu", streams: [], gr: [],
+                   gr_at: [], dummy: zeros(dev, [1]), recording: false }
+    for e in args_of(doc, "inputs")? {
+        p.inputs.push(Arg { name: e[0].as_str().unwrap_or(""), shape: ints(e[1], "inputs")? })
+        p.in_ids.push(e[2].as_int().unwrap_or(0))
+    }
+    for e in args_of(doc, "outputs")? {
+        p.outputs.push(Arg { name: e[0].as_str().unwrap_or(""), shape: ints(e[1], "outputs")? })
+        p.out_ids.push(e[2].as_int().unwrap_or(0))
+    }
+    var ld = Loader { dev: dev, world: g.size(), shapes: shapes, out: [] }
+    match doc.get("body") {
+        Some(b) => {
+            match b.as_list() {
+                Some(xs) => { for x in xs { let _ = ld.add(x)? } }
+                None => return Err("the plan's body is not a list")
+            }
+        }
+        None => return Err("the plan has no body")
+    }
+    p.body = ld.out
+    var moved: [int] = []   # buffers the loops write in place: a reshape of one is a copy, not a view
+    for s in p.body {
+        if s.kind == 2 {
+            moved.push(s.d)
+            for c in s.carry { moved.push(c) }
+        }
+    }
+    for i in 0..p.body.len() {
+        var s = p.body[i]
+        if s.kind == 4 && has(moved, s.a[0]) {
+            s.kind = 0
+            s.code = 10
+            s.mh = table(shapes[s.d - 1], [shapes[s.d - 1]])
+            s.meta = on(dev, s.mh)
+            p.body[i] = s
+        }
+    }
+    if o.bf16 && tensor_cores(dev) {
+        p.body = bf16_products(p.body, shapes, kept(shapes.len(), p.body, p.in_ids, p.out_ids), moved, dev)
+    }
+    if o.fuse {
+        let ext = kept(shapes.len(), p.body, p.in_ids, p.out_ids)
+        var writes: [int] = []
+        var readers: [[int]] = []
+        for x in shapes {
+            writes.push(0)
+            readers.push([])
+        }
+        for i in 0..p.body.len() {
+            let s = p.body[i]
+            writes[s.d - 1] += 1
+            for a in s.a { if a != 0 { readers[a - 1].push(i) } }
+        }
+        for i in 0..p.body.len() {   # constants made once, when the plan loads
+            var s = p.body[i]
+            if (s.kind == 0 && (s.op == "const" || s.op == "fill") && s.a[0] == 0 && !ext[s.d - 1] &&
+                writes[s.d - 1] == 1) {
+                s.kind = 5
+                p.body[i] = s
+            }
+        }
+        var f = Fuser { dev: dev, shapes: shapes, body: p.body, ext: ext, readers: readers, out: [], pend: [] }
+        f.region(0, p.body.len())
+        f.flush_all()
+        p.body = f.out
+    }
+    for s in shapes { p.vals.push(zeros(dev, s)) }
+    for s in p.body { if s.kind == 5 { let _ = p.op(s)? } }
+    if p.graphs { p.streams.push(gpu.stream(dev)) }
+    return Ok(p)
+}
+
+# x broadcast to shape as NumPy broadcasts (a scalar or size-1 axes), as a contiguous f32 tensor.
+fn fit(name: str, x: Tensor<f32>, shape: [int]) -> Result<Tensor<f32>, str> {
+    let have = x.shape()
+    if have.len() > shape.len() {
+        return Err("input " + name + " has shape " + shape_str(have) + ", the program takes " + shape_str(shape))
+    }
+    let pad = shape.len() - have.len()
+    for i in 0..have.len() {
+        if have[i] != 1 && have[i] != shape[pad + i] {
+            return Err("input " + name + " has shape " + shape_str(have) + ", the program takes " + shape_str(shape))
+        }
+    }
+    var lead: [int] = []
+    for i in 0..pad { lead.push(1) }
+    for d in have { lead.push(d) }
+    return Ok(x.reshape(lead).expand(shape).contiguous())
+}
+
+impl Plan {
+    fn val(self, id: int) -> Tensor<f32> { return self.vals[id - 1] }
+
+    # ew_f32 over buffer d with the statement's table, its arguments and code.
+    fn ew(self, y: Tensor<f32>, s: S, a: [int], n: [float], code: int, meta: Tensor<i64>) {
+        let size = y.numel()
+        if size == 0 { return }
+        var xs: [Tensor<f32>] = []
+        var nums = 0
+        var vs: [float] = [0.0, 0.0, 0.0]
+        for k in 0..3 {
+            if k < a.len() && a[k] != 0 {
+                xs.push(self.val(a[k]))
+            } else {
+                xs.push(y)
+                nums += 1 << k
+                if k < n.len() { vs[k] = n[k] }
+            }
+        }
+        ew_f32.launch(blocks(size), threads(), y, xs[0], xs[1], xs[2], meta, code, nums, vs[0], vs[1], vs[2])
+    }
+
+    # t as buffer d: in its place, or, when graphs may read buffer d, copied into it so that it stays where they read.
+    fn put(var self, d: int, t: Tensor<f32>) {
+        if self.graphs { gpu.copy_f32(self.vals[d - 1], t) } else { self.vals[d - 1] = t }
+    }
+
+    # The statements ms built into one fused_f32 launch.
+    fn fused(self, s: S) {
+        let size = prod(self.shapes[s.d - 1])
+        if size == 0 { return }
+        var o: [Tensor<f32>] = []
+        for c in s.carry { o.push(self.val(c)) }
+        while o.len() < 6 { o.push(self.dummy) }
+        var x: [Tensor<f32>] = []
+        for a in s.a { x.push(self.val(a)) }
+        while x.len() < 8 { x.push(self.dummy) }
+        fused_f32.launch(blocks(size), threads(), o[0], o[1], o[2], o[3], o[4], o[5], x[0], x[1], x[2], x[3], x[4],
+                         x[5], x[6], x[7], s.meta, s.metas[0], s.tmp[0], s.a.len(), size)
+    }
+
+    fn op(var self, s: S) -> Result<int, str> {
+        if s.kind == 3 {
+            self.fused(s)
+            return Ok(0)
+        }
+        if s.kind == 4 {
+            self.vals[s.d - 1] = self.val(s.a[0]).view(self.shapes[s.d - 1])
+            return Ok(0)
+        }
+        let y = self.val(s.d)
+        let so = self.shapes[s.d - 1]
+        if s.kind == 1 || s.code >= 0 {
+            if s.op == "transpose" || s.op == "reshape" || s.kind == 1 {
+                self.ew(y, s, [s.a[0]], [0.0], 10, s.meta)
+            } else {
+                self.ew(y, s, s.a, s.n, s.code, s.meta)
+            }
+            return Ok(0)
+        }
+        if s.op == "sum" || s.op == "maxr" {
+            let xs = self.shapes[s.a[0] - 1]
+            let outer = prod(part(xs, 0, s.axis))
+            let inner = prod(part(xs, s.axis + 1, xs.len()))
+            var mx = 0
+            if s.op == "maxr" { mx = 1 }
+            if outer * inner > 0 {
+                reduce_f32.launch(blocks(outer * inner), threads(), self.val(s.a[0]), y, outer, xs[s.axis], inner, mx)
+            }
+            return Ok(0)
+        }
+        if s.kind == 6 {   # on tensor cores: the operands to bf16, their product, back to f32
+            let a = s.bt[0]
+            let b = s.bt[1]
+            if a.numel() > 0 { to_bf16.launch(blocks(a.numel()), threads(), a, self.val(s.a[0])) }
+            if b.numel() > 0 { to_bf16.launch(blocks(b.numel()), threads(), b, self.val(s.a[1])) }
+            let c = a.matmul(b)
+            if y.numel() > 0 { of_bf16.launch(blocks(y.numel()), threads(), y, c) }
+            return Ok(0)
+        }
+        if s.op == "matmul" {
+            self.put(s.d, self.val(s.a[0]).matmul(self.val(s.a[1])))
+            return Ok(0)
+        }
+        if s.op == "scan" {
+            var ins: [Tensor<f32>] = [y, y]
+            var nums = 0
+            var t = 0
+            for k in 0..2 {
+                if s.a[k] == 0 {
+                    nums += 1 << k
+                } else if same(self.shapes[s.a[k] - 1], so) {
+                    ins[k] = self.val(s.a[k])
+                } else {
+                    self.ew(s.tmp[t], s, [s.a[k]], [0.0], 10, s.metas[t])
+                    ins[k] = s.tmp[t]
+                    t += 1
+                }
+            }
+            let outer = prod(part(so, 0, s.axis))
+            let inner = prod(part(so, s.axis + 1, so.len()))
+            if outer * inner > 0 {
+                scan_f32.launch(blocks(outer * inner), threads(), ins[0], ins[1], y, outer, so[s.axis], inner, nums,
+                                s.n[0], s.n[1])
+            }
+            return Ok(0)
+        }
+        if s.op == "gather" {
+            let xs = self.shapes[s.a[0] - 1]
+            let outer = prod(part(xs, 0, s.axis))
+            let inner = prod(part(xs, s.axis + 1, xs.len()))
+            let jj = prod(self.shapes[s.a[1] - 1])
+            if y.numel() > 0 {
+                gather_f32.launch(blocks(y.numel()), threads(), self.val(s.a[0]), self.val(s.a[1]), y, self.bad, outer,
+                                  xs[s.axis], inner, jj)
+            }
+            return Ok(0)
+        }
+        if s.op == "fp8_e4m3" || s.op == "fp8_e5m2" {
+            var mbits = 3
+            var emin = -6
+            var mx = 448.0
+            if s.op == "fp8_e5m2" {
+                mbits = 2
+                emin = -14
+                mx = 57344.0
+            }
+            if y.numel() > 0 {
+                absmax_f32.launch(1, threads(), self.val(s.a[0]), s.tmp[0])
+                fp8_f32.launch(blocks(y.numel()), threads(), self.val(s.a[0]), y, s.tmp[0], mbits, emin, mx)
+            }
+            return Ok(0)
+        }
+        if s.op == "all_reduce_sum" || s.op == "sum_values" {
+            self.put(s.d, self.g.all_reduce_f32(self.val(s.a[0]), dist.Op.Sum))
+            return Ok(0)
+        }
+        if s.op == "all_to_all" {
+            if s.perm.len() == 0 {   # the blocks are already whole and in rank order
+                self.put(s.d, self.g.all_to_all_f32(self.val(s.a[0])))
+                return Ok(0)
+            }
+            self.ew(s.tmp[0], s, [s.a[0]], [0.0], 10, s.meta)
+            let got = self.g.all_to_all_f32(s.tmp[0])
+            ew_f32.launch(blocks(y.numel()), threads(), y, got, y, y, s.metas[0], 10, 6, 0.0, 0.0, 0.0)
+            return Ok(0)
+        }
+        return Err("the GPU runs no " + s.op + " yet")
+    }
+
+    fn exec(var self, lo: int, hi: int) -> Result<int, str> {
+        var i = lo
+        while i < hi {
+            let s = self.body[i]
+            if s.kind == 5 {   # made when the plan loaded
+                i += 1
+                continue
+            }
+            if s.kind != 2 {
+                let _ = self.op(s)?
+                i += 1
+                continue
+            }
+            var count = 0
+            if s.a[0] == 0 {
+                count = int(s.n[0])
+            } else {
+                let c: Tensor<f32> = self.val(s.a[0]).to("cpu")
+                count = int(c.item())
+            }
+            if count < 0 { return Err("negative loop count") }
+            if self.graphs && !self.recording && count > 0 && self.capturable(i) {
+                let _ = self.replay(i, count)?
+                i = s.hi
+                continue
+            }
+            for r in 0..count {
+                self.ew(self.val(s.d), s, [0], [float(r)], 10, s.metas[0])
+                let _ = self.exec(i + 1, s.hi)?
+                for k in 0..s.carry.len() {
+                    if s.fin[k] != s.carry[k] {
+                        self.ew(self.val(s.carry[k]), s, [s.fin[k]], [0.0], 10, s.metas[k + 1])
+                    }
+                }
+            }
+            i = s.hi
+        }
+        return Ok(0)
+    }
+
+    # Whether loop i's body can go in a graph: no loop inside it takes its count from a buffer, which the CPU reads.
+    fn capturable(self, i: int) -> bool {
+        for j in i + 1..self.body[i].hi {
+            let s = self.body[j]
+            if s.kind == 2 && s.a[0] != 0 { return false }
+        }
+        return true
+    }
+
+    # Loop i's carries, then its counter moved on by one: the end of a pass.
+    fn pass_end(var self, i: int) {
+        let s = self.body[i]
+        for k in 0..s.carry.len() {
+            if s.fin[k] != s.carry[k] { self.ew(self.val(s.carry[k]), s, [s.fin[k]], [0.0], 10, s.metas[k + 1]) }
+        }
+        self.ew(self.val(s.d), s, [s.d, 0], [0.0, 1.0], 20, s.metas[0])
+    }
+
+    fn collective(self, s: S) -> bool {
+        return s.kind == 0 && (s.op == "all_to_all" || s.op == "all_reduce_sum" || s.op == "sum_values")
+    }
+
+    # Whether statements lo to hi hold a collective, in loops too.
+    fn talks(self, lo: int, hi: int) -> bool {
+        for j in lo..hi { if self.collective(self.body[j]) { return true } }
+        return false
+    }
+
+    # Where the piece of loop i's body that starts at j ends: at the next collective, or a loop with one, or the end.
+    fn piece_end(self, i: int, j: int) -> int {
+        let hi = self.body[i].hi
+        var k = j
+        while k < hi {
+            let s = self.body[k]
+            if self.collective(s) { return k }
+            if s.kind == 2 {
+                if self.talks(k + 1, s.hi) { return k }
+                k = s.hi
+            } else {
+                k += 1
+            }
+        }
+        return hi
+    }
+
+    # Statements j to k of loop i's body, and the end of the pass when k is the body's end: replayed from the graph
+    # recorded for them, or recorded now and replayed.
+    fn piece(var self, i: int, j: int, k: int) -> Result<int, str> {
+        var at = -1
+        for q in 0..self.gr_at.len() { if self.gr_at[q] == j { at = q } }
+        if at < 0 {
+            var errs: [str] = []
+            let box: [Plan] = [self]
+            let last = k == self.body[i].hi
+            let gr = gpu.capture(self.streams[0], fn() {
+                var q = box[0]
+                q.recording = true
+                match q.exec(j, k) {
+                    Ok(_) => {}
+                    Err(e) => errs.push(e)
+                }
+                if last { q.pass_end(i) }
+                q.recording = false
+                box[0] = q
+            })
+            self = box[0]
+            if errs.len() > 0 { return Err(errs[0]) }
+            self.gr.push(gr)
+            self.gr_at.push(j)
+            at = self.gr.len() - 1
+        }
+        self.gr[at].replay_on(self.streams[0])
+        return Ok(0)
+    }
+
+    # Loop i, count passes, with its body in graphs: one for each piece between collectives (which run on their
+    # own, as NCCL's calls inside a graph are not something every NCCL and every stand-in does). Until a loop has
+    # graphs, its first pass runs as it is, since the GPU's libraries set things up the first time (cuBLAS's handle,
+    # NCCL's communicator) and a graph may not hold that; the pieces are recorded in the next pass.
+    fn replay(var self, i: int, count: int) -> Result<int, str> {
+        let s = self.body[i]
+        self.ew(self.val(s.d), s, [0], [0.0], 10, s.metas[0])
+        var r = 0
+        var made = false
+        for q in self.gr_at { if q == i + 1 { made = true } }
+        if !made {
+            let _ = self.exec(i + 1, s.hi)?
+            self.pass_end(i)
+            r = 1
+        }
+        while r < count {
+            var j = i + 1
+            while true {
+                let k = self.piece_end(i, j)
+                if k > j || k == s.hi { let _ = self.piece(i, j, k)? }
+                if k == s.hi { break }
+                var stop = k + 1
+                if self.body[k].kind == 2 { stop = self.body[k].hi }
+                let _ = self.exec(k, stop)?
+                j = stop
+            }
+            r += 1
+        }
+        return Ok(0)
+    }
+
+    # What runs, counting each statement of a loop's body once: "operations 59, launches 27, fused kernels 7 (35
+    # operations), views 1, made at load 3, bf16 products 0, graphs 0".
+    pub fn summary(self) -> str {
+        var ops = 0
+        var launches = 0
+        var fused = 0
+        var in_fused = 0
+        var views = 0
+        var once = 0
+        var b16 = 0
+        for s in self.body {
+            if s.kind == 2 { continue }
+            ops += s.ops
+            if s.kind == 3 {
+                fused += 1
+                in_fused += s.ops
+            }
+            if s.kind == 6 {   # the two conversions to bf16, the product and the conversion back
+                b16 += 1
+                launches += 3
+            }
+            if s.kind == 4 { views += 1 } else if s.kind == 5 { once += 1 } else { launches += 1 }
+        }
+        return ("operations " + str(ops) + ", launches " + str(launches) + ", fused kernels " + str(fused) + " (" +
+                str(in_fused) + " operations), views " + str(views) + ", made at load " + str(once) + ", bf16 products " +
+                str(b16) + ", graphs " +
+                str(self.gr.len()))
+    }
+
+    # Run the program on the named inputs (each broadcast to its shape): the outputs by name, on the CPU.
+    pub fn run(var self, ins: {str: Tensor<f32>}) -> Result<{str: Tensor<f32>}, str> {
+        for k in 0..self.inputs.len() {
+            let a = self.inputs[k]
+            if !ins.has(a.name) { return Err("missing input " + a.name) }
+            let t = fit(a.name, ins[a.name], a.shape)?
+            if self.graphs {   # into the memory the graphs read
+                gpu.copy_f32(self.vals[self.in_ids[k] - 1], t)
+            } else {
+                self.vals[self.in_ids[k] - 1] = t.to(self.dev)
+            }
+        }
+        let _ = self.exec(0, self.body.len())?
+        let bad: Tensor<i32> = self.bad.to("cpu")
+        if bad.item() != 0 {
+            self.bad = Tensor.zeros([1]).i32().to(self.dev)
+            return Err("gather index out of range")
+        }
+        var outs: {str: Tensor<f32>} = {}
+        for k in 0..self.outputs.len() {
+            let t: Tensor<f32> = self.val(self.out_ids[k]).to("cpu")
+            outs[self.outputs[k].name] = t.contiguous()
+        }
+        return Ok(outs)
+    }
+}

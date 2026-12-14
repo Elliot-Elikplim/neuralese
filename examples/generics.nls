@@ -1,0 +1,67 @@
+struct Pair<A, B> { first: A, second: B }
+enum Tree<T> { Node(T, [Tree<T>])  Leaf }
+struct Stack<T> { items: [T] }
+impl Stack<T> {
+    fn new() -> Stack<T> { return Stack { items: [] } }
+    fn push(var self, x: T) { self.items.push(x) }
+    fn pop(var self) -> Option<T> {
+        if self.items.len() == 0 { return None }
+        return Some(self.items.pop())
+    }
+    fn size(self) -> int { return self.items.len() }
+}
+fn largest<T: Ord>(xs: [T], better: bool) -> T {
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return best
+}
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair { first: p.second, second: p.first } }
+fn total<T>(t: Tree<T>) -> int {
+    match t {
+        Node(v, kids) => {
+            var n = 1
+            for k in kids { n += total(k) }
+            return n
+        }
+        Leaf => return 0
+    }
+}
+fn parse_age(s: str) -> Result<int, str> {
+    if s.len() == 0 { return Err("empty") }
+    let n = int(s)
+    if n < 0 { return Err("negative: " + s) }
+    return Ok(n)
+}
+fn older(s: str) -> Result<int, str> {
+    let a = parse_age(s)?
+    return Ok(a + 1)
+}
+fn find(xs: [str], w: str) -> Option<int> {
+    for i in 0..xs.len() { if xs[i] == w { return Some(i) } }
+    return None
+}
+fn main() {
+    let p = Pair { first: 1, second: "one" }
+    print(p, swap(p), swap(swap(p)).second)
+    print(largest([3, 9, 2], true), largest(["b", "z", "a"], true), largest([1.5, 0.5], true))
+    var s: Stack<str> = Stack.new()
+    s.push("a")
+    s.push("b")
+    print(s.size(), s.pop(), s.pop(), s.pop(), s.pop().is_none())
+    var nums: Stack<int> = Stack.new()
+    nums.push(4)
+    print(nums.pop().unwrap() * 10)
+    let t = Tree.Node(1, [Tree.Node(2, []), Tree.Node(3, [Tree.Leaf])])
+    print(t, total(t))
+    print(older("41"), older(""), older("-3"), parse_age("7").unwrap_or(0), parse_age("").unwrap_or(-1))
+    let words = ["x", "y", "z"]
+    print(find(words, "z"), find(words, "q"), find(words, "y").unwrap())
+    match find(words, "q") {
+        Some(i) => print("at", i)
+        None => print("missing")
+    }
+    let r: Result<[int], str> = Ok([1, 2])
+    print(r.is_ok(), r.unwrap(), parse_age("").is_err(), parse_age("").unwrap_err())
+    let o: Option<Pair<int, [str]>> = Some(Pair { first: 2, second: ["s"] })
+    print(o)
+}

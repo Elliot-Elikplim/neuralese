@@ -1,0 +1,83 @@
+# Moved from tests/compiler/test_web_extern_fn.py. Format: tests/runner/README.md.
+# extern fn ... from "module": a web program calls JavaScript, with values converted both ways.
+=== test_in_the_page
+--- file lib/anim.js
+export function track(name, props) { console.log("track", name, JSON.stringify(props)) }
+export function greet(name) { return "hi " + name + " \u2615" }
+export function twice(n) { return n * 2 }
+export function ratio() { return 0.5 }
+export function later(ms, done) { setTimeout(() => done(7.9), ms) }
+export const gsap = { to(target, vars) { console.log("to", target, JSON.stringify(vars)); return this === gsap } }
+--- src web
+extern fn track(name: str, props: {str: str}) from "./lib/anim"
+extern fn greet(name: str) -> str from "./lib/anim"
+extern fn twice(n: int) -> int from "./lib/anim"
+extern fn ratio() -> float from "./lib/anim"
+extern fn later(ms: int, done: fn(int)) from "./lib/anim"
+extern fn tween(target: str, vars: Tween) -> bool from "./lib/anim" as "gsap.to"
+
+struct Tween { x: float, duration: float, ease_out: str }
+
+component App() {
+    state got = 0
+    state text = ""
+    on mount {
+        track("view", {"page": "home"})
+        text = greet("Ada") + " " + str(twice(21)) + " " + str(ratio())
+        print(tween(".box", Tween { x: 100.0, duration: 0.5, ease_out: "power2" }))
+        later(10, fn(n: int) { got = n })
+    }
+    view { <p id="t">{text} {got}</p> }
+}
+--- dom
+[{"wait": 100}, {"html": true}]
+--- out-has
+html: <p id="t">hi Ada ☕ 42 0.5 7</p>
+log: track view {"page":"home"}
+log: to .box {"x":100,"duration":0.5,"easeOut":"power2"}
+log: true
+=== test_bytes_argument
+--- src error
+extern fn f(b: bytes) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a JavaScript function takes str, int, float, bool
+=== test_callback_that_returns
+--- src error
+extern fn f(g: fn(int) -> int) from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a JavaScript function takes
+=== test_list_result
+--- src error
+extern fn f() -> [int] from "x"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error type
+a JavaScript function returns nothing, str, int, float or bool
+=== test_bad_member_path
+--- src error
+extern fn f() from "x" as "a..b"
+
+component App() {
+    view { <p>hi</p> }
+}
+--- error syntax
+expected the export as a string after as
+=== test_native_program_refuses_it
+--- src error
+extern fn now() -> float from "./clock"
+
+fn main() {
+    print(now())
+}
+--- error
+is a JavaScript function for web programs

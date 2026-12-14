@@ -1,0 +1,127 @@
+# Moved from tests/compiler/test_js.py. Format: tests/runner/README.md.
+=== test_int64_edges
+--- src
+
+fn main() {
+let big = 9223372036854775807
+let small = -9223372036854775807 - 1
+print(big, small, big / 3, small % 7, big - 1)
+var x = 9007199254740991
+x += 2
+print(x, x * 1000, x - 9007199254740993, (x * 1000) / 1000)
+print(str(big).len(), int("-9223372036854775808"), big == 9223372036854775807)
+print(abs(-9007199254740993), min(big, x), max(small, -x))
+}
+--- out
+9223372036854775807 -9223372036854775808 3074457345618258602 -1 9223372036854775806
+9007199254740993 9007199254740993000 0 9007199254740993
+19 -9223372036854775808 true
+9007199254740993 9007199254740993 -9007199254740993
+=== test_struct_copies_through_shared_containers
+--- src
+struct P { x: int, tags: [str] }
+enum Box { Full(P)  Empty }
+
+fn main() {
+var ps = [P { x: 1, tags: ["a"] }]
+var q = ps[0]
+q.x = 5
+ps[0].x += 1
+var m: {str: P} = {"k": q}
+q.x = 9
+let f = fn() -> int { return q.x }
+q.x = 11
+let b = Box.Full(q)
+q.x = 13
+match b { Full(p) => print(p.x)
+ Empty => print(0) }
+q.tags.push("shared")
+print(ps[0].x, m["k"].x, f(), q.x, ps[0].tags, q.tags)
+}
+--- out
+11
+2 5 9 13 ["a", "shared"] ["a", "shared"]
+=== test_float_text
+--- src
+
+fn main() {
+print(0.1 + 0.2, 1e21, 1e15, 1e16, 123456789012345680.0, 1.5e-7, 0.0001, -0.0)
+print(2.0 / 3.0, 100.0, 1.0 / 0.0, -1.0 / 0.0, 3.0 * 1e-5, float(9007199254740993))
+print(str(1e300 * 1e10), float("2.5e3"), int(2.9), int(-2.9))
+}
+--- out
+0.30000000000000004 1e+21 1000000000000000.0 1e+16 1.2345678901234568e+17 1.5e-07 0.0001 -0.0
+0.6666666666666666 100.0 inf -inf 3.0000000000000004e-05 9007199254740992.0
+inf 2500.0 2 -2
+=== test_text_is_utf8_bytes
+--- src
+
+fn main() {
+let s = "héllo €😀"
+print(s.len(), s.chars().len(), s.slice(0, 3), s.find("€"), s.upper())
+var t = ""
+for c in s.chars() { t = c + t }
+print(t, s.bytes().len(), bytes(s).to_str().unwrap() == s)
+}
+--- out
+14 8 hé Some(7) HéLLO €😀
+😀€ olléh 14 true
+=== test_int64_overflow_panics[let big = 9223372036854775807\nprint(big + 1)-4-integer overflow in +]
+--- src run
+
+fn main() {
+let big = 9223372036854775807
+print(big + 1)
+}
+--- code
+101
+--- err-has
+panic at line 4: integer overflow in +
+=== test_int64_overflow_panics[let x = 4294967296\nprint(x * x)-4-integer overflow in *]
+--- src run
+
+fn main() {
+let x = 4294967296
+print(x * x)
+}
+--- code
+101
+--- err-has
+panic at line 4: integer overflow in *
+=== test_int64_overflow_panics[let small = -9223372036854775807 - 1\nprint(-small)-4-integer overflow in -]
+--- src run
+
+fn main() {
+let small = -9223372036854775807 - 1
+print(-small)
+}
+--- code
+101
+--- err-has
+panic at line 4: integer overflow in -
+=== test_int64_overflow_panics[let xs = [1, 2]\nprint(xs[9007199254740993])-4-index 9007199254740993 out of range for a list of 2]
+--- src run
+
+fn main() {
+let xs = [1, 2]
+print(xs[9007199254740993])
+}
+--- code
+101
+--- err-has
+panic at line 4: index 9007199254740993 out of range for a list of 2
+=== test_os_modules_name_the_module
+--- src error-js
+import std.fs
+fn main() {
+print(fs.exists("x"))
+}
+--- error
+std.fs needs the operating system
+--- src error-js
+import std.os
+fn main() {
+print(os.args())
+}
+--- error
+std.os needs the operating system

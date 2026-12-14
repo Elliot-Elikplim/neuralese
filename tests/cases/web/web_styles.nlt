@@ -1,0 +1,496 @@
+# Moved from tests/compiler/test_web_styles.py. Format: tests/runner/README.md.
+# Styling: the theme block and each component's style block, checked by compiler/css.nls and written as one static
+# stylesheet next to the script.
+=== test_styled_build
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+
+component Counter(label: str = "Clicks") {
+    state n = 0
+    view {
+        <div class="card">
+            <h2 class="title">{label}</h2>
+            <button class={"btn" + " primary"} on:click={fn() { n += 1 }}>{n}</button>
+        </div>
+    }
+    style {
+        .card {
+            background: color.surface; color: color.text
+            padding: space.4 space.6
+            border-radius: radius.md
+            font: type.body
+            at wide { padding: space.8 }
+        }
+        .title { font-size: 2rem }
+        .btn { transition: background motion.quick }
+        .btn.primary { background: color.accent; color: color.on-accent }   # a filled button
+    }
+}
+
+component Unused() {
+    view { <p class="x">hidden</p> }
+    style { .x { color: red } }
+}
+
+component App() {
+    view {
+        <main>
+            <Counter label="Hello" />
+        </main>
+    }
+}
+--- js-has
+className: "n104187"
+"card": "n104187"
+"primary": "na55f57"
+--- built app.*.css
+:root{--color-surface:#ffffff;--color-text:#111318;--color-accent:#2563eb;--color-on-accent:#ffffff;--radius-md:10px;--type-body:16px/1.5 system-ui, sans-serif;--motion-quick:120ms ease-out;--space-4:16px;--space-6:24px;--space-8:32px;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--color-surface:#111318;--color-text:#f2f3f5;color-scheme:dark}}
+:root[data-theme=dark]{--color-surface:#111318;--color-text:#f2f3f5;color-scheme:dark}
+.n104187{background:var(--color-surface);color:var(--color-text);padding:var(--space-4) var(--space-6);border-radius:var(--radius-md);font:var(--type-body)}
+@media (min-width: 768px){.n104187{padding:var(--space-8)}}
+.n8d2617.na55f57{background:var(--color-accent);color:var(--color-on-accent)}
+prefers-reduced-motion:reduce
+--- built-not app.*.css
+color:red
+--- built index.html
+<link rel="stylesheet" href="app.
+" integrity="sha384-
+--- built-not index.html
+style=
+<style
+--- out-not
+note:
+=== test_unstyled_build_has_no_stylesheet
+--- src web
+component App() {
+    view { <p class="x">hi</p> }
+}
+--- built-not app.*.css
+--- built-not index.html
+<link
+=== test_default_theme
+--- src web
+component App() {
+    view { <p class="faint">hi</p> }
+    style { .faint { color: color.muted; background: color.border } }
+}
+--- built app.*.css
+--color-muted:#4b5563
+--color-primary:#2563eb
+--- out-not
+note:
+=== test_contrast_notes
+--- src web
+theme {
+    color.fg = #777777, dark #555555
+    color.bg = #ffffff, dark #333333
+    type.big = 700 24px / 1.2 serif
+}
+
+component App() {
+    view { <div><p class="small">hi</p><p class="big">hi</p></div> }
+    style {
+        .small { color: color.fg; background: color.bg }
+        .big { color: color.fg; background: color.bg; font: type.big }
+    }
+}
+--- out-has
+build: note: contrast: App .small: color.fg on color.bg is 4.48:1 in light mode, below 4.5:1 (WCAG AA)
+build: note: contrast: App .small: color.fg on color.bg is 1.69:1 in dark mode, below 4.5:1 (WCAG AA)
+build: note: contrast: App .big: color.fg on color.bg is 1.69:1 in dark mode, below 3:1 (WCAG AA)
+--- out-not
+App .big: color.fg on color.bg is 4.48:1
+=== test_raw_value_is_noted
+--- src web
+component App() {
+    view { <p class="x">hi</p> }
+    style { .x { --glow: raw "0 0 8px rgb(0 0 0 / .4)"; box-shadow: raw "var(--glow)" } }
+}
+--- built app.*.css
+--glow:0 0 8px rgb(0 0 0 / .4);box-shadow:var(--glow)}
+--- out-has
+build: note: raw: App line 3: --glow: 0 0 8px rgb(0 0 0 / .4)
+build: note: raw: App line 3: box-shadow: var(--glow)
+=== test_style_errors[0]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { colour: red }
+    }
+}
+--- error
+line 15: unknown CSS property 'colour'; did you mean color?
+=== test_style_errors[1]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: color.txt }
+    }
+}
+--- error
+line 15: no token color.txt in the theme
+=== test_style_errors[2]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: space.4 }
+    }
+}
+--- error
+line 15: color takes a color, and space.4 is a length
+=== test_style_errors[3]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { padding: color.text }
+    }
+}
+--- error
+line 15: padding takes a length, and color.text is a color
+=== test_style_errors[4]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { width: #fff }
+    }
+}
+--- error
+line 15: width takes a length, and #fff is a color
+=== test_style_errors[5]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: 4px }
+    }
+}
+--- error
+line 15: color takes a color, and 4px is a length
+=== test_style_errors[6]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        p { color: red }
+    }
+}
+--- error
+selector 'p' names none of the component's classes
+=== test_style_errors[7]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: red }
+        .y { color: blue }
+    }
+}
+--- error
+line 16: no markup in App uses class 'y'
+=== test_style_errors[8]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { at tall { color: red } }
+    }
+}
+--- error
+at 'tall': no breakpoint tall in the theme
+=== test_style_errors[9]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: red
+    }
+}
+--- error
+missing '}' at the end of the component
+=== test_style_errors[10]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+        .x { color: raw red }
+    }
+}
+--- error
+raw takes a string: raw "..."
+=== test_style_errors[11]
+--- src web
+theme {
+    color.a = #fff, dark 4px
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+.x { color: red }
+    }
+}
+--- error
+color.a is a color in light
+=== test_style_errors[12]
+--- src web
+theme {
+    wide = width => 4px
+}
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+.x { color: red }
+    }
+}
+--- error
+compares with >=, <=, > or <
+=== test_style_errors[13]
+--- src web
+theme { a = 1 }
+theme { b = 2 }
+component App() {
+    view { <p class="x">hi</p> }
+    style {
+.x { color: red }
+    }
+}
+--- error
+a program has one theme block
+=== test_style_errors[14]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x" style:Big={1}>hi</p> }
+    style {
+        .x { color: red }
+    }
+}
+--- error
+sets the CSS custom property
+=== test_style_errors[15]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x" style:on={true}>hi</p> }
+    style {
+        .x { color: red }
+    }
+}
+--- error
+style:on takes a str, int or float
+=== test_style_errors[16]
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+component App() {
+    view { <p class="x" style="color: red">hi</p> }
+    style {
+        .x { color: red }
+    }
+}
+--- error
+style:name={value}
+=== test_class_expression_relaxes_the_unused_rule
+--- src web
+theme {
+    color.surface = #ffffff, dark #111318
+    color.text    = #111318, dark #f2f3f5
+    color.accent  = #2563eb
+    color.on-accent = #ffffff
+    space         = scale 4px
+    radius.md     = 10px
+    type.body     = 16px / 1.5 system-ui, sans-serif
+    wide          = width >= 768px
+    motion.quick  = 120ms ease-out
+}
+fn pick() -> str { return " on" }
+
+component App() {
+    view { <p class={"x" + pick()}>hi</p> }
+    style {
+        .x { color: red }
+        .on { color: blue }
+    }
+}
+--- js-has
+"on": "n736c62"
+=== test_runs_in_the_browser
+--- src web
+component App() {
+    state t = 0.25
+    view { <div class={"bar" + " on"} style:progress={t} style:label={"a b"} on:click={fn() { t += 0.25 }}>{t}</div> }
+    style {
+        .bar { width: raw "calc(var(--progress) * 100%)"; transition: width motion.quick }
+        .on { color: color.primary }
+    }
+}
+--- dom
+[{"html": true}, {"click": "#app div"}, {"html": true}]
+--- out-has
+html: <div class="n20915c n736c62" style="--progress: 0.25; --label: a b;">0.25</div>
+html: <div class="n20915c n736c62" style="--progress: 0.5; --label: a b;">0.5</div>
