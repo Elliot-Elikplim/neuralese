@@ -47,6 +47,7 @@ pub struct JsGen {
     reprs: {str: str}               # type tag -> repr function name, made on first use
     repr_bodies: [str]
     unsup: [JsOut]                  # the first construct with no JavaScript version
+    host: str                       # the Node runtime (runtime/nls_node.js) for generate_host, else ""
     comp: [tast.TComponent]         # the component being written (web programs), else empty
     comps: {str: tast.TComponent}   # every component by name
     classes: {str: str}             # the current component's class names and the names they get (css.nls)
@@ -204,7 +205,7 @@ pub fn new_gen(ck: tast.Checked, files: [str], runtime: str) -> JsGen {
     return JsGen {
         ck: ck, files: files, runtime: runtime, structs: structs, enums: enums, inst: inst, lines: [], ind: 1, n: 0,
         cur: Fn { self_mode: "", self_type: [], ret: types.prim("void") }, uses_try: false, owned_names: [],
-        reprs: {}, repr_bodies: [], unsup: [], comp: [], comps: comps, classes: {}
+        reprs: {}, repr_bodies: [], unsup: [], comp: [], comps: comps, classes: {}, host: ""
     }
 }
 
@@ -218,6 +219,7 @@ impl JsGen {
     }
 
     pub fn unsupported(var self, msg: str, line: int) -> R {
+        if self.host != "" { return made("nls_unsupported(" + str(line) + ", " + js_str(msg) + ")") }
         if self.unsup.len() == 0 { self.unsup.push(JsOut { text: "", unsupported: true, msg: msg, line: line }) }
         return held("")
     }
@@ -287,6 +289,8 @@ impl JsGen {
             }
             parts.push(js_str(" }"))
             body = "return " + strings.join(parts, " + ") + ";"
+        } else if !self.enums.has(types.name_of(t)) {  # a tensor, in a host program
+            body = "return " + js_str("<" + types.show(t) + ">") + ";"
         } else {
             let en = self.enums[types.name_of(t)]
             let base = short_name(en.name)
@@ -319,6 +323,9 @@ impl JsGen {
     # JavaScript code for e, and whether it makes a new value (so storing it needs no copy).
     pub fn expr(var self, e: tast.X) -> R {
         if self.unsup.len() > 0 { return held("") }  # the Python generator stops at the first
+        if self.host != "" && types.is_tensor(tast.ty_of(e)) {
+            return self.unsupported("tensors have no JavaScript version yet", tast.line_of(e))
+        }
         match e {
             XLit(v, _, _) => {
                 match v {
@@ -510,6 +517,9 @@ impl JsGen {
                 return made(c)
             }
             if ext {
+                if self.host != "" && self.host.contains("\nfunction " + fname + "(") {
+                    return made(fname + "(" + strings.join(cs, ", ") + ")")
+                }
                 if !js_extern(fname) {
                     let k = line / source.stride()
                     var f = ""
@@ -608,6 +618,7 @@ impl JsGen {
             return self.unsupported("threads (" + fname + ") have no JavaScript version yet", line)
         }
         if fname == "task" { return self.unsupported("tasks have no JavaScript version yet (decision 0009, stage 4)", line) }
+        if self.host != "" { return self.unsupported("there is no JavaScript for the built-in " + fname, line) }
         panic("no JavaScript for the built-in " + fname)
         return held("")
     }
@@ -721,6 +732,7 @@ impl JsGen {
         if m.builtin != "" { return self.option_method(m, line) }
         if m.func.len() > 0 { return self.user_method(m, t) }
         if m.bytes_static { return self.bytes_method(m, "", true, line) }
+        if m.obj.len() == 0 { return self.unsupported(m.name + " has no JavaScript version", line) }  # tensors
         let o = self.expr(m.obj[0]).code
         let ot = tast.ty_of(m.obj[0])
         let n = m.name
@@ -769,6 +781,7 @@ impl JsGen {
         if n == "slice" { return made("nls_slice(" + o + ", " + args[0] + ", " + args[1] + ", " + ln + ")") }
         if n == "chars" { return made("nls_chars(" + o + ")") }
         if n == "bytes" { return made("nls_str_bytes(" + o + ")") }
+        if self.host != "" { return self.unsupported("there is no JavaScript for the method " + n, line) }
         panic("no JavaScript for the method " + n)
         return held("")
     }
@@ -813,6 +826,7 @@ impl JsGen {
         if n == "push_uint_be" || n == "push_uint_le" {
             return made("nls_bytes_push_uint(" + o + ", " + args[0] + ", " + args[1] + ", " + be + ", " + ln + ")")
         }
+        if self.host != "" { return self.unsupported("there is no JavaScript for the bytes method " + n, line) }
         panic("no JavaScript for the bytes method " + n)
         return held("")
     }
@@ -1114,6 +1128,7 @@ impl JsGen {
             Ok(text) => out.push(text)
             Err(e) => panic("cannot read the JavaScript runtime: " + e)
         }
+        if self.host != "" { out.push(self.host) }
         var names: [str] = []
         for f in self.files { names.push(json_str(f)) }
         out.push("const nls_files = [" + strings.join(names, ", ") + "];")
@@ -1154,6 +1169,19 @@ pub fn generate(ck: tast.Checked, files: [str], runtime: str) -> JsOut {
     var g = new_gen(ck, files, runtime)
     let text = g.program()
     if g.unsup.len() > 0 { return g.unsup[0] }
+    return JsOut { text: text, unsupported: false, msg: "", line: 0 }
+}
+
+# The program for a checked program to run on Node.js as a tool, as the compiler itself does (decision 0045): the
+# operating system functions runtime/nls_node.js gives are called, and what has no JavaScript version (tensors,
+# threads, an extern the Node runtime does not give) panics when it runs instead of stopping the compile.
+pub fn generate_host(ck: tast.Checked, files: [str], runtime: str) -> JsOut {
+    var g = new_gen(ck, files, runtime)
+    match fs.read(runtime + "/nls_node.js") {
+        Ok(text) => { g.host = text }
+        Err(e) => return JsOut { text: "", unsupported: true, msg: "cannot read the Node runtime: " + e, line: 0 }
+    }
+    let text = g.program()
     return JsOut { text: text, unsupported: false, msg: "", line: 0 }
 }
 

@@ -28,6 +28,7 @@ src/neuralese/
     ├── nls_core.h          inlined into every program: strings, lists, maps, closures, panics, printing
     ├── nls_core.js         the same for the JavaScript target: 64-bit integers, UTF-8 strings, bytes, printing
     ├── nls_web.js          the page side of the web target: component state, events, safe URLs, mounting
+    ├── nls_node.js         the operating system for programs compiled for Node.js (nlsc node): files, programs
     ├── nls_sys.h           inlined when a program declares extern functions: files, processes, sockets, epoll
     ├── nls_gpu.h           inlined when a program uses the GPU: the NVIDIA driver opened at run time, copies, launches
     └── nls_gemm.c          matrix product kernel used by the kernel C back end

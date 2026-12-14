@@ -54,6 +54,33 @@ pub fn run(cmd: str) -> Result<Output, str> {
     return Ok(Output { code: nls_os_run_status(), out: out })
 }
 
+extern fn nls_os_exec(argv: [str], env: [str], dir: str, input: str, capture: bool) -> str
+extern fn nls_os_platform() -> str
+
+# Run a program without a shell and wait for it: argv[0] is found on PATH, env holds extra "NAME=value" entries on
+# top of this program's environment, dir, when not "", is the folder it runs in, and input is written to its standard
+# input. out is what it wrote to its standard output and standard error; code is its exit code
+# (127 when it could not be started). Nothing in argv goes through a shell, so it needs no quoting, and the call
+# works the same way on every system.
+pub fn exec(argv: [str], env: [str], dir: str, input: str) -> Result<Output, str> {
+    let out = nls_os_exec(argv, env, dir, input, true)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(Output { code: nls_os_run_status(), out: out })
+}
+
+# exec with the program on this program's standard input, output and error (so its output appears as it is
+# written); its exit code.
+pub fn exec_call(argv: [str], env: [str], dir: str) -> Result<int, str> {
+    let _ = nls_os_exec(argv, env, dir, "", false)
+    let e = nls_sys_error()
+    if e != "" { return Err(e) }
+    return Ok(nls_os_run_status())
+}
+
+# The operating system this program runs on: "linux", "macos", "windows", "freebsd", or "unix" for another one.
+pub fn platform() -> str { return nls_os_platform() }
+
 # Start a program without waiting for it: argv[0] is found on PATH, env holds extra "NAME=value" entries on top of
 # this program's environment. Returns its process id. On Linux it is sent SIGTERM if this program ends first.
 pub fn spawn(argv: [str], env: [str]) -> Result<int, str> {

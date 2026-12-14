@@ -1,9 +1,16 @@
 #!/usr/bin/env node
-// The `neuralese` command through npm and npx. The first run downloads the release of this package's version for
-// Linux on x86_64 from GitHub, checks it against its published SHA-256 and unpacks it into a cache folder; every run
-// then hands its arguments to that installation's `neuralese` command and exits with its exit code.
+// The `neuralese` command through npm and npx. It runs Neuralese in one of two ways (decision 0045):
 //
-// The cache is $NEURALESE_CACHE, else $XDG_CACHE_HOME/neuralese, else ~/.cache/neuralese, one folder per version.
+//   - The compiler compiled to JavaScript (lib/nlsc.js, with the standard library and runtime next to it), run by
+//     this Node.js. It needs no download and no C compiler, and works on every system Node.js runs on. The web
+//     commands use it everywhere: js, web, build --web and run --js. Where there is no native download (Windows,
+//     macOS), check, c, new and lint use it too.
+//   - The native release for Linux on x86_64, for everything else there: the first run downloads the release of this
+//     package's version from GitHub, checks it against its published SHA-256 and unpacks it into a cache folder.
+//
+// Either way the arguments go to the `neuralese` command and its exit code is this command's exit code. The cache
+// is $NEURALESE_CACHE, else $XDG_CACHE_HOME/neuralese, else ~/.cache/neuralese, one folder per version.
+// NEURALESE_NPM=js or native picks one way for every command.
 "use strict";
 
 const { spawnSync } = require("node:child_process");
@@ -16,10 +23,50 @@ const path = require("node:path");
 const REPO = "Elliot-Elikplim/neuralese";
 const VERSION = require("../package.json").version;
 const NAME = `neuralese-${VERSION}-linux-x86_64`;
+const LIB = path.join(__dirname, "..", "lib");
+const NATIVE = process.platform === "linux" && process.arch === "x64";
 
 function fail(msg) {
   process.stderr.write(`neuralese: ${msg}\n`);
   process.exit(1);
+}
+
+function exitLike(run, what) {
+  if (run.error) fail(`could not run ${what}: ${run.error.message}`);
+  if (run.signal) process.kill(process.pid, run.signal);
+  process.exit(run.status === null ? 1 : run.status);
+}
+
+// The command the arguments name: the first one that is not an option ("" for none, as in `neuralese --version`).
+function command(args) {
+  for (const a of args) if (!a.startsWith("-")) return a;
+  return "";
+}
+
+// Whether the JavaScript compiler runs these arguments.
+function useJs(args) {
+  if (process.env.NEURALESE_NPM === "js") return true;
+  if (process.env.NEURALESE_NPM === "native") return false;
+  const cmd = command(args);
+  if (cmd === "js" || cmd === "web") return true;
+  if (cmd === "build" && args.includes("--web")) return true;
+  if (cmd === "run" && args.includes("--js")) return true;
+  if (NATIVE) return false;
+  return ["", "help", "check", "c", "new", "lint"].includes(cmd);
+}
+
+function runJs(args) {
+  const env = Object.assign({}, process.env);
+  env.NEURALESE_STD = env.NEURALESE_STD || path.join(LIB, "std");
+  env.NEURALESE_RUNTIME = env.NEURALESE_RUNTIME || path.join(LIB, "runtime");
+  env.NEURALESE_VERSION = VERSION;
+  env.NEURALESE_NODE = env.NEURALESE_NODE || process.execPath;
+  // The compiler recurses as deep as the programs it reads nest; run --js gives programs the same stack.
+  const run = spawnSync(process.execPath, ["--stack-size=4000", path.join(LIB, "nlsc.js"), "neuralese", ...args], {
+    stdio: "inherit",
+    env: env,
+  });
+  exitLike(run, "the Neuralese compiler");
 }
 
 function cacheRoot() {
@@ -78,19 +125,20 @@ async function install(dir) {
 }
 
 async function main() {
-  if (process.platform !== "linux" || process.arch !== "x64") {
+  const args = process.argv.slice(2);
+  if (useJs(args)) return runJs(args);
+  if (!NATIVE) {
     fail(
-      `the npm package runs on Linux on x86_64; this is ${process.platform} on ${process.arch}. ` +
-        `On Windows use WSL; elsewhere build from source: https://github.com/${REPO}#getting-started`,
+      `\`neuralese ${command(args)}\` needs the native compiler, which the npm package has for Linux on x86_64 ` +
+        `only; this is ${process.platform} on ${process.arch}. Here the package runs js, web, build --web, ` +
+        `run --js, check, c, new and lint. For native programs use WSL on Windows, or build from source: ` +
+        `https://github.com/${REPO}#getting-started`,
     );
   }
   const dir = path.join(cacheRoot(), VERSION);
   const exe = path.join(dir, "bin", "neuralese");
   if (!fs.existsSync(exe)) await install(dir);
-  const run = spawnSync(exe, process.argv.slice(2), { stdio: "inherit" });
-  if (run.error) fail(`could not run ${exe}: ${run.error.message}`);
-  if (run.signal) process.kill(process.pid, run.signal);
-  process.exit(run.status === null ? 1 : run.status);
+  exitLike(spawnSync(exe, args, { stdio: "inherit" }), exe);
 }
 
 main().catch((e) => fail(e.message));

@@ -13,6 +13,8 @@
 #   nlsc c FILE PATH     the C program for FILE (runtime headers from NEURALESE_RUNTIME, else src/neuralese/runtime)
 #   nlsc js FILE PATH    the JavaScript program for FILE (runtime/nls_core.js from the same place), or
 #                        unsupported TAB line TAB message TAB text when the JavaScript target cannot run it
+#   nlsc node FILE PATH  FILE as a JavaScript tool for Node.js, with the operating system functions of
+#                        runtime/nls_node.js; what has no JavaScript version panics when it runs (decision 0045)
 #   nlsc web FILE PATH   the web program for FILE: one JavaScript module that renders its App component with React
 #                        (runtime/nls_web.js), or an error or unsupported line as for js
 #   nlsc build FILE [-o OUT]
@@ -81,7 +83,7 @@ import rtgen
 import lint
 
 fn usage() -> int {
-    print("usage: nlsc tokens|tree FILE, nlsc resolved|checked|check|ptx|c|js|web FILE PATH, nlsc build FILE [-o OUT], " +
+    print("usage: nlsc tokens|tree FILE, nlsc resolved|checked|check|ptx|c|js|node|web FILE PATH, nlsc build FILE [-o OUT], " +
           "nlsc run FILE [ARGS...], nlsc launch N [--nodes M --node K --addr HOST:PORT] FILE [ARGS...], nlsc nlz FILE, " +
           "nlsc kc FILE [nofuse] [meta], nlsc toml|semver FILE, nlsc manifest|lock|relock DIR, " +
           "nlsc setdep DIR NAME main|dev SPEC, nlsc pkgsrc ..., nlsc project ..., nlsc build-web FILE PATH OUT TITLE|-, " +
@@ -289,6 +291,12 @@ fn main() -> int {
                 var at = args[3]
                 if at == "-" { at = "" }
                 print(dumps.web(src, at))
+                return 0
+            }
+            if cmd == "node" && args.len() == 4 {
+                var at = args[3]
+                if at == "-" { at = "" }
+                print(dumps.node(src, at))
                 return 0
             }
             if cmd == "js" && args.len() == 4 {

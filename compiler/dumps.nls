@@ -811,6 +811,25 @@ pub fn js(text: str, file: str) -> str {
     }
 }
 
+# FILE as a JavaScript program for Node.js that may use the operating system (jsgen.generate_host); output as js()
+# gives it. The compiler's Node version is built this way (decision 0045).
+pub fn node(text: str, file: str) -> str {
+    var files: [str] = []
+    match resolve.load(text, file, resolve.std_dir(), files) {
+        Ok(prog) => {
+            if files.len() == 0 { files.push("<main>") }
+            match check.check(prog, files) {
+                Ok(ck) => return js_out(jsgen.generate_host(ck, files, cgen.runtime_dir()), files)
+                Err(d) => return "error\t" + str(d.line % source.stride()) + "\t0\t" + source.render(d, files)
+            }
+        }
+        Err(d) => {
+            if files.len() == 0 { files.push("<main>") }
+            return "error\t" + str(d.line % source.stride()) + "\t" + str(d.col) + "\t" + source.render(d, files)
+        }
+    }
+}
+
 # The web program for FILE (one JavaScript module that imports React), as the Python compiler's to_web gives it, with
 # the component App as the page; output as js() gives it.
 pub fn web(text: str, file: str) -> str {

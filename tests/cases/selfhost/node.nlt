@@ -1,0 +1,134 @@
+# nlsc node: a program compiled to JavaScript for Node.js with the operating system functions of
+# runtime/nls_node.js (decision 0045). The compiler is built this way for the npm package, where it runs on Windows
+# and macOS with no C compiler. The steps compile with $NLSC and run the result with node.
+
+=== node_program_uses_files_folders_and_programs
+needs: node
+--- file prog.nls
+import std.fs
+import std.io
+import std.os
+import std.crypto
+
+fn main() -> int {
+    let args = os.args()
+    if args.len() > 1 && args[1] == "child" {
+        print("child got " + input())
+        return 4
+    }
+    let dir = args[1]
+    let sub = fs.join(dir, "a/b")
+    print(fs.mkdir(sub).is_ok(), fs.is_dir(sub), fs.is_file(sub))
+    let f = fs.join(sub, "n.txt")
+    print(fs.write(f, "one\r\ntwo\nthree").unwrap(), fs.append(f, "\n").unwrap())
+    print(fs.read_lines(f).unwrap(), fs.size(f).unwrap())
+    print(fs.list(dir).unwrap(), fs.exists(fs.join(dir, "none")))
+    match fs.read(fs.join(dir, "none")) {
+        Ok(_) => print("read a missing file")
+        Err(e) => print(e.ends_with("none: No such file or directory"))
+    }
+    let h = io.open(f).unwrap()
+    print(h.read_line().unwrap(), h.read_line().unwrap())
+    let _ = h.close()
+    let w = io.create(fs.join(dir, "bin")).unwrap()
+    let _ = w.write(bytes([0, 200, 10])).unwrap()
+    let _ = w.close()
+    print(io.open(fs.join(dir, "bin")).unwrap().read_all().unwrap().len())
+    print(fs.rename(f, fs.join(dir, "m.txt")).is_ok(), fs.remove(fs.join(dir, "m.txt")).is_ok(), fs.list(sub).unwrap())
+    print(os.env("NLS_NODE_TEST").unwrap_or("unset"), os.set_env("NLS_NODE_TEST", "x"), os.env("NLS_NODE_TEST"))
+    print(crypto.sha256(bytes("abc")).hex().slice(0, 16), os.platform() != "")
+    let r = os.exec([os.env("NODE").unwrap(), args[0], "child"], [], "", "hello\n").unwrap()
+    print(r.out.trim(), r.code)
+    return 0
+}
+--- src asan
+import std.fs
+import std.os
+
+fn main() {
+    let work = os.env("NLTEST_WORK").unwrap()
+    let node = os.env("NODE").unwrap()
+    let js = os.exec([os.env("COMPILER").unwrap(), "node", work + "/prog.nls", work + "/prog.nls"], [], "", "").unwrap()
+    print(js.out.starts_with("\"use strict\";"))
+    let _ = fs.write(work + "/prog.js", js.out).unwrap()
+    let r = os.exec([node, work + "/prog.js", work], [], "", "").unwrap()
+    print(r.out.trim())
+    print("exit " + str(r.code))
+}
+--- env
+COMPILER=$NLSC
+NODE=node
+--- out
+true
+true true false
+14 1
+["one", "two", "three"] 15
+["a", "prog.js", "prog.nls"] false
+true
+Some("one") Some("two")
+3
+true true []
+unset true Some("x")
+ba7816bf8f01cfea true
+child got hello 4
+exit 0
+=== an_extern_node_does_not_have_panics_when_called
+needs: node
+--- file prog.nls
+extern fn nls_no_such_function(x: int) -> int
+
+fn main() {
+    print("before")
+    print(nls_no_such_function(1))
+}
+--- src asan
+import std.fs
+import std.os
+
+fn main() {
+    let work = os.env("NLTEST_WORK").unwrap()
+    let js = os.exec([os.env("COMPILER").unwrap(), "node", work + "/prog.nls", work + "/prog.nls"], [], "", "").unwrap()
+    let _ = fs.write(work + "/prog.js", js.out).unwrap()
+    let r = os.exec(["node", work + "/prog.js"], [], "", "").unwrap()
+    print(r.out.trim())
+    print("exit " + str(r.code))
+}
+--- env
+COMPILER=$NLSC
+--- out
+before
+panic at line 5: nls_no_such_function is a native function with no JavaScript version (this program runs on Node.js)
+exit 101
+=== the_javascript_compiler_compiles_itself_the_same
+needs: node
+timeout: 300
+--- src asan
+import std.fs
+import std.os
+
+fn main() {
+    let work = os.env("NLTEST_WORK").unwrap()
+    let main_nls = os.cwd() + "/compiler/main.nls"
+    let a = os.exec([os.env("COMPILER").unwrap(), "node", main_nls, main_nls], [], "", "").unwrap()
+    print(a.code, a.out.starts_with("\"use strict\";"))
+    let _ = fs.write(work + "/nlsc.js", a.out).unwrap()
+    let b = os.exec(["node", "--stack-size=4000", work + "/nlsc.js", "node", main_nls, main_nls], [], "", "").unwrap()
+    print(b.code, b.out == a.out)
+    # The JavaScript compiler gives the same C and JavaScript as the native one.
+    let first = os.cwd() + "/examples/first.nls"
+    for cmd in ["c", "js"] {
+        let n = os.exec([os.env("COMPILER").unwrap(), cmd, first, first], [], "", "").unwrap()
+        let j = os.exec(["node", "--stack-size=4000", work + "/nlsc.js", cmd, first, first], [], "", "").unwrap()
+        print(cmd, n.out == j.out)
+    }
+    let run = os.exec(["node", "--stack-size=4000", work + "/nlsc.js", "neuralese", "run", "--js", first], [], "", "").unwrap()
+    print(run.out.split("\n")[0])
+}
+--- env
+COMPILER=$NLSC
+--- out
+0 true
+0 true
+c true
+js true
+fib(20) = 6765

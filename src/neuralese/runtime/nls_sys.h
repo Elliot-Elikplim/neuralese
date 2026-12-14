@@ -437,6 +437,90 @@ int64_t nls_os_call(nls_str *cmd) {                     /* a shell command on th
     free(c);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
+/* Run a program without a shell and wait for it (std.os.exec): argv[0] is found on PATH as execvp does, env holds
+   extra "NAME=value" entries and dir, when not "", is the working directory it starts in. With capture, input is
+   written to its standard input, and its standard output and standard error are collected, in the order written,
+   and returned; without, it shares this program's standard input, output and error. The exit code (128 + the signal
+   when a signal ended it, 127 when it could not be started) is kept for nls_os_run_status. */
+nls_str *nls_os_exec(nls_list *argv, nls_list *env, nls_str *dir, nls_str *input, bool capture) {
+    nls_run_status = -1;
+    if (argv->len == 0) { nls_fail("exec", "no program given"); return nls_empty(); }
+    char **av = (char **)calloc((size_t)argv->len + 1, sizeof(char *));
+    char **ev = (char **)calloc((size_t)env->len + 1, sizeof(char *));
+    for (long i = 0; i < argv->len; i++) av[i] = nls_cstr(((nls_str **)argv->data)[i]);
+    for (long i = 0; i < env->len; i++) ev[i] = nls_cstr(((nls_str **)env->data)[i]);
+    char *d = nls_cstr(dir);
+    int in[2] = {-1, -1}, out[2] = {-1, -1};
+    nls_sb b = {0};
+    pid_t pid = -1;
+    if (capture && (pipe(in) != 0 || pipe(out) != 0)) { nls_fail_errno("pipe"); goto done; }
+    fflush(stdout); fflush(stderr);
+    pid = fork();
+    if (pid == 0) {
+        if (capture) {
+            dup2(in[0], 0); dup2(out[1], 1); dup2(out[1], 2);
+            close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        }
+        for (long i = 0; i < env->len; i++) putenv(ev[i]);
+        if (d[0] && chdir(d) != 0) { fprintf(stderr, "cannot enter %s: %s\n", d, strerror(errno)); _exit(127); }
+        execvp(av[0], av);
+        fprintf(stderr, "cannot start %s: %s\n", av[0], strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) { nls_fail_errno("fork"); goto done; }
+    if (capture) {
+        close(in[0]); in[0] = -1;
+        close(out[1]); out[1] = -1;
+        long sent = 0;
+        if (input->len == 0) { close(in[1]); in[1] = -1; }
+        else fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
+        void (*old)(int) = signal(SIGPIPE, SIG_IGN);
+        char buf[65536];
+        while (out[0] >= 0) {
+            struct pollfd p[2] = {{out[0], POLLIN, 0}, {in[1], POLLOUT, 0}};
+            if (poll(p, in[1] >= 0 ? 2 : 1, -1) < 0) { if (errno == EINTR) continue; break; }
+            if (in[1] >= 0 && (p[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
+                ssize_t n = write(in[1], input->data + sent, (size_t)(input->len - sent));
+                if (n > 0) sent += n;
+                if ((n < 0 && errno != EAGAIN && errno != EINTR) || sent >= input->len) { close(in[1]); in[1] = -1; }
+            }
+            if (p[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+                ssize_t n = read(out[0], buf, sizeof buf);
+                if (n > 0) nls_sb_add(&b, buf, (long)n);
+                else if (n == 0 || (errno != EINTR && errno != EAGAIN)) { close(out[0]); out[0] = -1; }
+            }
+        }
+        signal(SIGPIPE, old);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    nls_run_status = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1;
+done:
+    for (int k = 0; k < 2; k++) {
+        if (in[k] >= 0) close(in[k]);
+        if (out[k] >= 0) close(out[k]);
+    }
+    for (long i = 0; i < argv->len; i++) free(av[i]);
+    for (long i = 0; i < env->len; i++) free(ev[i]);
+    free(av); free(ev); free(d);
+    if (pid <= 0) { free(b.p); return nls_empty(); }
+    return nls_sb_done(&b);
+}
+/* The operating system the program runs on, as std.os.platform names it. */
+nls_str *nls_os_platform(void) {
+#if defined(_WIN32)
+    const char *p = "windows";
+#elif defined(__APPLE__)
+    const char *p = "macos";
+#elif defined(__linux__)
+    const char *p = "linux";
+#elif defined(__FreeBSD__)
+    const char *p = "freebsd";
+#else
+    const char *p = "unix";
+#endif
+    return nls_str_make(p, (long)strlen(p));
+}
 /* n worker processes in all: returns 0 in the caller and 1..n-1 in the children (which stop when it stops) */
 int64_t nls_os_fork_workers(int64_t n) {
     fflush(stdout); fflush(stderr);
