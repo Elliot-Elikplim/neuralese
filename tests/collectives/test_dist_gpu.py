@@ -211,6 +211,24 @@ def fake_files():
     return {f for f in os.listdir("/dev/shm") if f.startswith("fake-cuda-")}
 
 
+def leaked(before):
+    """Files a process left behind: new since `before`, from a process (fake-cuda-PID-N) that has ended, and still
+    there after it ended. Files of other tests' ranks that are still running are not leaks."""
+    out = set()
+    for f in fake_files() - before:
+        pid = int(f.split("-")[2])
+        try:
+            os.kill(pid, 0)
+            continue  # still running
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        if os.path.exists("/dev/shm/" + f):
+            out.add(f)
+    return out
+
+
 @pytest.mark.parametrize("n, chunk", [(2, None), (4, None), (8, None), (3, "4096"), (4, "256")])
 @pytest.mark.parametrize("transport, ipc", [("p2p", True), ("staged", False), ("staged", True)])
 def test_own_transports(fakes, tmp_path, n, chunk, transport, ipc):
@@ -235,7 +253,7 @@ def test_own_transports(fakes, tmp_path, n, chunk, transport, ipc):
                 assert "reduce f32 count 64 op 0" in err  # the large all_reduce went in pieces of 64 elements
         else:
             assert "ipc open" not in err and "reduce " not in err
-    assert fake_files() == before
+    assert leaked(before) == set()
 
 
 def test_auto_without_nccl(fakes, tmp_path):
