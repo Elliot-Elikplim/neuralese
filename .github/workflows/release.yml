@@ -1,0 +1,102 @@
+name: Release
+
+# A tag vX.Y.Z on main publishes release X.Y.Z: the Linux download (compiler, standard library and runtime, no Python
+# needed) with its checksum on the GitHub release, and the Python package on PyPI. docs/RELEASING.md has the steps.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # 22.04 builds against an older glibc, so the download also runs on older distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version in the source
+        run: |
+          v=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/neuralese/__init__.py)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "the tag is $GITHUB_REF_NAME but src/neuralese/__init__.py says $v"
+            exit 1
+          fi
+          grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+          echo "NAME=neuralese-$v-linux-x86_64" >> "$GITHUB_ENV"
+      - name: Build the compiler and install it in a folder of its own
+        run: make install PREFIX="$RUNNER_TEMP/stage/$NAME"
+      - name: The installation runs after it is moved, with nothing else set
+        run: |
+          mv "$RUNNER_TEMP/stage/$NAME" "$RUNNER_TEMP/$NAME"
+          cd "$RUNNER_TEMP"
+          env -i HOME="$HOME" PATH=/usr/bin:/bin "$RUNNER_TEMP/$NAME/bin/neuralese" run "$GITHUB_WORKSPACE/examples/modules/app.nls"
+      - name: Pack it with its checksum
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          mkdir -p "$GITHUB_WORKSPACE/dist-linux"
+          mv "$NAME.tar.gz" "$NAME.tar.gz.sha256" "$GITHUB_WORKSPACE/dist-linux/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist-linux/
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the source package and the wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: The wheel installs and runs
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/neuralese" run "$GITHUB_WORKSPACE/examples/modules/app.nls"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python
+          path: dist/
+
+  github-release:
+    needs: [linux, python]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish the release with the notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v head="## [$v]" 'index($0, head) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Neuralese $v" --notes-file notes.md \
+            artifacts/linux/* artifacts/python/*
+
+  pypi:
+    # PyPI trusts this workflow through its trusted publisher setting (docs/RELEASING.md): no token is stored anywhere.
+    needs: [github-release]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/neuralese
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
