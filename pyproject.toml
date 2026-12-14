@@ -19,6 +19,9 @@ classifiers = [
 
 [project.optional-dependencies]
 kernels = ["numpy>=1.26"]
+# NVIDIA's cuBLAS and NCCL as pip packages, which the runtime finds and loads (README, GPU kernels). Own kernels need
+# only the driver.
+cuda = ["nvidia-cublas-cu12", "nvidia-nccl-cu12"]
 dev = ["cryptography>=42", "ml_dtypes>=0.5", "numpy>=1.26", "pytest>=8", "pytest-rerunfailures>=14", "pytest-xdist>=3.5", "ruff>=0.6"]
 
 [project.scripts]

@@ -1,8 +1,7 @@
 # Releases and versions
 
-Neuralese has not had a release yet. The first will be 0.1.0, the version already in `src/neuralese/__init__.py`,
-which `neuralese --version` prints. This note says how versions are numbered and how releases are made once they
-start. The owner accepted it on 2026-12-14.
+The first release is 0.1.0. The version is in `src/neuralese/__init__.py`, which `neuralese --version` prints. This
+note says how versions are numbered and how releases are made. The owner accepted it on 2026-12-14.
 
 ## Version numbers
 
@@ -41,10 +40,29 @@ Neuralese may do the same after 1.0. Security reports follow [SECURITY.md](../..
 The owner, or an area owner the owner asks, makes each release:
 
 1. Check that `make test` and `make lint` pass on `main` and that CI is green.
-2. In `CHANGELOG.md`, rename "Unreleased" to the version and the date, and start a new empty "Unreleased" section.
+2. In `CHANGELOG.md`, rename "Unreleased" to `[X.Y.Z] - YYYY-MM-DD` and start a new empty "Unreleased" section.
 3. Set the version in `src/neuralese/__init__.py`.
-4. Open a pull request with those two changes. After it is merged, tag the merge commit `vX.Y.Z` and push the tag.
-5. Create the GitHub release from the tag, with the changelog section as its notes.
+4. Open a pull request with those two changes. After it is merged, tag the merge commit `vX.Y.Z` and push the tag:
+   `git tag -s vX.Y.Z <commit> && git push origin vX.Y.Z`.
+5. The tag starts `.github/workflows/release.yml`, which does the rest:
+   - builds the Linux download `neuralese-X.Y.Z-linux-x86_64.tar.gz` (the compiler, standard library and runtime;
+     no Python needed) on Ubuntu 22.04, checks that it runs after being moved, and writes its SHA-256;
+   - builds the Python source package and wheel and checks that the wheel installs and runs;
+   - creates the GitHub release with the changelog section as its notes and those files attached;
+   - publishes the Python package to PyPI.
 6. For a MINOR release, create the `release/0.N` branch from the tag.
 
-Packages for other channels (an installer script, PyPI, system packages) are added to this list when they exist.
+The workflow stops before publishing anything if the tag and `__version__` differ or the changelog has no section
+for the version.
+
+## Where releases go
+
+- **GitHub releases**: the Linux download and its checksum. `scripts/install.sh` installs the latest one (or
+  `NEURALESE_VERSION`) into `~/.local`, checking the checksum first.
+- **PyPI**: `pip install neuralese`. `pip install "neuralese[cuda]"` adds NVIDIA's cuBLAS and NCCL packages, which the
+  runtime finds and loads; kernels written in Neuralese need only the NVIDIA driver.
+
+PyPI accepts uploads from the workflow through a trusted publisher, so no token is stored in the repository or in
+GitHub. Setting it up is done once by the owner on pypi.org, under "Your projects", then "Publishing", then "Add a new
+pending publisher": project `neuralese`, owner `Elliot-Elikplim`, repository `neuralese`, workflow `release.yml`,
+environment `pypi`. The `pypi` environment in the repository settings limits that job to tags.

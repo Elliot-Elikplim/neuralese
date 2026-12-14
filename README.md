@@ -36,8 +36,27 @@ $ neuralese run shapes.nls
 
 ## Getting started
 
-You need Linux and a C compiler (`cc`, gcc or clang). Nothing else: the compiler is built from a C seed (see below)
-and the programs it builds are native executables.
+You need Linux and a C compiler (`cc`, gcc or clang). Nothing else: programs compile through C to native
+executables.
+
+Install a release (Linux on x86_64; the download is checked against its SHA-256):
+
+```
+curl -fsSL https://raw.githubusercontent.com/Elliot-Elikplim/neuralese/main/scripts/install.sh | sh
+neuralese run hello.nls
+```
+
+or with pip, which also brings NVIDIA's cuBLAS and NCCL when asked:
+
+```
+pip install neuralese              # the language
+pip install "neuralese[cuda]"      # and NVIDIA's cuBLAS and NCCL for the GPU (about 1 GB)
+```
+
+GPU kernels written in Neuralese need only the NVIDIA driver, not the CUDA toolkit. cuBLAS and NCCL are used when they
+are installed, for the fastest matrix products and for collectives across GPUs.
+
+To build from source (the compiler is built from a C seed, see below):
 
 ```
 git clone https://github.com/Elliot-Elikplim/neuralese

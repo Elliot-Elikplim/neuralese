@@ -1,10 +1,14 @@
 # Changelog
 
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
-and versions follow [Semantic Versioning](https://semver.org/). There has been no release yet; the first will be
-0.1.0.
+and versions follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
+
+## [0.1.0] - 2026-12-14
+
+The first release. Downloads for Linux on x86_64 come with each release, and the package is on PyPI
+(`pip install neuralese`, or `neuralese[cuda]` with NVIDIA's cuBLAS and NCCL).
 
 ### Added
 
