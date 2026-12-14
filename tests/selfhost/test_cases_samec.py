@@ -108,6 +108,9 @@ def steps(path: str) -> list[tuple]:
 def both(job):
     """Compile one program with both compilers (samec, installed in each worker, compares them); None when they
     agree, else what differs."""
+    import sys
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
     import neuralese.compiler as compiler
     from selfhost import samec
 
