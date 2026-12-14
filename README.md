@@ -46,6 +46,12 @@ curl -fsSL https://raw.githubusercontent.com/Elliot-Elikplim/neuralese/main/scri
 neuralese run hello.nls
 ```
 
+or with npm, which downloads the same release on first run:
+
+```
+npx neuralese run hello.nls
+```
+
 or with pip, which also brings NVIDIA's cuBLAS and NCCL when asked:
 
 ```

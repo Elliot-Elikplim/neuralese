@@ -1,7 +1,8 @@
 name: Release
 
 # A tag vX.Y.Z on main publishes release X.Y.Z: the Linux download (compiler, standard library and runtime, no Python
-# needed) with its checksum on the GitHub release, and the Python package on PyPI. docs/RELEASING.md has the steps.
+# needed) with its checksum on the GitHub release, the Python package on PyPI and the npm package, which runs that
+# download. docs/community/RELEASES.md has the steps.
 
 on:
   push:
@@ -24,6 +25,8 @@ jobs:
             exit 1
           fi
           grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+          n=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' npm/neuralese/package.json)
+          [ "$n" = "$v" ] || { echo "npm/neuralese/package.json says $n, not $v"; exit 1; }
           echo "NAME=neuralese-$v-linux-x86_64" >> "$GITHUB_ENV"
       - name: Build the compiler and install it in a folder of its own
         run: make install PREFIX="$RUNNER_TEMP/stage/$NAME"
@@ -100,3 +103,31 @@ jobs:
           name: python
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  npm:
+    # Runs after the GitHub release, since the package downloads its files. npm trusts this workflow through its
+    # trusted publisher setting (docs/community/RELEASES.md): no token is stored anywhere.
+    needs: [github-release]
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/neuralese
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: The packed package downloads this release and runs a program
+        run: |
+          cd npm/neuralese
+          npm pack
+          cd "$RUNNER_TEMP"
+          NEURALESE_CACHE="$RUNNER_TEMP/cache" npx --yes "$GITHUB_WORKSPACE/npm/neuralese/neuralese-${GITHUB_REF_NAME#v}.tgz" \
+            run "$GITHUB_WORKSPACE/examples/modules/app.nls"
+      - name: Publish to npm
+        working-directory: npm/neuralese
+        run: npm publish --provenance --access public

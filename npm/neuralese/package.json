@@ -1,0 +1,24 @@
+{
+  "name": "neuralese",
+  "version": "0.1.0",
+  "description": "The Neuralese programming language: a statically typed language that compiles through C, with GPU kernels written in the language",
+  "keywords": ["neuralese", "programming-language", "compiler", "gpu", "cuda"],
+  "homepage": "https://github.com/Elliot-Elikplim/neuralese",
+  "bugs": "https://github.com/Elliot-Elikplim/neuralese/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Elliot-Elikplim/neuralese.git",
+    "directory": "npm/neuralese"
+  },
+  "license": "(MIT OR Apache-2.0)",
+  "author": "Elliot Elikplim",
+  "bin": {
+    "neuralese": "bin/neuralese.js"
+  },
+  "files": ["bin/neuralese.js", "README.md"],
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "engines": {
+    "node": ">=18"
+  }
+}
