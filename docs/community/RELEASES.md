@@ -41,7 +41,7 @@ The owner, or an area owner the owner asks, makes each release:
 
 1. Check that `make test` and `make lint` pass on `main` and that CI is green.
 2. In `CHANGELOG.md`, rename "Unreleased" to `[X.Y.Z] - YYYY-MM-DD` and start a new empty "Unreleased" section.
-3. Set the version in `src/neuralese/__init__.py`.
+3. Set the version in `src/neuralese/__init__.py` and `npm/neuralese/package.json`.
 4. Open a pull request with those two changes. After it is merged, tag the merge commit `vX.Y.Z` and push the tag:
    `git tag -s vX.Y.Z <commit> && git push origin vX.Y.Z`.
 5. The tag starts `.github/workflows/release.yml`, which does the rest:
@@ -49,11 +49,12 @@ The owner, or an area owner the owner asks, makes each release:
      no Python needed) on Ubuntu 22.04, checks that it runs after being moved, and writes its SHA-256;
    - builds the Python source package and wheel and checks that the wheel installs and runs;
    - creates the GitHub release with the changelog section as its notes and those files attached;
-   - publishes the Python package to PyPI.
+   - publishes the Python package to PyPI;
+   - packs the npm package, checks that it downloads this release and runs a program, and publishes it to npm.
 6. For a MINOR release, create the `release/0.N` branch from the tag.
 
-The workflow stops before publishing anything if the tag and `__version__` differ or the changelog has no section
-for the version.
+The workflow stops before publishing anything if the tag, `__version__` and the npm package's version differ or the
+changelog has no section for the version.
 
 ## Where releases go
 
@@ -61,8 +62,16 @@ for the version.
   `NEURALESE_VERSION`) into `~/.local`, checking the checksum first.
 - **PyPI**: `pip install neuralese`. `pip install "neuralese[cuda]"` adds NVIDIA's cuBLAS and NCCL packages, which the
   runtime finds and loads; kernels written in Neuralese need only the NVIDIA driver.
+- **npm**: `npx neuralese` or `npm install -g neuralese` (`npm/neuralese`). The package holds only a small launcher: on
+  first run it downloads the GitHub release of its own version, checks the checksum and keeps it in
+  `~/.cache/neuralese`.
 
 PyPI accepts uploads from the workflow through a trusted publisher, so no token is stored in the repository or in
 GitHub. Setting it up is done once by the owner on pypi.org, under "Your projects", then "Publishing", then "Add a new
 pending publisher": project `neuralese`, owner `Elliot-Elikplim`, repository `neuralese`, workflow `release.yml`,
 environment `pypi`. The `pypi` environment in the repository settings limits that job to tags.
+
+npm works the same way once the package exists: on npmjs.com, the `neuralese` package's settings, "Trusted
+publishing", GitHub Actions: owner `Elliot-Elikplim`, repository `neuralese`, workflow `release.yml`, environment
+`npm`. npm only offers this for a package that is already published, so the first version is published once by
+hand from `npm/neuralese` with `npm publish --access public`.
