@@ -16,8 +16,6 @@
     "neuralese": "bin/neuralese.js"
   },
   "files": ["bin/neuralese.js", "README.md"],
-  "os": ["linux"],
-  "cpu": ["x64"],
   "engines": {
     "node": ">=18"
   }
