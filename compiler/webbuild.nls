@@ -16,7 +16,6 @@ import std.lists
 import std.crypto
 import std.base64
 import dumps
-import pkgsrc
 import pkgutil
 
 pub fn csp() -> str {
@@ -56,11 +55,7 @@ pub fn find_modules(start: str) -> Result<str, str> {
                "program's folder, or set NEURALESE_WEB_MODULES to a node_modules folder that has them")
 }
 
-fn scratch() -> Result<str, str> {
-    let r = os.run("mktemp -d \"${TMPDIR:-/tmp}/nls-web-XXXXXXXX\" 2>&1")?
-    if r.code != 0 { return Err("could not make a temporary folder: " + pkgutil.strip(r.out)) }
-    return Ok(pkgutil.strip(r.out))
-}
+fn scratch() -> Result<str, str> { return pkgutil.temp_dir("nls-web-") }
 
 # One browser script from the module jsgen.nls wrote, with React inside it.
 pub fn bundle(js: str, modules: str, minify: bool) -> Result<str, str> { return bundle_in(js, modules, minify, "") }
@@ -84,18 +79,19 @@ pub fn ts_config(dir: str) -> str {
 # bundle, with the program's folder as where the module's own imports (extern components, decision 0020) are found
 # from; "" keeps the folder that holds node_modules.
 pub fn bundle_in(js: str, modules: str, minify: bool, dir: str) -> Result<str, str> {
-    var exe = pkgutil.join(pkgutil.join(modules, ".bin"), "esbuild")
-    if !fs.exists(exe) {
-        let w = os.run("command -v esbuild")?
-        if w.code == 0 && pkgutil.strip(w.out) != "" { exe = pkgutil.strip(w.out) }
+    var args = pkgutil.npm_command(modules, "esbuild", pkgutil.node())
+    if args.len() == 0 {
+        let w = pkgutil.which("esbuild")
+        if w == "" { return Err("cannot find esbuild's command in " + modules + " or on PATH") }
+        args = [w]
     }
     var mode = "\"development\""
     if minify { mode = "\"production\"" }
-    var args: [str] = [
-        exe, "--bundle", "--format=iife", "--platform=browser", "--target=es2020",
+    for a in [
+        "--bundle", "--format=iife", "--platform=browser", "--target=es2020",
         "--external:fs",  # the runtime reads files only under Node.js
         "--define:process.env.NODE_ENV=" + mode, "--sourcefile=app.js", "--log-level=error", "--charset=utf8"
-    ]
+    ] { args.push(a) }
     if minify { args.push("--minify") }
     var cwd = pkgutil.dirname(modules)
     if dir != "" {
@@ -104,25 +100,21 @@ pub fn bundle_in(js: str, modules: str, minify: bool, dir: str) -> Result<str, s
         if tc != "" { args.push("--tsconfig=" + tc) }
         args.push("--jsx=automatic")
     }
-    var quoted: [str] = []
-    for a in args { quoted.push(pkgsrc.quote(a)) }
     let tmp = scratch()?
-    let input = pkgutil.join(tmp, "app.js")
     let output = pkgutil.join(tmp, "out.js")
-    let errors = pkgutil.join(tmp, "err.txt")
-    let _ = fs.write(input, js)?
-    let r = os.run("cd " + pkgsrc.quote(cwd) + " && NODE_PATH=" + pkgsrc.quote(modules) + " " +
-                   strings.join(quoted, " ") + " < " + pkgsrc.quote(input) + " > " + pkgsrc.quote(output) + " 2> " +
-                   pkgsrc.quote(errors))?
+    args.push("--outfile=" + output)
     var result: Result<str, str> = Err("")
-    if r.code != 0 {
-        var msg = ""
-        if fs.is_file(errors) { msg = fs.read(errors)? }
-        result = Err("esbuild failed:\n" + pkgutil.strip(msg))
-    } else {
-        result = fs.read(output)
+    match os.exec(args, ["NODE_PATH=" + modules], cwd, js) {
+        Err(e) => { result = Err("esbuild failed:\n" + e) }
+        Ok(r) => {
+            if r.code != 0 || !fs.is_file(output) {
+                result = Err("esbuild failed:\n" + pkgutil.strip(r.out))
+            } else {
+                result = fs.read(output)
+            }
+        }
     }
-    let _ = os.run("rm -rf " + pkgsrc.quote(tmp))
+    pkgutil.remove_tree(tmp)
     return result
 }
 
@@ -319,14 +311,10 @@ fn copy_public(path: str, out_dir: str) -> Result<int, str> {
             return Err("public/" + name + " would replace a file the web build writes; rename it")
         }
     }
-    let r = os.run("cp -R " + pkgsrc.quote(pub_dir) + "/. " + pkgsrc.quote(out_dir) + " 2>&1 && find " +
-                   pkgsrc.quote(pub_dir) + " -type f | wc -l")?
-    if r.code != 0 { return Err("cannot copy public/: " + pkgutil.strip(r.out)) }
-    var n = 0
-    for c in pkgutil.strip(r.out).chars() {
-        if ord(c) >= 48 && ord(c) <= 57 { n = n * 10 + ord(c) - 48 }
+    match pkgutil.copy_tree(pub_dir, out_dir) {
+        Ok(n) => return Ok(n)
+        Err(e) => return Err("cannot copy public/: " + e)
     }
-    return Ok(n)
 }
 
 # sitemap.xml with every page (not the 404 page) and a robots.txt that points to it, when the site block gives the
@@ -378,12 +366,23 @@ pub fn stem(path: str) -> str {
     return base
 }
 
+# The size of the file compressed with gzip -9: by gzip, or, where there is no gzip (Windows), by Node's zlib, which
+# gives the same size.
 fn gzip_size(file: str) -> Result<int, str> {
-    let r = os.run("gzip -9 -n -c " + pkgsrc.quote(file) + " | wc -c")?
-    let n = pkgutil.strip(r.out)
-    if r.code != 0 || n == "" { return Err("could not run gzip to measure the script") }
+    let data = fs.read(file)?
+    let gz = pkgutil.which("gzip")
+    if gz != "" {
+        let r = os.exec([gz, "-9", "-n", "-c"], [], "", data)?
+        if r.code != 0 { return Err("could not run gzip to measure the script") }
+        return Ok(r.out.len())
+    }
+    let n = pkgutil.node()
+    if n == "" { return Err("could not measure the script: it needs gzip or Node.js") }
+    let js = "process.stdout.write(String(require('zlib').gzipSync(require('fs').readFileSync(0), {level: 9}).length))"
+    let r = os.exec([n, "-e", js], [], "", data)?
+    if r.code != 0 { return Err("could not measure the script with Node.js: " + pkgutil.strip(r.out)) }
     var v = 0
-    for c in n.chars() { v = v * 10 + ord(c) - 48 }
+    for c in pkgutil.strip(r.out).chars() { v = v * 10 + ord(c) - 48 }
     return Ok(v)
 }
 
@@ -431,43 +430,43 @@ pub fn dark_variant() -> str {
 # Run Tailwind on the entry stylesheet with the program's theme and dark mode added, scanning the generated module
 # for class names, so the sheet holds only the utilities the page uses.
 fn tailwind(entry: str, text: str, theme: str, js: str, modules: str) -> Result<str, str> {
-    var exe = pkgutil.join(pkgutil.join(modules, ".bin"), "tailwindcss")
-    if !fs.exists(exe) {
-        let w = os.run("command -v tailwindcss")?
-        if w.code != 0 || pkgutil.strip(w.out) == "" {
+    var cmd = pkgutil.npm_command(modules, "tailwindcss", pkgutil.node())
+    if cmd.len() == 0 {
+        let w = pkgutil.which("tailwindcss")
+        if w == "" {
             return Err(entry + " imports tailwindcss, and the web build needs Tailwind's command for it: run `npm " +
                        "install tailwindcss @tailwindcss/cli` in the program's folder")
         }
-        exe = pkgutil.strip(w.out)
+        cmd = [w]
     }
-    let tmp = scratch()?
-    let module = pkgutil.join(tmp, "app.js")
-    let _ = fs.write(module, js)?
-    var add = "\n@source " + json.quote(module) + ";\n" + theme
-    if !text.contains("@custom-variant dark") { add = add + dark_variant() }
-    # The input sits next to the entry, so that its imports (tailwindcss among them) resolve from there.
+    # The input and the module it scans sit next to the entry, so that the input's imports (tailwindcss among them)
+    # resolve from there and the module is named by a path relative to it on every system.
     let dir = pkgutil.dirname(entry)
-    let input = pkgutil.join(dir, "." + stem(entry) + "." + str(os.pid()) + ".nls-build.css")
+    let base = "." + stem(entry) + "." + str(os.pid()) + ".nls-build"
+    let module = pkgutil.join(dir, base + ".js")
+    let _ = fs.write(module, js)?
+    var add = "\n@source " + json.quote("./" + base + ".js") + ";\n" + theme
+    if !text.contains("@custom-variant dark") { add = add + dark_variant() }
+    let input = pkgutil.join(dir, base + ".css")
+    let tmp = scratch()?
     let output = pkgutil.join(tmp, "out.css")
-    let errors = pkgutil.join(tmp, "err.txt")
     let _ = fs.write(input, text + add)?
-    let r = os.run("cd " + pkgsrc.quote(dir) + " && NODE_PATH=" + pkgsrc.quote(modules) + " " + pkgsrc.quote(exe) + " -i " + pkgsrc.quote(input) + " -o " +
-                   pkgsrc.quote(output) + " --minify > " + pkgsrc.quote(errors) + " 2>&1")
+    for a in ["-i", input, "-o", output, "--minify"] { cmd.push(a) }
+    let r = os.exec(cmd, ["NODE_PATH=" + modules], dir, "")
     let _ = fs.remove(input)
+    let _ = fs.remove(module)
     var result: Result<str, str> = Err("")
     match r {
         Err(e) => { result = Err(e) }
         Ok(o) => {
             if o.code != 0 || !fs.is_file(output) {
-                var msg = ""
-                if fs.is_file(errors) { msg = fs.read(errors)? }
-                result = Err("tailwindcss failed on " + entry + ":\n" + pkgutil.strip(msg))
+                result = Err("tailwindcss failed on " + entry + ":\n" + pkgutil.strip(o.out))
             } else {
                 result = fs.read(output)
             }
         }
     }
-    let _ = os.run("rm -rf " + pkgsrc.quote(tmp))
+    pkgutil.remove_tree(tmp)
     return result
 }
 
@@ -505,8 +504,7 @@ fn write_out(js: str, wp: dumps.WebPage, path: str, out_dir: str, title: str) ->
     let data = bytes(code)
     let name = "app." + crypto.sha256(data).hex().slice(0, 12) + ".js"
     let integrity = "sha384-" + base64.encode(crypto.sha384(data))
-    let mk = os.run("mkdir -p " + pkgsrc.quote(out_dir) + " 2>&1")?
-    if mk.code != 0 { return Err(pkgutil.strip(mk.out)) }
+    let _ = fs.mkdir(out_dir)?
     var css_name = ""
     var css_link = ""
     if sheet != "" {
@@ -556,8 +554,7 @@ fn write_out(js: str, wp: dumps.WebPage, path: str, out_dir: str, title: str) ->
                 if m.url != "" { m.url = absolute(m, r.path) }
                 var dir = out_dir
                 if r.path != "/" { dir = pkgutil.join(out_dir, r.path.slice(1, r.path.len())) }
-                let md = os.run("mkdir -p " + pkgsrc.quote(dir) + " 2>&1")?
-                if md.code != 0 { return Err(pkgutil.strip(md.out)) }
+                let _ = fs.mkdir(dir)?
                 file = pkgutil.join(dir, "index.html")
             }
             # the site's own title, for the pages without one of their own when the script moves between pages

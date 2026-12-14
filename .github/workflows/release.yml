@@ -2,7 +2,7 @@ name: Release
 
 # A tag vX.Y.Z on main publishes release X.Y.Z: the Linux download (compiler, standard library and runtime, no Python
 # needed) with its checksum on the GitHub release, the Python package on PyPI and the npm package, which runs that
-# download. docs/community/RELEASES.md has the steps.
+# download and carries the compiler compiled to JavaScript for the web commands (decision 0045). docs/community/RELEASES.md has the steps.
 
 on:
   push:
@@ -121,13 +121,17 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - name: The packed package downloads this release and runs a program
+      - name: Put the compiler compiled to JavaScript into the package (decision 0045)
+        run: make npm
+      - name: The packed package downloads this release and runs a program, and runs one through Node.js
         run: |
           cd npm/neuralese
           npm pack
           cd "$RUNNER_TEMP"
           NEURALESE_CACHE="$RUNNER_TEMP/cache" npx --yes "$GITHUB_WORKSPACE/npm/neuralese/neuralese-${GITHUB_REF_NAME#v}.tgz" \
             run "$GITHUB_WORKSPACE/examples/modules/app.nls"
+          npx --yes "$GITHUB_WORKSPACE/npm/neuralese/neuralese-${GITHUB_REF_NAME#v}.tgz" \
+            run --js "$GITHUB_WORKSPACE/examples/modules/app.nls"
       - name: Publish to npm
         working-directory: npm/neuralese
         run: npm publish --provenance --access public

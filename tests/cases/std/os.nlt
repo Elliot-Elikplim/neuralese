@@ -1,6 +1,83 @@
 # Moved from tests/std/test_os.py. Format: tests/runner/README.md.
+# The exec cases: os.exec and os.exec_call run a program without a shell (decision 0045). Each program runs itself
+# again as the child, so the case needs no other program and reads the same on every system.
 === test_exit_code_of_main
 --- src run
 fn main() -> int { return 7 }
 --- code
 7
+=== exec_runs_a_program_with_its_input_environment_and_folder
+--- src asan
+import std.os
+import std.fs
+
+fn main() -> int {
+    let args = os.args()
+    if args.len() > 1 && args[1] == "child" {
+        print("line: " + input())
+        print("env: " + os.env("NLS_EXEC_TEST").unwrap_or("none"))
+        print("here: " + str(fs.is_file("marker.txt")))
+        print("arg: " + args[2])
+        return 3
+    }
+    let dir = os.env("NLTEST_WORK").unwrap()
+    let _ = fs.write(fs.join(dir, "marker.txt"), "x").unwrap()
+    let r = os.exec([args[0], "child", "two words; $HOME 'q' \"d\""], ["NLS_EXEC_TEST=set"], dir, "from stdin\n").unwrap()
+    print(r.out.trim())
+    print("code: " + str(r.code))
+    let s = os.exec([args[0], "child", "x"], [], "", "").unwrap()
+    print(s.out.split("\n")[1] + ", " + s.out.split("\n")[2])
+    return 0
+}
+--- out
+line: from stdin
+env: set
+here: true
+arg: two words; $HOME 'q' "d"
+code: 3
+env: none, here: false
+=== exec_reports_a_program_that_cannot_start
+--- src asan
+import std.os
+
+fn main() {
+    let r = os.exec(["no-such-program-nls-test"], [], "", "").unwrap()
+    print(r.code)
+    print(r.out.contains("cannot start no-such-program-nls-test"))
+    match os.exec([], [], "", "") {
+        Ok(_) => print("ran nothing")
+        Err(e) => print(e)
+    }
+}
+--- out
+127
+true
+exec: no program given
+=== exec_call_shares_the_output
+--- src asan
+import std.os
+
+fn main() -> int {
+    let args = os.args()
+    if args.len() > 1 {
+        print("from the child")
+        return 5
+    }
+    print("before")
+    print("code: " + str(os.exec_call([args[0], "child"], [], "").unwrap()))
+    return 0
+}
+--- out
+before
+from the child
+code: 5
+=== platform_names_the_system
+--- src asan
+import std.os
+
+fn main() {
+    let p = os.platform()
+    print(p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "unix")
+}
+--- out
+true

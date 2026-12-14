@@ -850,6 +850,9 @@ type, ALPN, retries, bad certificates) and OpenSSL 3.0's `s_server` (KeyUpdate) 
 | `wait_any(ms) -> Option<Exit>` | waits up to `ms` for a started program to end: `Exit { pid, code }`, the code 128 + the signal when a signal ended it; `None` when none ended or none is left |
 | `kill(pid, sig) -> bool` | sends a signal (15 SIGTERM, 9 SIGKILL); `false` when it could not |
 | `call(cmd) -> Result<int, str>` | runs `cmd` with `/bin/sh` on the program's own input and output; the exit code |
+| `exec(argv, env, dir, input) -> Result<Output, str>` | runs `argv` without a shell (found on `PATH`, so nothing needs quoting) and waits: extra `"NAME=value"` entries in `env`, the folder `dir` (`""` for this one) and `input` on its standard input; `Output { code, out }` with what it wrote to its standard output and error. The code is 127 when it could not start |
+| `exec_call(argv, env, dir) -> Result<int, str>` | as `exec`, on the program's own input and output; the exit code |
+| `platform() -> str` | the system the program runs on: `"linux"`, `"macos"`, `"windows"`, `"freebsd"` or `"unix"` |
 
 ## std.http
 

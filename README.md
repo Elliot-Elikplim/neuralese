@@ -52,6 +52,14 @@ or with npm, which downloads the same release on first run:
 npx neuralese run hello.nls
 ```
 
+The npm package also carries the compiler compiled to JavaScript, so web apps build on Windows, macOS and Linux with
+only Node.js, no C compiler and no WSL ([the web target](docs/reference/web.md)):
+
+```
+npm install react react-dom esbuild
+npx neuralese build --web app.nls
+```
+
 or with pip, which also brings NVIDIA's cuBLAS and NCCL when asked:
 
 ```

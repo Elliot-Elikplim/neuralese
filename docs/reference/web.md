@@ -32,6 +32,10 @@ npm install react react-dom esbuild
 
 The compiler downloads nothing. A later stage puts these in `neuralese.toml` with the package manager.
 
+The web commands need no C compiler: `npx neuralese` runs them with the compiler compiled to JavaScript, on Node.js,
+on Windows, macOS and Linux alike ([decision 0045](../decisions/0045-compiler-on-node.md)). `neuralese dev` is the
+exception for now: its server needs the native compiler.
+
 ## While you work on it
 
 ```

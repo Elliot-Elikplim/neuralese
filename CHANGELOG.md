@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Added
+
+- The compiler runs on Node.js (decision 0045): `nlsc node` compiles a program to JavaScript for Node.js with std.fs,
+  std.os, std.io and std.bits (`runtime/nls_node.js`), and the compiler compiled this way runs `check`, `c`, `js`,
+  `web`, `build --web`, `run --js`, `new` and `lint` with no C compiler. The npm package carries it, so
+  `npx neuralese web` and `npx neuralese build --web` work on Windows and macOS without WSL, and the web commands
+  need no download on Linux either. CI runs the package on Windows and macOS.
+- std.os: `exec(argv, env, dir, input)` and `exec_call(argv, env, dir)` run a program without a shell, and
+  `platform()` names the system. The web build runs esbuild and Tailwind with them and no longer needs a POSIX shell,
+  `gzip` or `find`.
+
 ## [0.1.0] - 2026-12-14
 
 The first release. Downloads for Linux on x86_64 come with each release, and the package is on PyPI

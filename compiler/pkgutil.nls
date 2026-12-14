@@ -2,6 +2,8 @@
 # port (toml.nls, semver.nls, manifest.nls and the rest) gives the same text as src/neuralese/pkg.
 
 import std.os
+import std.fs
+import std.crypto
 import std.strings
 import source
 import toml
@@ -149,4 +151,114 @@ pub fn relpath(path: str, start: str) -> str {
     for k in i..b.len() { out.push(b[k]) }
     if out.len() == 0 { return "." }
     return strings.join(out, "/")
+}
+
+# -- the file system and programs, the same way on every system (no shell; decision 0045) ----------------------------
+
+# Remove a file or a folder with everything in it, as rm -rf does; a path that does not exist is fine.
+pub fn remove_tree(p: str) {
+    if fs.is_dir(p) {
+        match fs.list(p) {
+            Ok(names) => {
+                for n in names { remove_tree(join(p, n)) }
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = fs.remove(p)
+}
+
+# Copy the files and folders inside from into to (made as needed), as cp -R from/. to does; the number of files.
+pub fn copy_tree(from: str, to: str) -> Result<int, str> {
+    let _ = fs.mkdir(to)?
+    var n = 0
+    for name in fs.list(from)? {
+        let a = join(from, name)
+        let b = join(to, name)
+        if fs.is_dir(a) {
+            n += copy_tree(a, b)?
+        } else {
+            let _ = fs.write(b, fs.read(a)?)?
+            n += 1
+        }
+    }
+    return Ok(n)
+}
+
+# The folder for temporary files: TMPDIR, else TEMP or TMP (Windows), else /tmp.
+pub fn temp_base() -> str {
+    for v in ["TMPDIR", "TEMP", "TMP"] {
+        match os.env(v) {
+            Some(d) => {
+                if d != "" { return d }
+            }
+            None => {}
+        }
+    }
+    return "/tmp"
+}
+
+# A new empty folder in the temporary folder, named prefix and random letters, as mktemp -d makes.
+pub fn temp_dir(prefix: str) -> Result<str, str> {
+    let d = join(temp_base(), prefix + crypto.random_bytes(6).hex())
+    match fs.mkdir(d) {
+        Ok(_) => return Ok(d)
+        Err(e) => return Err("could not make a temporary folder: " + e)
+    }
+}
+
+# The program name runs on PATH, as command -v finds it (with the extensions in PATHEXT on Windows), or "".
+pub fn which(name: str) -> str {
+    let win = os.platform() == "windows"
+    var sep = ":"
+    var exts = [""]
+    if win {
+        sep = ";"
+        exts = ["", ".exe", ".cmd", ".bat", ".com"]
+    }
+    for d in os.env("PATH").unwrap_or("").split(sep) {
+        if d == "" { continue }
+        for x in exts {
+            let f = join(d, name + x)
+            if fs.is_file(f) { return f }
+        }
+    }
+    return ""
+}
+
+# The Node.js command: NEURALESE_NODE when it is set, else node on PATH; "" when there is none.
+pub fn node() -> str {
+    match os.env("NEURALESE_NODE") {
+        Some(n) => {
+            if n != "" { return n }
+        }
+        None => {}
+    }
+    return which("node")
+}
+
+# The command line that runs npm package command name from a node_modules folder: node_modules/.bin/name, or on
+# Windows, where .bin holds a name.cmd script that only cmd.exe runs, the file that script starts, run with node.
+# [] when the folder does not have it.
+pub fn npm_command(modules: str, name: str, node: str) -> [str] {
+    let bin = join(modules, ".bin")
+    if os.platform() != "windows" {
+        let exe = join(bin, name)
+        if fs.exists(exe) { return [exe] }
+        return []
+    }
+    match fs.read(join(bin, name + ".cmd")) {
+        Ok(text) => {
+            # npm's script ends in a line such as "%_prog%"  "%dp0%\..\esbuild\bin\esbuild" %*
+            let parts = text.split("\"%dp0%\\")  # the last one is the command's file
+            if parts.len() < 2 { return [] }
+            let rest = parts[parts.len() - 1]
+            let end = rest.find("\"").unwrap_or(-1)
+            if end < 0 { return [] }
+            let target = join(bin, rest.slice(0, end).replace("\\", "/"))
+            if target.ends_with(".exe") { return [target] }
+            return [node, target]
+        }
+        Err(_) => return []
+    }
 }

@@ -119,3 +119,72 @@ jobs:
       - run: pip install .
       - name: Run an example from the installed package
         run: cd /tmp && neuralese run "$GITHUB_WORKSPACE/examples/modules/app.nls"
+
+  npm:
+    # The npm package with the compiler compiled to JavaScript (decision 0045): built here, then run on each system.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the JavaScript compiler (it must compile itself the same) and pack the package
+        run: |
+          make npm
+          cd npm/neuralese && npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: npm/neuralese/neuralese-*.tgz
+
+  npm-run:
+    # The packed package on Windows and macOS, where it has no native compiler, and on Linux: the web commands and
+    # run --js through Node.js only, with no C compiler and no WSL.
+    needs: npm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NEURALESE_WEB_MODULES: ${{ github.workspace }}/tests/web/node_modules
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: pkg
+      # React, react-dom and esbuild for the web build.
+      - run: npm ci --prefix tests/web
+      - name: The commands run through Node.js
+        run: |
+          tgz=$(ls pkg/neuralese-*.tgz)
+          n() { npx --yes --package "./$tgz" -- neuralese "$@"; }
+          n --version
+          test "$(n run --js examples/first.nls | head -n 1)" = "fib(20) = 6765"
+          n check examples/web/todo.nls
+          n web examples/web/todo.nls -o todo.mjs
+          grep -q 'from "react"' todo.mjs
+          n build --web examples/web/todo.nls -o dist
+          test -f dist/index.html
+          ls dist/app.*.js
+          n c examples/first.nls -o first.c
+          grep -q 'int main' first.c
+      - name: The JavaScript compiler compiles itself the same on this system
+        run: |
+          mkdir unpacked && tar -xzf pkg/neuralese-*.tgz -C unpacked
+          export NEURALESE_STD=unpacked/package/lib/std NEURALESE_RUNTIME=unpacked/package/lib/runtime
+          node --stack-size=4000 unpacked/package/lib/nlsc.js node compiler/main.nls compiler/main.nls > self.js
+          cmp self.js unpacked/package/lib/nlsc.js
+      - name: Native commands say what they need (Windows and macOS)
+        if: runner.os != 'Linux'
+        run: |
+          tgz=$(ls pkg/neuralese-*.tgz)
+          if npx --yes --package "./$tgz" -- neuralese run examples/first.nls 2> err.txt; then exit 1; fi
+          grep -q "needs the native compiler" err.txt

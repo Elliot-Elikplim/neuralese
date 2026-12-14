@@ -230,8 +230,7 @@ struct Built {
 fn use_packages(pk: project.Packages) -> Result<Built, str> {
     let text = project.packages_text(pk)?
     let dir = pkgutil.join(pkgsrc.home(), "tmp")
-    let mk = os.run("mkdir -p " + pkgsrc.quote(dir) + " 2>&1")?
-    if mk.code != 0 { return Err(pkgutil.strip(mk.out)) }
+    let _ = fs.mkdir(dir)?
     let f = pkgutil.join(dir, "packages-" + str(os.pid()) + "-" + str(os.clock_ns()))
     let _ = fs.write(f, text)?
     if !os.set_env("NEURALESE_PACKAGES", f) { return Err("cannot set NEURALESE_PACKAGES") }
@@ -293,33 +292,14 @@ fn build_program(src: str, at: str, file: str, out: str, b: Built) -> Result<str
     return driver.build_with(c, out, b.c_sources)
 }
 
-fn node() -> str {
-    match os.env("NEURALESE_NODE") {
-        Some(n) => {
-            if n != "" { return n }
-        }
-        None => {}
-    }
-    match os.run("command -v node") {
-        Ok(r) => {
-            if r.code == 0 { return pkgutil.strip(r.out) }
-        }
-        Err(_) => {}
-    }
-    return ""
-}
-
 fn run_js(text: str, args: [str]) -> int {
-    let n = node()
+    let n = pkgutil.node()
     if n == "" || n == "0" {
         say_err("run --js needs Node.js: install it or set NEURALESE_NODE to the node binary")
         return 1
     }
     let dir = driver.cache_dir()
-    match os.run("mkdir -p " + driver.quote(dir)) {
-        Ok(_) => {}
-        Err(_) => {}
-    }
+    let _ = fs.mkdir(dir)
     let f = pkgutil.join(dir, "prog_" + crypto.sha256(bytes(text)).hex().slice(0, 16) + ".js")
     if !fs.exists(f) {
         let tmp = f + ".tmp"
@@ -335,9 +315,9 @@ fn run_js(text: str, args: [str]) -> int {
             Err(_) => {}
         }
     }
-    var cmd = driver.quote(n) + " --stack-size=4000 " + driver.quote(f)
-    for a in args { cmd = cmd + " " + driver.quote(a) }
-    match os.call(cmd) {
+    var argv = [n, "--stack-size=4000", f]
+    for a in args { argv.push(a) }
+    match os.exec_call(argv, [], "") {
         Ok(code) => return code
         Err(e) => {
             say_err(e)

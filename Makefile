@@ -1,5 +1,5 @@
 # Developer tasks. Run `make help` for the list.
-.PHONY: help test test-fast nlsc seed install nltest lint fmt bench regen clean
+.PHONY: help test test-fast nlsc seed install npm nltest lint fmt bench regen clean
 
 help:
 	@echo "make test       run the whole test suite with nltest: the cases and the tests still in Python"
@@ -7,6 +7,7 @@ help:
 	@echo "make nlsc       build the compiler, build/nlsc, from compiler/*.nls with the C seed in bootstrap/"
 	@echo "make seed       make bootstrap/nlsc.c the C of today's compiler (once that C builds itself the same)"
 	@echo "make install    install the neuralese command in PREFIX (default /usr/local) without Python or pip"
+	@echo "make npm        put the compiler compiled to JavaScript, std and the runtime into npm/neuralese/lib"
 	@echo "make nltest     build the test runner, build/nltest (build/nltest --help)"
 	@echo "make lint       nlsc lint on the .nls sources, then ruff's lint and format check on the Python"
 	@echo "make fmt        format the code with ruff"
@@ -44,6 +45,11 @@ PREFIX ?= /usr/local
 
 install: build/nlsc
 	@sh bootstrap/install.sh "$(PREFIX)" build/nlsc
+
+# The npm package's JavaScript compiler, standard library and runtime (npm/neuralese/build.sh, decision 0045). Needs
+# node to check that the JavaScript compiler compiles itself the same.
+npm: build/nlsc
+	@sh npm/neuralese/build.sh build/nlsc
 
 # The test runner, written in Neuralese (tests/runner, docs/decisions/0026-test-runner.md), built by build/nlsc.
 nltest: build/nlsc

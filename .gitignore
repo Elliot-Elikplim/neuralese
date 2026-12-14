@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+npm/neuralese/lib/
 .venv/
 
 # Benchmark binaries built from the C baselines
@@ -15,3 +16,4 @@ bench/json/rust/target/
 # CI build cache and flaky test report
 .nls-cache/
 flaky.tsv
+npm/neuralese/*.tgz

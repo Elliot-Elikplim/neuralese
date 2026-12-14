@@ -1,0 +1,62 @@
+# A to-do list: a web app with two components (docs/reference/web.md).
+#
+#   npm install react react-dom esbuild
+#   neuralese build --web examples/web/todo.nls -o dist
+
+struct Todo { id: int, text: str, done: bool }
+
+fn count_left(ts: [Todo]) -> int {
+    var n = 0
+    for t in ts {
+        if !t.done { n += 1 }
+    }
+    return n
+}
+
+component App(title: str = "To do") {
+    state todos: [Todo] = []
+    state draft = ""
+    let left = count_left(todos)
+
+    fn add() {
+        if draft == "" { return }
+        todos.push(Todo { id: todos.len(), text: draft, done: false })
+        draft = ""
+    }
+
+    fn toggle(id: int) {
+        for i in 0..todos.len() {
+            if todos[i].id == id { todos[i].done = !todos[i].done }
+        }
+    }
+
+    view {
+        <main class="todos">
+            <h1>{title} ({left} left)</h1>
+            <input value={draft} placeholder="What next?" on:input={fn(v) => draft = v} />
+            <button disabled={draft == ""} on:click={add}>Add</button>
+            if todos.len() == 0 {
+                <p class="empty">Nothing yet</p>
+            } else if left == 0 {
+                <p>All done</p>
+            }
+            for t in todos {
+                <Row todo={t} on_toggle={fn() => toggle(t.id)} key={t.id} />
+            }
+        </main>
+    }
+}
+
+fn row_class(done: bool) -> str {
+    if done { return "done" }
+    return ""
+}
+
+component Row(todo: Todo, on_toggle: fn()) {
+    view {
+        <label class={row_class(todo.done)}>
+            <input type="checkbox" checked={todo.done} on:change={on_toggle} />
+            {todo.text}
+        </label>
+    }
+}

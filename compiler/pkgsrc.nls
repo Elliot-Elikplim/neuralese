@@ -23,11 +23,13 @@ pub fn home() -> str {
         None => {}
     }
     var user = "~"
-    match os.env("HOME") {
-        Some(h) => {
-            if h != "" { user = h }
+    for v in ["USERPROFILE", "HOME"] {  # USERPROFILE: Windows
+        match os.env(v) {
+            Some(h) => {
+                if h != "" { user = h }
+            }
+            None => {}
         }
-        None => {}
     }
     return pkgutil.join(pkgutil.join(user, ".cache"), "neuralese")
 }
@@ -39,8 +41,7 @@ pub fn quote(s: str) -> str { return "'" + s.replace("'", "'\\''") + "'" }
 
 fn scratch() -> Result<str, str> {
     let d = pkgutil.join(home(), "tmp")
-    let r = os.run("mkdir -p " + quote(d) + " 2>&1")?
-    if r.code != 0 { return Err(pkgutil.strip(r.out)) }
+    let _ = fs.mkdir(d)?
     return Ok(d)
 }
 
@@ -168,9 +169,7 @@ pub fn stored(name: str, version: semver.Version, commit: str) -> str {
     return pkgutil.join(pkgutil.join(cache_dir(), name), version.text() + "-" + short)
 }
 
-fn remove_tree(p: str) {
-    let _ = os.run("rm -rf " + quote(p))
-}
+fn remove_tree(p: str) { pkgutil.remove_tree(p) }
 
 fn fetch_all(url: str, tmp: str) -> Result<str, str> {
     return git(["fetch", "-q", url, "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], tmp)
