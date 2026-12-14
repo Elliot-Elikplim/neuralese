@@ -13,6 +13,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.environ.get("NLZ_PATH", os.path.join(HERE, "..", "..", "nlz")))
 
+# The Python compiler recurses once per nesting level. Python 3.10 and 3.11 count calls into C (comparisons, hashing)
+# against the same limit of 1,000, which the larger checker cases pass; from 3.12 those are counted apart.
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
+
 
 # CI helpers. Both do nothing unless their environment variable is set.
 #
