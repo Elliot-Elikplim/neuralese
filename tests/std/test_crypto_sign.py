@@ -28,11 +28,21 @@ def lines(body: str) -> list[str]:
 
 
 def edge_keys() -> list[int]:
-    return [1, 2, 3, Q - 1, Q - 2, (Q - 1) // 2, 2**255, 2**128 + 1, int.from_bytes(os.urandom(32)) % (Q - 1) + 1]
+    return [
+        1,
+        2,
+        3,
+        Q - 1,
+        Q - 2,
+        (Q - 1) // 2,
+        2**255,
+        2**128 + 1,
+        int.from_bytes(os.urandom(32), "big") % (Q - 1) + 1,
+    ]
 
 
 def test_signatures_verify_with_openssl():
-    keys = edge_keys() + [int.from_bytes(os.urandom(32)) % (Q - 1) + 1 for _ in range(6)]
+    keys = edge_keys() + [int.from_bytes(os.urandom(32), "big") % (Q - 1) + 1 for _ in range(6)]
     msgs = [b"", b"m", os.urandom(100)]
     body = ""
     cases = []
@@ -51,7 +61,7 @@ def test_signatures_verify_with_openssl():
 
 
 def test_hedged_signatures_differ_and_verify_with_ours():
-    d = int.from_bytes(os.urandom(32)) % (Q - 1) + 1
+    d = int.from_bytes(os.urandom(32), "big") % (Q - 1) + 1
     body = f'    let d = h("{d:064x}")\n    let p = crypto.ecdsa_public(crypto.Curve.P256, d).unwrap()\n'
     body += '    let e = crypto.sha256(b"same message")\n'
     body += "    for _ in 0..20 {\n"
@@ -64,5 +74,5 @@ def test_hedged_signatures_differ_and_verify_with_ours():
     pub = ec.derive_private_key(d, ec.SECP256R1()).public_key()
     for line in out:
         rs = bytes.fromhex(line.split()[0])
-        sig = utils.encode_dss_signature(int.from_bytes(rs[:32]), int.from_bytes(rs[32:]))
+        sig = utils.encode_dss_signature(int.from_bytes(rs[:32], "big"), int.from_bytes(rs[32:], "big"))
         pub.verify(sig, b"same message", ec.ECDSA(hashes.SHA256()))

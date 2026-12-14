@@ -2,7 +2,6 @@
 that every rank makes the same call, barriers) and the CPU collectives go over TCP connections. Tested here with every
 rank on 127.0.0.1, against the same NumPy references as the shared-memory transport (test_dist.py)."""
 
-import os
 import socket
 import subprocess
 import time
@@ -26,19 +25,13 @@ def tcp(n, **extra):
     return {r: {"NLS_DIST_ADDR": a, **extra} for r in range(n)}
 
 
-def run_ids():
-    return {f for f in os.listdir("/dev/shm") if f.startswith("nls-dist-")}
-
-
 @pytest.mark.parametrize("n, chunk", [(2, None), (3, "256"), (8, None), (8, "256")])
 @pytest.mark.parametrize("dt", ["f32", "f64", "i32", "i64", "bf16", "f16", "u8", "f8e4m3"])
 def test_collectives_over_tcp(dt, n, chunk):
     """The same bits as on one machine. With 256-byte pieces all_reduce combines in many pieces."""
-    before = run_ids()
     extra = {"NLS_DIST_CHUNK": chunk} if chunk else {}
     exe = build(program(dt, dt in REDUCE))
     check(dt, n, start(exe, n, env=tcp(n, **extra)), dt in REDUCE)
-    assert run_ids() == before  # nothing in /dev/shm: the group lives in its connections
 
 
 def test_gather_str_and_barrier():

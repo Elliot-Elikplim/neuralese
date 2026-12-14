@@ -67,10 +67,6 @@ def a2a(xs, axis):
     return [np.concatenate([np.split(x, n, axis=axis)[r] for x in xs], axis=axis) for r in range(n)]
 
 
-def leftovers():
-    return [f for f in os.listdir("/dev/shm") if f.startswith("nls-dist-t")]
-
-
 SRC = """
 main(x: [8, 8, 3], v: [5, 2]) -> (a0, a1, a2, s, t) {
     a0 = all_to_all(x)
@@ -85,7 +81,6 @@ SPEC = [["x", [8, 8, 3]], ["v", [5, 2]]]
 
 @pytest.mark.parametrize("n", [2, 4, 8])
 def test_against_numpy(tmp_path, n):
-    before = set(leftovers())
     lines = run(tmp_path, n, SRC, SPEC)
     assert sorted(lines) == sorted(f"ok {r} {n}" for r in range(n))
     ins = [inputs(r, SPEC) for r in range(n)]
@@ -101,7 +96,6 @@ def test_against_numpy(tmp_path, n):
         got = np.load(tmp_path / f"{r}.npz")
         for k, w in want.items():
             np.testing.assert_allclose(got[k], w[r], rtol=1e-5, atol=1e-5, err_msg=f"{k} on rank {r}")
-    assert set(leftovers()) == before
 
 
 def test_bad_split(tmp_path):

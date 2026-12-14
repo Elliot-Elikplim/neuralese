@@ -37,6 +37,13 @@ def f32_round(q):
     return best[1]
 
 
+def _fma(x, y, z):
+    """x * y + z rounded once: math.fma from Python 3.13, else exactly with fractions (float() rounds to nearest)."""
+    if hasattr(math, "fma"):
+        return math.fma(x, y, z)
+    return float(fractions.Fraction(x) * fractions.Fraction(y) + fractions.Fraction(z))
+
+
 def fma_sum(a, b, dt):
     """c[i, j] = fma(a[i, l], b[l, j], c[i, j]) for l in order, from 0, rounded as dt."""
     m, k = a.shape
@@ -47,7 +54,7 @@ def fma_sum(a, b, dt):
             acc = 0.0
             for l in range(k):
                 if dt == "f64":
-                    acc = math.fma(float(a[i, l]), float(b[l, j]), acc)
+                    acc = _fma(float(a[i, l]), float(b[l, j]), acc)
                 else:
                     q = fractions.Fraction(float(a[i, l])) * fractions.Fraction(float(b[l, j]))
                     acc = float(f32_round(q + fractions.Fraction(acc)))

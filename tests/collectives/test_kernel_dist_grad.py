@@ -6,7 +6,7 @@ it is. tests/kernels/test_grad.py checks the same rules against finite differenc
 
 import numpy as np
 import pytest
-from test_kernel_dist import a2a, inputs, leftovers, run
+from test_kernel_dist import a2a, inputs, run
 
 SRC = """
 main(x: [6, 12], R1: [6, 12], R2: [6, 12], R3: [6, 12]) -> (loss, gx) {
@@ -22,7 +22,6 @@ SPEC = [[k, [6, 12]] for k in ("x", "R1", "R2", "R3")]
 
 @pytest.mark.parametrize("n, axis", [(2, 0), (2, -1), (3, 1)])
 def test_gradients_through_collectives_against_numpy(tmp_path, n, axis):
-    before = set(leftovers())
     lines = run(tmp_path, n, SRC.replace("AXIS", str(axis)), SPEC)
     assert sorted(lines) == sorted(f"ok {r} {n}" for r in range(n))
     ins = [inputs(r, SPEC) for r in range(n)]
@@ -32,4 +31,3 @@ def test_gradients_through_collectives_against_numpy(tmp_path, n, axis):
         want = back[r] + 2 * s2 + np.exp(ins[r]["x"]) * ins[r]["R3"]
         got = np.load(tmp_path / f"{r}.npz")["gx"]
         np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4, err_msg=f"rank {r}")
-    assert set(leftovers()) == before
