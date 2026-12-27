@@ -903,4 +903,7 @@ twice or from itself (or while holding a `Mutex`), a `Task` sent to another thre
 another (deadlock), a stack
 overflow in a task, `panic(msg)`. A panic in any thread or task stops the whole program.
 
+Recursion too deep for the main stack or a thread's stack stops the program on Linux with `panic: stack overflow` and
+exit code 101, without a line. On other systems it ends in the system's own error for bad memory.
+
 Measured speed is in [performance.md](../performance.md); planned features are in the [roadmap](../ROADMAP.md).

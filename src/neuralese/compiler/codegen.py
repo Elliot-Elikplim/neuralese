@@ -1679,6 +1679,7 @@ class Gen:
         main = [
             "int main(int argc, char **argv) {",
             "    nls_argc = argc; nls_argv = argv;",
+            "    nls_stack_watch();",
             "    int code = f_main();",
             *(["    nls_tasks_drain();"] if ck.uses_tasks else []),
             "    nls_run_at_exit();",
