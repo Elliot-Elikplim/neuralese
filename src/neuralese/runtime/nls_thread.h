@@ -152,6 +152,19 @@ static void nls_drop_thread(void *p) { nls_thread_release(*(nls_thread **)p); }
 
 static void *nls_thread_main(void *arg) {
     nls_thread *t = (nls_thread *)arg;
+#ifdef NLS_STACK_WATCH
+    char sigstack[NLS_SIGSTACK] __attribute__((aligned(16)));   /* at the far end from the guard pages */
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void *low; size_t size, guard;
+        if (pthread_attr_getstack(&a, &low, &size) == 0 && pthread_attr_getguardsize(&a, &guard) == 0) {
+            nls_guard_hi = (uintptr_t)low;
+            nls_guard_lo = nls_guard_hi - guard;
+        }
+        pthread_attr_destroy(&a);
+    }
+    nls_sigstack(sigstack);
+#endif
     nls_heap_enter();
     t->body(t);
 #ifdef NLS_TASKS
@@ -168,6 +181,9 @@ static void *nls_thread_main(void *arg) {
     pthread_mutex_unlock(&t->mu);
     nls_thread_release(t);                        /* may free the result: still on this thread's heap */
     nls_heap_leave();
+#ifdef NLS_STACK_WATCH
+    nls_sigstack(NULL);
+#endif
     return NULL;
 }
 /* Takes over f (already copied for the thread). The handle returned and the running thread each hold one count. */

@@ -253,7 +253,7 @@ static nls_task *nls_task_send(nls_task *t) {
 /* Every function of a program with tasks starts by checking that the stack has room (NLS_STACK_CHECK): the stack
    pointer must stay above nls_stack_limit, which is the bottom of the running task's stack plus NLS_STACK_MARGIN for
    the C library and the runtime. On a thread's own stack the limit is 0, and the operating system's guard page does
-   the job. A guard page per task would split the process's memory map at every task, and Linux allows about 65,000
+   the job (nls_on_segv says what happened). A guard page per task would split the process's memory map at every task, and Linux allows about 65,000
    pieces (vm.max_map_count), so a program could not hold more than about 32,000 tasks; a check per call has no such
    limit. */
 #define NLS_STACK_MARGIN (64 * 1024)

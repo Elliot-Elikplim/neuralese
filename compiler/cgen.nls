@@ -2937,7 +2937,7 @@ impl Gen {
             lits.push("static struct { long rc; long len; uint64_t hash; char data[" + str(b.len() + 1) + "]; } " + self.lits[s] + " = "
                 + "{-1, " + str(b.len()) + ", " + str_hash(b) + "ULL, " + c_bytes(b) + "};")
         }
-        var main = ["int main(int argc, char **argv) {", "    nls_argc = argc; nls_argv = argv;", "    int code = f_main();"]
+        var main = ["int main(int argc, char **argv) {", "    nls_argc = argc; nls_argv = argv;", "    nls_stack_watch();", "    int code = f_main();"]
         if ck.uses_tasks { main.push("    nls_tasks_drain();") }
         for l in ["    nls_run_at_exit();", "    fflush(stdout);", "    return code;", "}"] { main.push(l) }
         if gpu {

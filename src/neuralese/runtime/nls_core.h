@@ -13,6 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/auxv.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 static int nls_argc; static char **nls_argv;
 /* Run once when the program ends, by returning from main, exit() or a panic: the system runtime sets it to flush
@@ -28,6 +34,63 @@ static void nls_panic(long line, const char *msg) {
     fflush(stderr);
     _Exit(101);                                   /* stop now: no unwinding, the OS takes the memory back */
 }
+
+/* Running out of stack on the main stack or a thread's: the system stops it with SIGSEGV at the unmapped memory below
+   the stack. The handler, on a stack of its own, says so and exits as a panic does, without a line, because no check
+   runs per call. Any other SIGSEGV gets the system's default action, as without the handler. A thread sets the range
+   of its guard pages (nls_thread.h); a task checks its stack itself (NLS_STACK_CHECK). Sanitized builds leave the
+   signal to the sanitizer, and systems other than Linux do nothing here. */
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#define NLS_STACK_WATCH 1
+#define NLS_SIGSTACK (32 * 1024)
+static _Thread_local uintptr_t nls_guard_lo, nls_guard_hi;    /* a thread's guard pages; 0, 0 where not known */
+static _Thread_local int nls_on_main;
+static uintptr_t nls_main_top;                                /* the end of the main stack, 0 if not known */
+
+static void nls_on_segv(int sig, siginfo_t *si, void *ctx) {
+    (void)ctx;
+    int saved = errno;
+    uintptr_t at = (uintptr_t)si->si_addr, lo = nls_guard_lo, hi = nls_guard_hi;
+    if (nls_on_main && nls_main_top) {                        /* the main stack grows down to the limit, no further */
+        struct rlimit r;
+        if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur < nls_main_top) {
+            hi = nls_main_top - r.rlim_cur;
+            lo = hi > (1 << 20) ? hi - (1 << 20) : 0;         /* a large frame can miss the first page below it */
+        }
+    }
+    if (si->si_code > 0 && at >= lo && at < hi) {
+        static const char msg[] = "panic: stack overflow: the recursion is too deep\n";
+        if (write(2, msg, sizeof msg - 1) < 0) {}
+        nls_run_at_exit();
+        fflush(stdout);
+        _Exit(101);
+    }
+    signal(sig, SIG_DFL);                                     /* the instruction runs again and stops the program */
+    if (si->si_code <= 0) raise(sig);                         /* sent by kill: nothing runs again, so send it again */
+    errno = saved;
+}
+static void nls_sigstack(void *p) {                           /* this thread's stack for the handler; NULL: none */
+    stack_t s; memset(&s, 0, sizeof s);
+    s.ss_sp = p; s.ss_size = NLS_SIGSTACK; s.ss_flags = p ? 0 : SS_DISABLE;
+    sigaltstack(&s, NULL);
+}
+static void nls_stack_watch(void) {                           /* called once, by main */
+    static char stack[NLS_SIGSTACK] __attribute__((aligned(16)));
+    struct sigaction sa, old;
+    if (sigaction(SIGSEGV, NULL, &old) != 0 || old.sa_handler != SIG_DFL) return;   /* somebody else handles it */
+    const char *name = (const char *)getauxval(AT_EXECFN);    /* the last string on the stack, then 8 zero bytes */
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    if (name) nls_main_top = ((uintptr_t)name + strlen(name) + 1 + 8 + page - 1) / page * page;
+    nls_on_main = 1;
+    nls_sigstack(stack);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = nls_on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, NULL);
+}
+#else
+static void nls_stack_watch(void) {}
+#endif
 
 static void *nls_malloc(size_t n) {                /* the C library's malloc, stopping the program when it fails */
     void *p = malloc(n ? n : 1);

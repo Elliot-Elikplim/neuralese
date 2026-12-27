@@ -378,3 +378,48 @@ fn main() -> int { print("bye"); return 3 }
 bye
 --- code
 3
+=== test_stack_overflow_on_the_main_stack
+--- src run
+import std.os
+fn deep(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + deep(n - 1)
+}
+fn main() {
+    print(deep(1000), os.args().len())
+    print(deep(1000000000))
+}
+--- out
+1000 1
+--- code
+101
+--- err-has
+panic: stack overflow: the recursion is too deep
+=== test_stack_overflow_in_a_thread
+--- src run
+fn deep(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + deep(n - 1)
+}
+fn main() {
+    let n = 1000000000
+    let fine = spawn(fn() -> int { return deep(1000) })
+    print(fine.join())
+    let t = spawn(fn() -> int { return deep(n) })
+    print(t.join())
+}
+--- out
+1000
+--- code
+101
+--- err-has
+panic: stack overflow: the recursion is too deep
+=== test_other_bad_memory_is_not_a_stack_overflow
+--- src run
+import std.os
+extern fn wcslen(p: int) -> int
+fn main() { print(wcslen(os.args().len() * 8)) }
+--- code
+139
+--- err-not
+stack overflow
