@@ -459,6 +459,11 @@ static double nls_str_to_float(nls_str *s, long line) {
 
 static long nls_find(nls_str *s, nls_str *sub, long from) {
     if (sub->len == 0) return from;
+    if (sub->len == 1) {                            /* the usual separators: one memchr, not a memcmp per byte */
+        if (from >= s->len) return -1;
+        const char *p = (const char *)memchr(s->data + from, sub->data[0], (size_t)(s->len - from));
+        return p ? (long)(p - s->data) : -1;
+    }
     for (long i = from; i + sub->len <= s->len; i++)
         if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
     return -1;

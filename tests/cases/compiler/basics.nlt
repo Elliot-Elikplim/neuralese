@@ -157,6 +157,25 @@ fn main() {
 --- out
 Hello, World 12 HELLO, WORLD hello, world true true false
 ["a", "b", "", "c"] bbbbbb true true
+=== test_search_for_one_byte_and_for_more
+--- src
+fn main() {
+    for s in ["", ",", ",,", "a", "a,b", ",a,", "é,ü"] {
+        print(s.split(","), s.find(","), s.contains(","), s.replace(",", ";"))
+    }
+    print("a\0b\0".split("\0"), "a\0b".find("\0"), "a\0,b".split(",")[0].len())
+    print("a::b:c::".split("::"), "ab".find("b"), "ab".find("abc"))
+}
+--- out
+[""] None false 
+["", ""] Some(0) true ;
+["", "", ""] Some(0) true ;;
+["a"] None false a
+["a", "b"] Some(1) true a;b
+["", "a", ""] Some(0) true ;a;
+["é", "ü"] Some(2) true é;ü
+["a", "b", ""] Some(1) 2
+["a", "b:c", ""] Some(1) None
 === test_input
 --- src
 
