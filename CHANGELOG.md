@@ -16,6 +16,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   `platform()` names the system. The web build runs esbuild and Tailwind with them and no longer needs a POSIX shell,
   `gzip` or `find`.
 
+### Changed
+
+- `split`, `find`, `contains` and `replace` look for a one-byte string with `memchr` instead of a `memcmp` at every
+  byte. Splitting 12.6 MB into lines takes about a third of the time.
+
 ## [0.1.0] - 2026-12-14
 
 The first release. Downloads for Linux on x86_64 come with each release, and the package is on PyPI
