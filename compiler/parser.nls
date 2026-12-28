@@ -37,6 +37,11 @@ fn op_level(op: str) -> int {
 
 fn levels() -> int { return 10 }
 
+# How deep the tree of a program may be. The parser and every pass after it recurse over the tree, so a deeper one
+# would run out of stack. A bracket, a call, a type or a match inside another counts 2, because it takes about twice the
+# stack of the rest: a statement in a block, or one more operator or method in a chain (a + b + c is a tree leaning left).
+fn max_tree() -> int { return 1000 }
+
 fn is_assign_op(op: str) -> bool {
     match op {
         "=" => return true
@@ -174,7 +179,8 @@ fn func_node(name: str, params: [ast.Param], ret: [ast.Type], body: [ast.Stmt], 
         trait_name: "", line: line, module: [], kernel: false, device: false, js_from: "" }
 }
 
-pub struct Parser { toks: [lexer.Tok], i: int, depth: int, trait_sig: bool }
+# level is how deep the parser is in the tree, tall how deep the part it has just read goes below that.
+pub struct Parser { toks: [lexer.Tok], i: int, depth: int, trait_sig: bool, level: int, tall: int }
 
 impl Parser {
     fn peek(self) -> lexer.Tok { return self.peek_at(0) }
@@ -208,6 +214,28 @@ impl Parser {
     }
 
     fn here(self, msg: str) -> source.Diag { return fail(msg, self.peek()) }
+
+    # Goes w levels down before reading a part of the tree; up comes back, with what down gave.
+    fn down(var self, w: int) -> Result<int, source.Diag> {
+        let beside = self.tall
+        self.level += w
+        self.tall = 0
+        if self.level > max_tree() { return Err(self.here("nested too deeply, or too long for one expression: split it into smaller parts")) }
+        return Ok(beside)
+    }
+
+    fn up(var self, w: int, beside: int) {
+        self.level -= w
+        self.tall += w
+        if self.tall < beside { self.tall = beside }
+    }
+
+    # What was read becomes the left part of a new node, at token t.
+    fn link(var self, t: lexer.Tok) -> Result<int, source.Diag> {
+        self.tall += 1
+        if self.level + self.tall > max_tree() { return Err(fail("nested too deeply, or too long for one expression: split it into smaller parts", t)) }
+        return Ok(0)
+    }
 
     fn expect(var self, text: str) -> Result<lexer.Tok, source.Diag> {
         let t = self.next()
@@ -907,7 +935,9 @@ impl Parser {
     # Spaces next to the braces of a markup block are not text, and text left empty is dropped.
     fn markup_block(var self) -> Result<[ast.Markup], source.Diag> {
         let t = self.expect("{")?
+        let beside = self.down(2)?
         let body = self.children(t)?
+        self.up(2, beside)
         let _e = self.expect("}")?
         var out: [ast.Markup] = []
         for i in 0..body.len() {
@@ -932,7 +962,9 @@ impl Parser {
         if self.at("else") {
             self.next()
             if self.at("if") {
+                let beside = self.down(1)?
                 other.push(self.markup_if()?)
+                self.up(1, beside)
             } else {
                 other = self.markup_block()?
             }
@@ -969,7 +1001,9 @@ impl Parser {
         let end = self.next()
         if end.kind != "mk" { return Err(fail("expected '>' or '/>', found " + show(end), end)) }
         if end.text == "/>" { return Ok(ast.Markup.Element(tag, attrs, [], t.line)) }
+        let beside = self.down(2)?
         let children = self.children(t)?
+        self.up(2, beside)
         let c = self.next()
         let at_line = str(t.line % source.stride())
         if c.kind != "tag_close" {
@@ -982,6 +1016,13 @@ impl Parser {
     }
 
     fn ty(var self) -> Result<ast.Type, source.Diag> {
+        let beside = self.down(2)?
+        let t = self.ty_node()?
+        self.up(2, beside)
+        return Ok(t)
+    }
+
+    fn ty_node(var self) -> Result<ast.Type, source.Diag> {
         let t = self.peek()
         if self.at("fn") {
             self.next()
@@ -1050,6 +1091,13 @@ impl Parser {
     }
 
     fn stmt(var self) -> Result<ast.Stmt, source.Diag> {
+        let beside = self.down(1)?
+        let s = self.stmt_node()?
+        self.up(1, beside)
+        return Ok(s)
+    }
+
+    fn stmt_node(var self) -> Result<ast.Stmt, source.Diag> {
         let t = self.peek()
         let line = t.line
         if self.at("let") || self.at("var") {
@@ -1125,12 +1173,14 @@ impl Parser {
             if self.peek().kind == "eof" { return Err(self.here("missing '}'")) }
             let pat = self.pattern()?
             let _arrow = self.expect("=>")?
+            let beside = self.down(1)?
             var body: [ast.Stmt] = []
             if self.at("{") {
                 body = self.block()?
             } else {
                 body.push(self.stmt()?)
             }
+            self.up(1, beside)
             arms.push(ast.Arm { pat: pat, body: body })
             if self.at(",") { self.next() }
             self.skip_nl()
@@ -1176,7 +1226,9 @@ impl Parser {
         if self.toks[j].kind == "kw" && self.toks[j].text == "else" {
             self.i = j + 1
             if self.at("if") {
+                let beside = self.down(1)?
                 other.push(self.if_stmt()?)
+                self.up(1, beside)
             } else {
                 other = self.block()?
             }
@@ -1185,7 +1237,12 @@ impl Parser {
     }
 
     # expressions
-    fn expr(var self, ns: bool) -> Result<ast.Expr, source.Diag> { return self.binary(0, ns) }
+    fn expr(var self, ns: bool) -> Result<ast.Expr, source.Diag> {
+        let beside = self.down(2)?
+        let e = self.binary(0, ns)?
+        self.up(2, beside)
+        return Ok(e)
+    }
 
     fn binary(var self, level: int, ns: bool) -> Result<ast.Expr, source.Diag> {
         if level == levels() { return self.unary(ns) }
@@ -1194,7 +1251,11 @@ impl Parser {
             let p = self.peek()
             if p.kind != "op" || op_level(p.text) != level { break }
             let t = self.next()
+            let left = self.tall
+            self.tall = 0
             let b = self.binary(level + 1, ns)?
+            if self.tall < left { self.tall = left }
+            let _l = self.link(t)?
             a = ast.Expr.Binary(t.text, [a, b], t.line)
         }
         return Ok(a)
@@ -1203,7 +1264,9 @@ impl Parser {
     fn unary(var self, ns: bool) -> Result<ast.Expr, source.Diag> {
         if self.at("-") || self.at("!") || self.at("~") {
             let t = self.next()
+            let beside = self.down(1)?
             let a = self.unary(ns)?
+            self.up(1, beside)
             if t.text == "-" {
                 match a {
                     Lit(v, _) => {
@@ -1233,10 +1296,12 @@ impl Parser {
                 let name = self.name()?
                 if self.at("(") {
                     let args = self.args()?
+                    let _l = self.link(t)?
                     e = ast.Expr.Method([e], name, args, t.line)
                 } else if !ns && self.at("{") && is_upper_start(name) && is_name(e) {
                     e = self.struct_lit(name_of(e) + "." + name, t.line)?  # geometry.Point { ... }
                 } else {
+                    let _l = self.link(t)?
                     e = ast.Expr.Field([e], name, t.line)
                 }
             } else if self.at("[") {
@@ -1244,13 +1309,16 @@ impl Parser {
                 let _o = self.open("[")?
                 let idx = self.expr(false)?
                 let _cl = self.close("]")?
+                let _l = self.link(t)?
                 e = ast.Expr.Index([e, idx], t.line)
             } else if self.at("?") {
                 let t = self.next()
+                let _l = self.link(t)?
                 e = ast.Expr.Try([e], t.line)
             } else if self.at("(") && !is_name(e) {  # make_adder(2)(3), handlers[0](x)
                 let t = self.peek()
                 let args = self.args()?
+                let _l = self.link(t)?
                 e = ast.Expr.Invoke([e], args, t.line)
             } else {
                 return Ok(e)
@@ -1377,7 +1445,7 @@ impl Parser {
 # The syntax tree of src. base is added to every line, as in lexer.lex.
 pub fn parse(src: str, base: int) -> Result<ast.Program, source.Diag> {
     let toks = lexer.lex(src, base)?
-    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false }
+    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false, level: 0, tall: 0 }
     return p.program()
 }
 
@@ -1388,7 +1456,7 @@ pub fn parse_mapped(src: str, origins: [int]) -> Result<ast.Program, source.Diag
         let l = toks[i].line
         if l > 0 && l <= origins.len() { toks[i].line = origins[l - 1] }
     }
-    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false }
+    var p = Parser { toks: toks, i: 0, depth: 0, trait_sig: false, level: 0, tall: 0 }
     return p.program()
 }
 

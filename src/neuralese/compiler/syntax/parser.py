@@ -87,12 +87,20 @@ PREC = [
 ASSIGN_OPS = ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=")
 
 
+# How deep the tree of a program may be, as in compiler/parser.nls: a bracket, a call, a type or a match inside another
+# counts 2; a statement in a block, or one more operator or method in a chain, counts 1.
+MAX_TREE = 1000
+TOO_DEEP = "nested too deeply, or too long for one expression: split it into smaller parts"
+
+
 class Parser:
     def __init__(self, src: str, base: int = 0):
         self.toks = lex(src, base)
         self.i = 0
         self.depth = 0  # inside ( or [ newlines are skipped
         self.trait_sig = False  # parsing a trait: methods may end without a body
+        self.level = 0  # how deep the parser is in the tree
+        self.tall = 0  # how deep the part it has just read goes below that
 
     def peek(self, k: int = 0) -> Tok:
         j, seen = self.i, 0
@@ -121,6 +129,24 @@ class Parser:
 
     def show(self, t: Tok) -> str:
         return {"nl": "the end of the line", "eof": "the end of the file"}.get(t.kind, repr(t.text))
+
+    def down(self, w: int) -> int:
+        """Goes w levels down before reading a part of the tree; up comes back, with what down gave."""
+        beside, self.tall = self.tall, 0
+        self.level += w
+        if self.level > MAX_TREE:
+            self.error(TOO_DEEP)
+        return beside
+
+    def up(self, w: int, beside: int):
+        self.level -= w
+        self.tall = max(self.tall + w, beside)
+
+    def link(self, t: Tok):
+        """What was read becomes the left part of a new node, at token t."""
+        self.tall += 1
+        if self.level + self.tall > MAX_TREE:
+            self.error(TOO_DEEP, t)
 
     def expect(self, text: str) -> Tok:
         t = self.next()
@@ -567,7 +593,9 @@ class Parser:
 
     def markup_block(self) -> list:
         t = self.expect("{")
+        beside = self.down(2)
         body = self.children(t)
+        self.up(2, beside)
         self.expect("}")
         if body and isinstance(body[0], Text):  # spaces next to the braces of a markup block are not text
             body[0].value = body[0].value.lstrip()
@@ -582,7 +610,12 @@ class Parser:
         other = []
         if self.at("else"):
             self.next()
-            other = [self.markup_if()] if self.at("if") else self.markup_block()
+            if self.at("if"):
+                beside = self.down(1)
+                other = [self.markup_if()]
+                self.up(1, beside)
+            else:
+                other = self.markup_block()
         return MIf(cond, then, other, line=line)
 
     def element(self) -> Element:
@@ -609,7 +642,9 @@ class Parser:
             self.error(f"expected '>' or '/>', found {self.show(end)}", end)
         if end.text == "/>":
             return Element(t.value, attrs, [], line=t.line)
+        beside = self.down(2)
         children = self.children(t)
+        self.up(2, beside)
         c = self.next()
         if c.kind != "tag_close":
             self.error(f"<{t.value}> on line {t.line % FILE_STRIDE} is not closed (expected </{t.value}>)", c)
@@ -620,6 +655,12 @@ class Parser:
         return Element(t.value, attrs, children, line=t.line)
 
     def type(self):
+        beside = self.down(2)
+        t = self.type_node()
+        self.up(2, beside)
+        return t
+
+    def type_node(self):
         t = self.peek()
         if self.at("fn"):
             self.next()
@@ -679,6 +720,12 @@ class Parser:
         return body
 
     def stmt(self):
+        beside = self.down(1)
+        s = self.stmt_node()
+        self.up(1, beside)
+        return s
+
+    def stmt_node(self):
         t = self.peek()
         line = t.line
         if self.at("let") or self.at("var"):
@@ -738,10 +785,12 @@ class Parser:
                 self.error("missing '}'")
             pat = self.pattern()
             self.expect("=>")
+            beside = self.down(1)
             if self.at("{"):
                 body = self.block()
             else:
                 body = [self.stmt()]
+            self.up(1, beside)
             arms.append((pat, body))
             if self.at(","):
                 self.next()
@@ -782,12 +831,20 @@ class Parser:
             j += 1
         if self.toks[j].kind == "kw" and self.toks[j].text == "else":
             self.i = j + 1
-            other = [self.if_stmt()] if self.at("if") else self.block()
+            if self.at("if"):
+                beside = self.down(1)
+                other = [self.if_stmt()]
+                self.up(1, beside)
+            else:
+                other = self.block()
         return If(cond, then, other, line=line)
 
     # expressions
     def expr(self, no_struct: bool = False):
-        return self.binary(0, no_struct)
+        beside = self.down(2)
+        e = self.binary(0, no_struct)
+        self.up(2, beside)
+        return e
 
     def binary(self, level: int, ns: bool):
         if level == len(PREC):
@@ -795,13 +852,19 @@ class Parser:
         a = self.binary(level + 1, ns)
         while self.peek().kind == "op" and self.peek().text in PREC[level]:
             t = self.next()
-            a = Binary(t.text, a, self.binary(level + 1, ns), line=t.line)
+            left, self.tall = self.tall, 0
+            b = self.binary(level + 1, ns)
+            self.tall = max(self.tall, left)
+            self.link(t)
+            a = Binary(t.text, a, b, line=t.line)
         return a
 
     def unary(self, ns: bool):
         if self.at("-") or self.at("!") or self.at("~"):
             t = self.next()
+            beside = self.down(1)
             a = self.unary(ns)
+            self.up(1, beside)
             if t.text == "-" and isinstance(a, Lit) and a.kind in ("int", "float") and a.value != -(2**63):
                 return Lit(-a.value, a.kind, line=t.line)
             return Unary(t.text, a, line=t.line)
@@ -814,23 +877,30 @@ class Parser:
                 t = self.next()
                 name = self.name()
                 if self.at("("):
-                    e = Method(e, name, self.args(), line=t.line)
+                    args = self.args()
+                    self.link(t)
+                    e = Method(e, name, args, line=t.line)
                 elif not ns and self.at("{") and name[:1].isupper() and isinstance(e, Name):
                     e = self.struct_lit(Tok("name", f"{e.id}.{name}", t.line, t.col))  # geometry.Point { ... }
                 else:
+                    self.link(t)
                     e = Field(e, name, line=t.line)
             elif self.at("["):
                 t = self.peek()
                 self.open("[")
                 idx = self.expr()
                 self.close("]")
+                self.link(t)
                 e = Index(e, idx, line=t.line)
             elif self.at("?"):
                 t = self.next()
+                self.link(t)
                 e = Try(e, line=t.line)
             elif self.at("(") and not isinstance(e, Name):  # make_adder(2)(3), handlers[0](x)
                 t = self.peek()
-                e = Invoke(e, self.args(), line=t.line)
+                args = self.args()
+                self.link(t)
+                e = Invoke(e, args, line=t.line)
             else:
                 return e
 

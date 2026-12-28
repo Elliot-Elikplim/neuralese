@@ -890,7 +890,8 @@ use after free.
 ## Errors
 
 At compile time, with the line: syntax errors, unknown names and functions, wrong types, assigning a `let`, a
-function that can end without returning, a struct or enum that contains itself, values computed and thrown
+function that can end without returning, a struct or enum that contains itself, code nested too deeply (about 500
+brackets, calls, types or `match`es inside each other, or 1,000 blocks or operators in one chain), values computed and thrown
 away, a `match` that misses a variant or has a case that can never be reached, calling a `var self` method on a
 `let`, map keys of a type that cannot be hashed, type arguments that cannot be worked out, `?` in a function
 that does not return an `Option`/`Result` of the right kind.
