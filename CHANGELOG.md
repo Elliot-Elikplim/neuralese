@@ -16,6 +16,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
   `platform()` names the system. The web build runs esbuild and Tailwind with them and no longer needs a POSIX shell,
   `gzip` or `find`.
 
+### Fixed
+
+- The compiler ran out of stack and crashed on very deeply nested code and very long chains of operators. Past about
+  500 brackets inside each other, or 1,000 operators in one chain, it now stops with an error and the line.
+
 ## [0.1.0] - 2026-12-14
 
 The first release. Downloads for Linux on x86_64 come with each release, and the package is on PyPI
